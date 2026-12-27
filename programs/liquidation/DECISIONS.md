@@ -36,13 +36,20 @@ The claim is a message the owner signs, naming a holding. Collateral sent to the
 **What it gives up.** Nothing can be repaired in place. If the liquidation program has a bug, or its feed stops for good, this stablecoin can never liquidate again. A production version needs a way out, for example a change that takes effect after a delay long enough for owners to leave.
 
 **What the admin can still do.**
-- Choose any program and ratio the first time, also when positions are already open. Users should check the configuration before they borrow, and not borrow before there is one.
+- Choose any program and ratio the first time, also when positions are already open. See the next paragraph.
 - Raise the stability fee to the program's maximum, about 100 % a year, which pushes every position towards the ratio.
 - Replace the stablecoin's own market oracle, which steers the redemption price by up to about 0.6 % in seven days, or +37 % / -27 % over a year.
 - Move the borrowing ratio down to just above the liquidation ratio, which removes the margin for new loans. Raising it liquidates nobody (tested).
 - Hand the role to another account.
 
-The freeze authority can stop liquidations by freezing. Bids and claims go on, because they do not reach the stablecoin's engine (from code, not tested).
+The freeze authority can stop liquidations by freezing. Bids and claims go on, because they do not reach the stablecoin's engine (tested).
+
+**Configure before the first loan.** The admin should configure liquidation before anybody opens a loan, and nobody should borrow before that. Until then a bad loan cannot be liquidated, and a borrower does not know which program and ratio will apply.
+
+**Could the stablecoin enforce it? Yes, cheaply. It is not built.** `GenerateDebt` already loads the engine's state, and the configuration is at the start of it. One more check there could refuse new debt until it is set. It needs no new message, actor or stored field. I expect a negligible cost, but did not measure it.
+- It would make a liquidation program a condition for lending. The existing stablecoin tests borrow without one and would need a configuration first.
+- It fixes the order, not the choice: the admin can still configure a bad program, and borrowers still have to check it.
+- The reverse rule, refusing the configuration once there is debt, is worse. One small loan could block liquidation for ever.
 
 ## 4. Burn path
 
@@ -50,12 +57,19 @@ The freeze authority can stop liquidations by freezing. Bids and claims go on, b
 
 **Options.** (a) Burn from the bidder's holding under its signature. (b) A second PDA per auction. (c) One PDA for the whole house.
 
-**Choice: (c).** The bidder pays into the proceeds holding, and the auction burns from it in the same transaction.
+**Choice: (b).** The bidder pays into the auction's own proceeds holding, and the auction burns from it in the same transaction. The first version of the demo used (c).
+- RFP-014 item 05 asks for isolated state in each auction. With (c) this holding was the only thing auctions shared. Now they share nothing (tested with two auctions at once).
 - (a) would burn whatever token the bidder's holding has. The transfer into the proceeds holding is refused for any other token (tested).
 - (a) would also hand the bidder's authority to the auction, and could not work for a private holding.
-- (b) needs one more account per auction and protects nothing more: a bid's payment leaves the holding before the transaction ends.
 
-**Trade-off.** Every bid of every auction goes through this one account. Stablecoin a stranger sends there stays there, or can pay for a bid sent through a fake token program. It is burned against the debt either way.
+The address has its own domain and is derived from the auction's id, which is itself derived from the position and the nonce. A bidder's account can therefore find it from the auction it names.
+
+**Measured cost.** The holding is created with the auction. A liquidation at a TWAP price went from 520,541 to 567,068 cycles, 46,527 more. A bid costs about 1,000 more. A liquidation declares one more actor. Private bids work as before.
+
+**Trade-off.**
+- Every auction leaves one more account behind.
+- Stablecoin a stranger sends to a proceeds holding stays there, or can pay for a bid on that auction sent through a fake token program. It is burned against that auction's debt.
+- `Initialize` no longer touches the stablecoin, so a wrong stablecoin id shows only at the first liquidation, which then fails.
 
 ## 5. Reward
 

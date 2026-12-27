@@ -1,13 +1,10 @@
-//! `Initialize`: the program account writes the house and creates the proceeds holding, once.
+//! `Initialize`: the program account writes the house, once.
 
 use lee_core::{
-    account::{AccountId, Actor},
+    account::AccountId,
     program::{ReceiveInput, Response, SyncMessage},
 };
-use liquidation_core::{
-    auction::ONE, compute_house_pda_seed, compute_proceeds_pda, compute_proceeds_pda_seed, House,
-    Internal, LiquidationState,
-};
+use liquidation_core::{auction::ONE, compute_house_pda_seed, House, Internal, LiquidationState};
 use program_revert::{require, INVALID_INPUT};
 
 use crate::{house_actor, own_actor, program_id};
@@ -57,20 +54,10 @@ pub(crate) fn initialize(input: &ReceiveInput, house: House) -> Response {
         house.maximum_price_age_milliseconds > 0,
         "a price must be allowed some age"
     );
-    let proceeds = Actor::new(compute_proceeds_pda(program), house.token_program_id);
-    let definition = house.stablecoin_definition_id;
-    Response::keep_state()
-        .send(
-            SyncMessage::new(house_actor(input), &Internal::InitializeHouse(house))
-                .with_pda_seeds([compute_house_pda_seed()]),
-        )
-        .send(
-            SyncMessage::new(
-                proceeds,
-                &token_core::Message::InitializeHolding { definition },
-            )
-            .with_pda_seeds([compute_proceeds_pda_seed()]),
-        )
+    Response::keep_state().send(
+        SyncMessage::new(house_actor(input), &Internal::InitializeHouse(house))
+            .with_pda_seeds([compute_house_pda_seed()]),
+    )
 }
 
 /// At the house, from the program account.
@@ -119,23 +106,13 @@ mod tests {
     }
 
     #[test]
-    fn the_program_account_creates_the_house_and_the_proceeds_holding() {
+    fn the_program_account_creates_the_house() {
         assert_eq!(
             initialize(house()),
-            Response::keep_state()
-                .send(
-                    SyncMessage::new(house_actor(), &Internal::InitializeHouse(house()))
-                        .with_pda_seeds([compute_house_pda_seed()]),
-                )
-                .send(
-                    SyncMessage::new(
-                        proceeds(),
-                        &token_core::Message::InitializeHolding {
-                            definition: STABLECOIN_DEFINITION,
-                        },
-                    )
-                    .with_pda_seeds([compute_proceeds_pda_seed()]),
-                )
+            Response::keep_state().send(
+                SyncMessage::new(house_actor(), &Internal::InitializeHouse(house()))
+                    .with_pda_seeds([compute_house_pda_seed()]),
+            )
         );
     }
 
@@ -204,5 +181,5 @@ mod tests {
         );
     }
 
-    use liquidation_core::{auction::ONE, compute_house_pda_seed, compute_proceeds_pda_seed};
+    use liquidation_core::{auction::ONE, compute_house_pda_seed};
 }

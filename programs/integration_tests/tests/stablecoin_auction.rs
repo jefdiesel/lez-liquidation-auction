@@ -25,15 +25,17 @@ mod harness;
 #[path = "stablecoin/liquidation_harness.rs"]
 mod liquidation_harness;
 
+use borsh::BorshSerialize;
 use clock_core::{clock_account_id, clock_actor};
 use fee_core::market::MAX_GAS_EXEC;
 use harness::*;
+use integration_test_methods::RELAY_ELF;
 use integration_tests::{
     account, assert_refused, key,
     private::{Pending, PrivateAccount, PrivateCall},
-    tick, TestSigner,
+    submit, tick, TestSigner,
 };
-use lee::{error::LeeError, ValidatedStateDiff};
+use lee::{error::LeeError, program::Program, V03State, ValidatedStateDiff};
 use lee_core::{
     account::{AccountId, Actor},
     program::TransactionEvent,
@@ -46,12 +48,12 @@ use liquidation_methods::LIQUIDATION_ELF;
 use program_revert::{INSUFFICIENT_BALANCE, INVALID_INPUT};
 use stablecoin_core::{
     math::{mul_div, mul_div_ceil, oracle_price_to_fixed_point},
-    FIXED_POINT_ONE,
+    LiquidationReply, FIXED_POINT_ONE,
 };
 use stablecoin_methods::STABLECOIN_ELF;
 use token_core::{TokenHolding, TokenState};
 use token_methods::TOKEN_ELF;
-use twap_oracle_core::OraclePrice;
+use twap_oracle_core::{OraclePrice, PriceReply};
 
 /// A holding of each token.
 struct Bidder {
@@ -111,8 +113,8 @@ fn auction_of(world: &World, user: &User) -> Auction {
     auction(world, liquidation_id(), user.id(), 0).expect("the auction exists")
 }
 
-fn proceeds_id() -> AccountId {
-    compute_proceeds_pda(liquidation_id())
+fn proceeds_id(auction: AccountId) -> AccountId {
+    compute_proceeds_pda(liquidation_id(), auction)
 }
 
 fn wait(world: &mut World, seconds: u64) {
@@ -141,7 +143,7 @@ fn bid_message(
 /// Every actor a bid on `auction` reaches past the bidder's own account.
 fn bid_actors(world: &World, auction: AccountId) -> Vec<Actor> {
     vec![
-        token(world, proceeds_id()),
+        token(world, proceeds_id(auction)),
         Actor::new(auction, liquidation_id()),
         clock_actor(),
         token(world, definition_id(world)),
@@ -211,15 +213,15 @@ fn assert_accounted(world: &World, user: &User) -> Auction {
     );
     assert_eq!(auction.remaining_collateral(), left);
     assert_eq!(auction.pending, None);
-    assert_eq!(holding_balance(world, proceeds_id()), 0);
+    assert_eq!(holding_balance(world, proceeds_id(lot_id(user))), 0);
     auction
 }
 
-/// Every stablecoin holding there is.
-fn circulating(world: &World, users: &[&User], bidders: &[Bidder]) -> u128 {
+/// Every stablecoin holding there is, with one auction, of `seized`.
+fn circulating(world: &World, seized: &User, users: &[&User], bidders: &[Bidder]) -> u128 {
     let stables = users.iter().map(|user| user.stable_id());
     let bidders = bidders.iter().map(Bidder::stable_id);
-    [world.stablecoin, surplus_id(world), proceeds_id()]
+    [world.stablecoin, surplus_id(world), proceeds_id(lot_id(seized))]
         .into_iter()
         .chain(stables)
         .chain(bidders)
@@ -306,7 +308,7 @@ fn an_auction_covers_the_debt_and_the_owner_claims_the_rest() {
         collateral: key(41),
         stable: key(42),
     };
-    assert_eq!(left, circulating(&world, &[&user, &lender], &[alice, bob]));
+    assert_eq!(left, circulating(&world, &user, &[&user, &lender], &[alice, bob]));
     assert!(
         owed(&world).abs_diff(left) <= 4,
         "{} and {left}",
@@ -600,39 +602,288 @@ fn only_the_owner_claims_once_the_debt_is_covered() {
     );
 }
 
-/// Two auctions of the same house at the same time: a bid, a shortfall or a claim in one leaves the
-/// other as it was.
-#[test]
-fn auctions_do_not_touch_each_other() {
+/// Two positions at the same ratio, six days past the borrowing limit, and two bidders.
+fn world_with_two_positions() -> (World, [User; 2], [Bidder; 2]) {
     let (mut world, user) = world_at_the_ratio();
     let other = harness::user(&mut world, 50, 150_000_000);
     open_position(&mut world, &other, COLLATERAL).expect("the other position opens");
     generate(&mut world, &other, DEBT).expect("the other debt is generated");
-    let [alice, bob] = bidders(&mut world);
+    let bidders = bidders(&mut world);
     tick(&mut world.state, T0 + SIX_DAYS);
-    liquidate(&mut world, user.id(), 0).expect("the first is liquidated");
-    liquidate(&mut world, other.id(), 0).expect("the second is liquidated");
-    let untouched = (
-        auction_of(&world, &other),
-        holding_balance(&world, lot_id(&other)),
-    );
-    let first = auction_of(&world, &user);
-
-    bid(&mut world, &user, &alice, FUNDS, 0).expect("alice bids on the first");
-    bid(&mut world, &user, &bob, FUNDS, 0).expect("bob ends the first");
-    claim(&mut world, &user, &user.owner, user.collateral_id()).expect("its owner claims");
-    assert_accounted(&world, &user);
-    assert_eq!(
-        (
-            auction_of(&world, &other),
-            holding_balance(&world, lot_id(&other))
-        ),
-        untouched
-    );
-    bid(&mut world, &other, &bob, 1_000_000, 0).expect("the second still takes bids");
-    assert_accounted(&world, &other);
-    assert_eq!(first.debt_to_cover, untouched.0.debt_to_cover);
+    (world, [user, other], bidders)
 }
+
+/// All of an auction: its record, its lot and its proceeds holding.
+fn whole_auction(world: &World, user: &User) -> (Auction, u128, u128) {
+    let id = lot_id(user);
+    (
+        auction_of(world, user),
+        holding_balance(world, id),
+        holding_balance(world, proceeds_id(id)),
+    )
+}
+
+/// Two auctions run at the same time, 10 seconds apart and at different prices, with bids that
+/// alternate between them. One covers its debt and one ends in a shortfall. Each step leaves the
+/// other auction exactly as it was, and each adds up by itself.
+#[test]
+fn two_auctions_at_once_do_not_touch_each_other() {
+    let (mut world, [first, second], [alice, bob]) = world_with_two_positions();
+    let price = FIXED_POINT_ONE / 4 * 5;
+    let high = FIXED_POINT_ONE / 5 * 8;
+    liquidate(&mut world, first.id(), 0).expect("the first is liquidated at 1.25");
+    wait(&mut world, 10);
+    let higher = quote(&world, ORACLE_ONE / 5 * 8);
+    set_quote(&mut world, higher);
+    liquidate_at(&mut world, liquidation_id(), source_actor(), second.id(), 0)
+        .expect("the second is liquidated at 1.6");
+    let high_price = auction_of(&world, &second).starting_price;
+    assert!(high - high_price < FIXED_POINT_ONE / 1_000_000);
+    assert_ne!(proceeds_id(lot_id(&first)), proceeds_id(lot_id(&second)));
+    let supply = total_supply(&world, definition_id(&world));
+
+    // A stranger's money in the first auction's proceeds holding stays there.
+    transfer(&mut world, &first.stable, proceeds_id(lot_id(&first)), 777)
+        .expect("a stranger sends stablecoin");
+
+    // The discounts are 1 % apart: the second auction is 10 seconds younger.
+    let mut sold = [0, 0];
+    let mut paid = [0, 0];
+    let steps = [
+        (0, &alice, 30_000_000, 30),
+        (1, &bob, 30_000_000, 20),
+        (0, &bob, 20_000_000, 40),
+        (1, &alice, 30_000_000, 30),
+    ];
+    for (step, (which, bidder, pay, per_mille)) in steps.into_iter().enumerate() {
+        if step == 2 {
+            wait(&mut world, 10);
+        }
+        let (user, other, price) = if which == 0 {
+            (&first, &second, price)
+        } else {
+            (&second, &first, high_price)
+        };
+        let untouched = whole_auction(&world, other);
+        let collateral = bought(pay, price, per_mille);
+        let before = holding_balance(&world, bidder.collateral_id());
+        bid(&mut world, user, bidder, pay, collateral).expect("the bid passes");
+        assert_eq!(
+            holding_balance(&world, bidder.collateral_id()),
+            before + collateral
+        );
+        sold[which] += collateral;
+        paid[which] += pay;
+        let (auction, lot, _) = whole_auction(&world, user);
+        assert_eq!(
+            (auction.collateral_sold, auction.debt_covered),
+            (sold[which], paid[which])
+        );
+        assert_eq!(lot, COLLATERAL - auction.reward - sold[which]);
+        assert_eq!(whole_auction(&world, other), untouched);
+    }
+
+    // The second sells out and records its shortfall; the first is still open.
+    let untouched = whole_auction(&world, &first);
+    let left = holding_balance(&world, lot_id(&second));
+    let cost = mul_div_ceil(left, FIXED_POINT_ONE / 1_000 * 970, high_price);
+    bid(&mut world, &second, &bob, 50_000_000, 0).expect("bob takes the rest of the second");
+    let ended = assert_accounted(&world, &second);
+    assert_eq!(ended.debt_covered, paid[1] + cost);
+    assert_eq!(ended.shortfall, ended.debt_to_cover - paid[1] - cost);
+    assert!(ended.shortfall > 0);
+    assert_eq!(whole_auction(&world, &first), untouched);
+    assert_eq!((untouched.0.shortfall, untouched.2), (0, 777));
+
+    // The first covers its debt, and its owner claims. The second's owner has nothing to claim.
+    let untouched = whole_auction(&world, &second);
+    let debt = auction_of(&world, &first).remaining_debt();
+    bid(&mut world, &first, &alice, 40_000_000, 0).expect("alice bids on the first");
+    let last = debt - 40_000_000;
+    bid(&mut world, &first, &bob, last, 0).expect("bob covers the first");
+    let covered = auction_of(&world, &first);
+    assert_eq!((covered.debt_covered, covered.shortfall), (covered.debt_to_cover, 0));
+    let rest = covered.remaining_collateral();
+    assert_eq!(holding_balance(&world, lot_id(&first)), rest);
+    assert_refused(
+        &claim(&mut world, &second, &second.owner, second.collateral_id()),
+        INVALID_INPUT,
+        "nothing is left to claim",
+    );
+    let before = holding_balance(&world, first.collateral_id());
+    claim(&mut world, &first, &first.owner, first.collateral_id()).expect("its owner claims");
+    assert_eq!(holding_balance(&world, first.collateral_id()), before + rest);
+    assert_eq!(whole_auction(&world, &second), untouched);
+
+    // Each auction burned what it raised, and the stranger's money is where it was sent.
+    let (closed, lot, proceeds) = whole_auction(&world, &first);
+    assert_eq!((closed.collateral_claimed, lot, proceeds), (rest, 0, 777));
+    assert_eq!(
+        total_supply(&world, definition_id(&world)),
+        supply - covered.debt_to_cover - ended.debt_covered
+    );
+}
+
+/// Freezing stops new liquidations. An auction that is already open goes on to its end: the
+/// bidders and the owner do not wait for the freeze authority.
+#[test]
+fn a_freeze_stops_liquidations_and_not_the_open_auction() {
+    let (mut world, [user, other], [alice, bob]) = world_with_two_positions();
+    liquidate(&mut world, user.id(), 0).expect("the first is liquidated before the freeze");
+    freeze(&mut world);
+    assert_refused(
+        &liquidate(&mut world, other.id(), 0),
+        INVALID_INPUT,
+        "Protocol is frozen",
+    );
+
+    bid(&mut world, &user, &alice, 60_000_000, 0).expect("a bid while frozen");
+    bid(&mut world, &user, &bob, FUNDS, 0).expect("the last bid while frozen");
+    let ended = assert_accounted(&world, &user);
+    assert_eq!((ended.remaining_debt(), ended.shortfall), (0, 0));
+    let before = holding_balance(&world, user.collateral_id());
+    claim(&mut world, &user, &user.owner, user.collateral_id()).expect("a claim while frozen");
+    let claimed = assert_accounted(&world, &user).collateral_claimed;
+    assert!(claimed > 0);
+    assert_eq!(holding_balance(&world, user.collateral_id()), before + claimed);
+
+    assert_refused(
+        &liquidate(&mut world, other.id(), 0),
+        INVALID_INPUT,
+        "Protocol is frozen",
+    );
+    unfreeze(&mut world);
+    liquidate(&mut world, other.id(), 0).expect("unfrozen, the other is liquidated");
+}
+
+// ── Forged replies ───────────────────────────────────────────────────────────────
+
+/// The program the forged replies come from: the same code as the trusted one, on the same
+/// account, at another program id.
+const TRUSTED: AccountId = AccountId::new([0xE1; 32]);
+const FORGER: AccountId = AccountId::new([0xE2; 32]);
+
+fn relay_key() -> TestSigner {
+    key(85)
+}
+
+fn relay(program: AccountId) -> Actor {
+    Actor::new(account(&relay_key()), program)
+}
+
+fn deploy_relays(world: &mut World) {
+    let state = std::mem::replace(&mut world.state, V03State::new());
+    world.state = state.with_programs_at([TRUSTED, FORGER].map(|id| {
+        let program = Program::new(RELAY_ELF.into()).expect("the guest loads");
+        (id, program, true)
+    }));
+}
+
+/// Makes the relay at `program` say `message` to `to` when it is next spoken to.
+fn set_relay<M: BorshSerialize>(world: &mut World, program: AccountId, to: Actor, message: &M) {
+    let encoded = borsh::to_vec(message).expect("the message encodes");
+    let actor = relay(program);
+    submit(&mut world.state, actor, &[actor], &[&relay_key()], &(to, encoded))
+        .expect("the relay stores its message");
+}
+
+/// The auction waits for a price when the reply comes. The same bytes, sent by the feed and by
+/// another program: only the feed's open the auction.
+#[test]
+fn a_forged_price_reply_is_refused() {
+    let (mut world, user) = world_at_the_ratio_with(|_| relay(TRUSTED));
+    deploy_relays(&mut world);
+    tick(&mut world.state, T0 + SIX_DAYS);
+    let auction = Actor::new(lot_id(&user), liquidation_id());
+    let reply = PriceReply {
+        price: quote(&world, QUOTE),
+    };
+    // The feed hands the question to another program, which answers in the feed's place.
+    set_relay(&mut world, TRUSTED, relay(FORGER), &());
+    set_relay(&mut world, FORGER, auction, &reply);
+    let before = snapshot(&world, user.id(), 0);
+    let mut actors = liquidate_actors_but_feed(&world, liquidation_id(), user.id(), 0);
+    actors.extend([relay(TRUSTED), relay(FORGER)]);
+    let attempt = |world: &mut World| {
+        send(
+            world,
+            house(liquidation_id()),
+            &actors,
+            &[],
+            &liquidate_message(user.id(), 0),
+        )
+    };
+    assert_refused(
+        &attempt(&mut world),
+        INVALID_INPUT,
+        "liquidation message must decode",
+    );
+    assert_eq!(snapshot(&world, user.id(), 0), before);
+
+    set_relay(&mut world, TRUSTED, auction, &reply);
+    attempt(&mut world).expect("the feed's own reply opens the auction");
+    assert_eq!(
+        auction_of(&world, &user).starting_price,
+        FIXED_POINT_ONE / 4 * 5
+    );
+}
+
+/// The house waits for the host when the reply comes. The host here is the relay, so that the same
+/// bytes can come from it and from another program. It reports 19 units, whose reward rounds to
+/// nothing: no collateral has moved, and none has to.
+#[test]
+fn a_forged_host_reply_is_refused() {
+    let mut world = world();
+    initialize(&mut world);
+    publish_price(&mut world, QUOTE);
+    let feed = price_actor(&world);
+    deploy_relays(&mut world);
+    deploy_liquidation_for(&mut world, &liquidation_key(), relay(TRUSTED), feed);
+    let position = account(&key(30));
+    let id = auction_id(liquidation_id(), position, 0);
+    let reply = LiquidationReply {
+        position,
+        collateral_to: id,
+        collateral_seized: 19,
+        debt_to_cover: 10,
+        normalized_debt_removed: 10,
+        redemption_price: FIXED_POINT_ONE,
+        now: now(&world),
+    };
+    set_relay(&mut world, TRUSTED, relay(FORGER), &());
+    set_relay(&mut world, FORGER, house(liquidation_id()), &reply);
+    let actors = [
+        token(&world, id),
+        token(&world, proceeds_id(id)),
+        token(&world, world.collateral_definition),
+        token(&world, definition_id(&world)),
+        Actor::new(id, liquidation_id()),
+        relay(TRUSTED),
+        relay(FORGER),
+        feed,
+    ];
+    let attempt = |world: &mut World| {
+        send(
+            world,
+            house(liquidation_id()),
+            &actors,
+            &[],
+            &liquidate_message(position, 0),
+        )
+    };
+    assert_refused(
+        &attempt(&mut world),
+        INVALID_INPUT,
+        "liquidation message must decode",
+    );
+    assert_eq!(auction(&world, liquidation_id(), position, 0), None);
+
+    set_relay(&mut world, TRUSTED, house(liquidation_id()), &reply);
+    attempt(&mut world).expect("the host's own reply opens the auction");
+    let opened = auction(&world, liquidation_id(), position, 0).expect("it is open");
+    assert_eq!((opened.collateral_seized, opened.debt_to_cover), (19, 10));
+}
+
 
 // ── Private bidders ──────────────────────────────────────────────────────────────
 

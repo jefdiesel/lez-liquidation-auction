@@ -1,7 +1,7 @@
 //! `Bid`: stablecoin for discounted collateral, in the bidder's transaction, depth first:
 //!
 //! 1. The bidder's seat (this program's actor on the account of its stablecoin holding) sends the
-//!    whole payment from the holding to the proceeds holding, then tells the auction.
+//!    whole payment from the holding to the auction's proceeds holding, then tells the auction.
 //! 2. The auction parks the bid and asks the clock for the time.
 //! 3. On the reply it settles the bid at the discount of that moment: it burns what it takes from
 //!    the proceeds holding, sends the change back and the collateral out.
@@ -54,7 +54,7 @@ pub(crate) fn pay_and_bid(
             SyncMessage::new(
                 holding,
                 &token_core::Message::Transfer {
-                    to: compute_proceeds_pda(program_id(input)),
+                    to: compute_proceeds_pda(program_id(input), auction),
                     amount: bid.pay,
                 },
             )
@@ -139,10 +139,12 @@ pub(crate) fn on_clock(input: &ReceiveInput, mut auction: Auction) -> Response {
 
     let token = auction.token_program_id;
     let lot_seed = compute_auction_pda_seed(auction.position, auction.nonce);
-    let proceeds = Actor::new(compute_proceeds_pda(program_id(input)), token);
+    let id = input.receiver.account_id;
+    let proceeds = Actor::new(compute_proceeds_pda(program_id(input), id), token);
+    let proceeds_seed = compute_proceeds_pda_seed(id);
     let mut response = save_auction(auction).send(
         SyncMessage::new(proceeds, &token_core::Message::Burn { amount: fill.paid })
-            .with_pda_seeds([compute_proceeds_pda_seed()]),
+            .with_pda_seeds([proceeds_seed]),
     );
     if change > 0 {
         response = response.send(
@@ -153,7 +155,7 @@ pub(crate) fn on_clock(input: &ReceiveInput, mut auction: Auction) -> Response {
                     amount: change,
                 },
             )
-            .with_pda_seeds([compute_proceeds_pda_seed()]),
+            .with_pda_seeds([proceeds_seed]),
         );
     }
     if fill.collateral > 0 {
@@ -210,7 +212,7 @@ mod tests {
 
     fn burn(amount: u128) -> SyncMessage {
         SyncMessage::new(proceeds(), &token_core::Message::Burn { amount })
-            .with_pda_seeds([compute_proceeds_pda_seed()])
+            .with_pda_seeds([compute_proceeds_pda_seed(auction_id())])
     }
 
     fn change(amount: u128) -> SyncMessage {
@@ -218,7 +220,7 @@ mod tests {
             proceeds(),
             &token_core::Message::Transfer { to: BIDDER, amount },
         )
-        .with_pda_seeds([compute_proceeds_pda_seed()])
+        .with_pda_seeds([compute_proceeds_pda_seed(auction_id())])
     }
 
     fn collateral(amount: u128) -> SyncMessage {

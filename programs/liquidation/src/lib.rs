@@ -2,8 +2,8 @@
 //!
 //! `Liquidate`, in one transaction, depth first ([`liquidate`]):
 //!
-//! 1. Anyone sends the house `Liquidate`. The house initializes the auction account's collateral
-//!    holding under the auction's seed, prepares the auction, asks the host's engine to liquidate
+//! 1. Anyone sends the house `Liquidate`. The house initializes the auction's two token
+//!    holdings under their seeds, prepares the auction, asks the host's engine to liquidate
 //!    the position into the holding, and last makes the auction assert that it opened.
 //! 2. The host checks the position by its own rules, moves its collateral and replies to the house,
 //!    which tells the auction.
@@ -15,8 +15,8 @@
 //! answer: a private transaction predicts every public reply to a private actor, and a reply that
 //! depends on the clock would break it.
 //!
-//! The house keeps nothing between messages, and each auction waits only on its own state, so
-//! auctions share nothing but the proceeds holding, through which a bid's payment passes.
+//! The house keeps nothing between messages, and each auction has its own state, lot and
+//! proceeds holding, so auctions share nothing.
 //!
 //! Trust rests on the sender, checked in this order by [`handle_message`]: [`Internal`] messages
 //! only from this program's actors, and each receiver checks which one; the clock's reply only from

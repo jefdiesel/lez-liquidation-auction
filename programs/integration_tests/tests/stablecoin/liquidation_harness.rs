@@ -57,6 +57,17 @@ pub fn keeper_id() -> AccountId {
 /// Deploys the liquidation program at `program`'s account and initializes its house for the
 /// world's stablecoin, reading prices from `feed`.
 pub fn deploy_liquidation(world: &mut World, program: &TestSigner, feed: Actor) {
+    let host = stablecoin(world, engine_id(world));
+    deploy_liquidation_for(world, program, host, feed);
+}
+
+/// The same, taking the word of `host_engine` for what was seized.
+pub fn deploy_liquidation_for(
+    world: &mut World,
+    program: &TestSigner,
+    host_engine: Actor,
+    feed: Actor,
+) {
     initialize_holding(world, &key(80), world.collateral_definition);
     let id = account(program);
     let state = std::mem::replace(&mut world.state, V03State::new());
@@ -66,13 +77,7 @@ pub fn deploy_liquidation(world: &mut World, program: &TestSigner, feed: Actor) 
         true,
     )]);
     let root = Actor::new(id, id);
-    let host_engine = stablecoin(world, engine_id(world));
-    let declared = [
-        root,
-        house(id),
-        token(world, compute_proceeds_pda(id)),
-        token(world, definition_id(world)),
-    ];
+    let declared = [root, house(id)];
     let message = LiquidationMessage::Initialize {
         host_engine_id: host_engine.account_id,
         host_program_id: host_engine.program_account_id,
@@ -166,6 +171,7 @@ pub fn liquidate_actors_but_feed(
     let auction = auction_id(program, position, nonce);
     vec![
         token(world, auction),
+        token(world, compute_proceeds_pda(program, auction)),
         token(world, world.collateral_definition),
         stablecoin(world, engine_id(world)),
         stablecoin(world, position),

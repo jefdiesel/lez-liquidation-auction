@@ -5,7 +5,7 @@
     {
       "name": "Initialize",
       "tag": 0,
-      "docs": "At the program account, signed by it, root only: create the house and the proceeds holding.\nOnce.",
+      "docs": "At the program account, signed by it, root only: create the house. Once.",
       "fields": [
         {
           "name": "host_engine_id",

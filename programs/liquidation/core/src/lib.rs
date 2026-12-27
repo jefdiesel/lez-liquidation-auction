@@ -10,8 +10,9 @@
 //! - a seat, on a bidder's or an owner's own account: it holds nothing and only passes a signed
 //!   message on.
 //!
-//! A second PDA holds stablecoin on its way from a bidder to the burn (`compute_proceeds_pda`): an
-//! account holds one token per token program, and an auction's holds collateral.
+//! Each auction has a second PDA, which holds stablecoin on its way from a bidder to the burn
+//! (`compute_proceeds_pda`): an account holds one token per token program, and the auction's own
+//! holds collateral.
 //!
 //! State and messages are Borsh, and every enum is append-only.
 
@@ -203,8 +204,7 @@ pub struct Bid {
 #[cfg_attr(feature = "idl", spel_attrs::message)]
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum Message {
-    /// At the program account, signed by it, root only: create the house and the proceeds holding.
-    /// Once.
+    /// At the program account, signed by it, root only: create the house. Once.
     Initialize {
         host_engine_id: AccountId,
         host_program_id: AccountId,
@@ -273,16 +273,20 @@ pub fn compute_house_pda(program_id: AccountId) -> AccountId {
     AccountId::for_public_pda(&program_id, &compute_house_pda_seed())
 }
 
+/// Hash input: domain (32 bytes) || auction account id (32 bytes).
 #[must_use]
-pub fn compute_proceeds_pda_seed() -> PdaSeed {
-    hash_seed(&[PROCEEDS_PDA_DOMAIN])
+pub fn compute_proceeds_pda_seed(auction: AccountId) -> PdaSeed {
+    hash_seed(&[PROCEEDS_PDA_DOMAIN, &auction.to_bytes()])
 }
 
-/// The stablecoin holding every bid is paid into and burned from. Between transactions it holds
-/// nothing but what strangers send it.
+/// The stablecoin holding the bids of `auction` are paid into and burned from. Between
+/// transactions it holds nothing but what strangers send it.
+///
+/// Derived from the auction's id, which is itself derived from the position and the nonce, so a
+/// bidder's seat finds it from the id the bid names.
 #[must_use]
-pub fn compute_proceeds_pda(program_id: AccountId) -> AccountId {
-    AccountId::for_public_pda(&program_id, &compute_proceeds_pda_seed())
+pub fn compute_proceeds_pda(program_id: AccountId, auction: AccountId) -> AccountId {
+    AccountId::for_public_pda(&program_id, &compute_proceeds_pda_seed(auction))
 }
 
 /// Hash input: domain (32 bytes) || position (32 bytes) || nonce (8 bytes, little-endian).

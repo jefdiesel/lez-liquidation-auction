@@ -52,7 +52,7 @@ pub(crate) fn auction_actor() -> Actor {
 }
 
 pub(crate) fn proceeds() -> Actor {
-    token(compute_proceeds_pda(LIQUIDATION))
+    token(compute_proceeds_pda(LIQUIDATION, auction_id()))
 }
 
 pub(crate) fn host() -> Actor {

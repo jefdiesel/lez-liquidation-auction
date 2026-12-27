@@ -10,8 +10,8 @@ use lee_core::{
 };
 use liquidation_core::{
     auction::{liquidator_reward, starting_price, QuoteDirection},
-    compute_auction_pda, compute_auction_pda_seed, Auction, House, Internal, LiquidationState,
-    Opening, Seizure,
+    compute_auction_pda, compute_auction_pda_seed, compute_proceeds_pda, compute_proceeds_pda_seed,
+    Auction, House, Internal, LiquidationState, Opening, Seizure,
 };
 use program_revert::{require, revert, UnwrapOrRevert as _, INVALID_INPUT};
 use stablecoin_core::LiquidationReply;
@@ -39,16 +39,32 @@ pub(crate) fn liquidate(
     );
     let holding = Actor::new(auction, house.token_program_id);
     let engine = house.host_engine();
-    let definition = house.collateral_definition_id;
+    let collateral = house.collateral_definition_id;
+    let proceeds = Actor::new(
+        compute_proceeds_pda(program_id(input), auction),
+        house.token_program_id,
+    );
+    let stablecoin = house.stablecoin_definition_id;
     // The holding's message is a sync one, so the transaction must declare it and the collateral's
     // credit lands in this transaction, never in a mailbox. Its seed also admits the account.
     Response::keep_state()
         .send(
             SyncMessage::new(
                 holding,
-                &token_core::Message::InitializeHolding { definition },
+                &token_core::Message::InitializeHolding {
+                    definition: collateral,
+                },
             )
             .with_pda_seeds([compute_auction_pda_seed(position, nonce)]),
+        )
+        .send(
+            SyncMessage::new(
+                proceeds,
+                &token_core::Message::InitializeHolding {
+                    definition: stablecoin,
+                },
+            )
+            .with_pda_seeds([compute_proceeds_pda_seed(auction)]),
         )
         .send_sync(
             own_actor(input, auction),
@@ -303,6 +319,15 @@ mod tests {
                     )
                     .with_pda_seeds([compute_auction_pda_seed(OWNER, NONCE)])
                 )
+                .send(
+                    SyncMessage::new(
+                        proceeds(),
+                        &token_core::Message::InitializeHolding {
+                            definition: STABLECOIN_DEFINITION
+                        }
+                    )
+                    .with_pda_seeds([compute_proceeds_pda_seed(auction_id())])
+                )
                 .send_sync(auction_actor(), &Internal::Prepare(opening(None)))
                 .send_sync(
                     host(),
@@ -492,7 +517,7 @@ mod tests {
 
     use liquidation_core::{
         auction::{ONE, QUOTE_ONE},
-        compute_auction_pda_seed, Seizure,
+        compute_auction_pda_seed, compute_proceeds_pda_seed, Seizure,
     };
     use twap_oracle_core::{OraclePrice, PriceReply, ReadPrice};
 }

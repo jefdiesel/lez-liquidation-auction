@@ -55,6 +55,10 @@ similar_names = "allow"
 name = "price_source"
 path = "src/bin/price_source.rs"
 
+[[bin]]
+name = "relay"
+path = "src/bin/relay.rs"
+
 [dependencies]
 lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
 borsh = { version = "1.5", features = ["derive"] }
