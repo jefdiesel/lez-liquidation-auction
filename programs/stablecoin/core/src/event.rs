@@ -174,13 +174,14 @@ impl StablecoinEvent for PositionLiquidated {
 
 /// Emitted by the engine when the admin configures the liquidation actor.
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct LiquidationActorChanged {
+pub struct LiquidationConfigured {
     pub liquidation_account_id: AccountId,
     pub liquidation_program_id: AccountId,
+    pub liquidation_ratio: u128,
 }
 
-impl StablecoinEvent for LiquidationActorChanged {
-    const NAME: &'static str = "LiquidationActorChanged";
+impl StablecoinEvent for LiquidationConfigured {
+    const NAME: &'static str = "LiquidationConfigured";
 }
 
 #[cfg(test)]
@@ -218,7 +219,7 @@ mod tests {
             ParametersChanged::NAME,
             FrozenChanged::NAME,
             PositionLiquidated::NAME,
-            LiquidationActorChanged::NAME,
+            LiquidationConfigured::NAME,
         ];
         let selectors: std::collections::HashSet<_> = names.iter().map(|n| selector(n)).collect();
         assert_eq!(selectors.len(), names.len());

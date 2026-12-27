@@ -52,6 +52,9 @@ const SIX_DAYS: u64 = 6 * 24 * 60 * 60 * 1_000;
 const WALLET_DEFAULT_GAS_LIMIT: u64 = 2_000_000;
 const COLLATERAL: u128 = 150_000_000;
 const DEBT: u128 = 100_000_000;
+/// Just under the 1.5 of `initialize_args`, so that a few days of fees at the harness's rate cross
+/// the gap.
+const LIQUIDATION_RATIO: u128 = FIXED_POINT_ONE / 100 * 149;
 
 /// The key whose account is the liquidation program's header.
 fn liquidation_key() -> TestSigner {
@@ -99,18 +102,19 @@ fn deploy_liquidation(world: &mut World, program: &TestSigner) {
 }
 
 fn configure(world: &mut World, program: AccountId) {
-    admin(
-        world,
-        &Message::SetLiquidationActor {
-            liquidation_account_id: house(program).account_id,
-            liquidation_program_id: program,
-        },
-    )
-    .expect("the admin sets the liquidation actor");
+    admin(world, &configuration(program)).expect("the admin configures the liquidation");
+}
+
+fn configuration(program: AccountId) -> Message {
+    Message::ConfigureLiquidation {
+        liquidation_account_id: house(program).account_id,
+        liquidation_program_id: program,
+        liquidation_ratio: LIQUIDATION_RATIO,
+    }
 }
 
 /// A world whose stablecoin accepts liquidations from the liquidation program, and a user exactly
-/// at the 1.5 ratio: healthy now, unhealthy as soon as a fee accrues.
+/// at the 1.5 borrowing ratio: healthy now, under the liquidation ratio in a few days.
 fn world_at_the_ratio() -> (World, User) {
     let mut world = world();
     initialize(&mut world);
@@ -350,14 +354,147 @@ fn only_the_configured_actor_is_accepted() {
     );
     assert_eq!(snapshot(&world, user.id(), 0), before);
 
-    // Only the configuration stood in the way.
-    configure(&mut world, other);
+    // Only the sender stood in the way.
+    liquidate(&mut world, user.id(), 0).expect("the configured one liquidates");
+}
+
+/// Set once: neither the admin, nor an admin it hands over to, can point the hook at another
+/// program or move its ratio, and raising the borrowing ratio puts nobody under liquidation.
+#[test]
+fn the_configuration_cannot_be_replaced() {
+    let (mut world, user) = world_at_the_ratio();
+    let other = account(&other_liquidation_key());
+    deploy_liquidation(&mut world, &other_liquidation_key());
+    let before = engine_bytes(&world);
+    let refused = "liquidation is already configured";
+    for program in [other, liquidation_id()] {
+        assert_refused(
+            &admin(&mut world, &configuration(program)),
+            INVALID_INPUT,
+            refused,
+        );
+    }
+    assert_eq!(engine_bytes(&world), before);
+
+    let successor = key(70);
+    admin(
+        &mut world,
+        &Message::SetAdmin {
+            new_admin_account_id: account(&successor),
+        },
+    )
+    .expect("the admin hands over");
+    world.admin = successor;
+    assert_refused(
+        &admin(&mut world, &configuration(other)),
+        INVALID_INPUT,
+        refused,
+    );
+
+    // The seat works; it is the configuration that is closed.
+    let set_ratio = |new_ratio| Message::SetMinimumCollateralizationRatio { new_ratio };
+    assert_refused(
+        &admin(&mut world, &set_ratio(LIQUIDATION_RATIO)),
+        INVALID_INPUT,
+        "must stay above the liquidation ratio",
+    );
+    admin(&mut world, &set_ratio(10 * FIXED_POINT_ONE)).expect("the borrowing ratio moves");
     assert_refused(
         &liquidate(&mut world, user.id(), 0),
         INVALID_INPUT,
+        "Position is not undercollateralized",
+    );
+    assert_refused(
+        &liquidate_with(&mut world, other, user.id(), 0),
+        INVALID_INPUT,
         "only the liquidation actor may send this",
     );
-    liquidate_with(&mut world, other, user.id(), 0).expect("the configured one liquidates");
+    tick(&mut world.state, T0 + SIX_DAYS);
+    liquidate(&mut world, user.id(), 0).expect("the first configuration still liquidates");
+}
+
+/// Borrowing keeps to a higher ratio than liquidation, so a position borrowed to the limit has a
+/// margin: a second of fees takes it under the borrowing ratio, not under the liquidation ratio.
+#[test]
+fn a_position_borrowed_to_the_limit_is_not_liquidated_a_second_later() {
+    let (mut world, user) = world_at_the_ratio();
+    tick(&mut world.state, T0 + 1_000);
+    accrue(&mut world).expect("a second of fees accrues");
+    assert_refused(
+        &withdraw(&mut world, &user, 1),
+        INVALID_INPUT,
+        "Position is undercollateralized",
+    );
+    assert_refused(
+        &liquidate(&mut world, user.id(), 0),
+        INVALID_INPUT,
+        "Position is not undercollateralized",
+    );
+    tick(&mut world.state, T0 + SIX_DAYS);
+    liquidate(&mut world, user.id(), 0).expect("six days of fees cross the margin");
+}
+
+/// `seize` needs `pending_burn` empty, so an owner who could leave it set would block their own
+/// liquidation. It is set only while `RepayDebt` runs, and the settlement that clears it is a
+/// message of the same root run: a repayment that cannot finish leaves nothing behind.
+#[test]
+fn a_repayment_cannot_leave_a_burn_pending() {
+    let (mut world, user) = world_with_an_unhealthy_position();
+    let untouched = position_of(&world, &user);
+    let holding = token(&world, user.stable_id());
+    let all = [
+        stablecoin(&world, engine_id(&world)),
+        clock_actor(),
+        token(&world, definition_id(&world)),
+        token(&world, surplus_id(&world)),
+        holding,
+    ];
+    let message = |stablecoin_holding, maximum_amount| Message::RepayDebt {
+        stablecoin_holding,
+        maximum_amount,
+    };
+    // Every step after the one that parks the burn, made to fail: the settlement's transfer
+    // (another token, no signature, no declaration, too little money) and the burn's credit.
+    let ok = message(user.stable_id(), 1_000);
+    for missing in all {
+        let some: Vec<_> = all
+            .iter()
+            .copied()
+            .filter(|actor| *actor != missing)
+            .collect();
+        // A signer's account must be declared.
+        let also: &[&TestSigner] = if missing == holding {
+            &[]
+        } else {
+            &[&user.stable]
+        };
+        position_message(&mut world, &user, &some, also, &ok).expect_err("an actor is missing");
+        assert_eq!(position_of(&world, &user), untouched);
+    }
+    position_message(&mut world, &user, &all, &[], &ok).expect_err("the holding did not sign");
+    assert_eq!(position_of(&world, &user), untouched);
+    let mut wrong = all;
+    wrong[4] = token(&world, user.collateral_id());
+    position_message(
+        &mut world,
+        &user,
+        &wrong,
+        &[&user.collateral],
+        &message(user.collateral_id(), 1_000),
+    )
+    .expect_err("the holding holds collateral");
+    assert_eq!(position_of(&world, &user), untouched);
+    let surplus = surplus_id(&world);
+    transfer(&mut world, &user.stable, surplus, DEBT - 999).expect("the owner spends");
+    repay(&mut world, &user, 1_000).expect_err("the holding holds 999");
+    assert_eq!(position_of(&world, &user), untouched);
+
+    // The settlement cannot be sent alone, and a repayment that goes through settles itself.
+    for amount in [0, 500] {
+        repay(&mut world, &user, amount).expect("the owner repays");
+        assert_eq!(position_of(&world, &user).pending_burn, None);
+    }
+    liquidate(&mut world, user.id(), 0).expect("and nothing blocks the liquidation");
 }
 
 /// An engine whose admin never set a liquidation actor accepts none, and keeps its old encoding.
@@ -617,10 +754,11 @@ fn charge(world: &World, position: AccountId, nonce: u64) -> u64 {
 #[ignore = "cycle measurement; run explicitly with --ignored --nocapture"]
 fn a_liquidation_fits_the_cycle_budget() {
     let (mut world, user) = world_at_the_ratio();
-    tick(&mut world.state, T0 + 1_000);
-    let after_a_second = charge(&world, user.id(), 0);
     tick(&mut world.state, T0 + SIX_DAYS);
     let after_six_days = charge(&world, user.id(), 0);
+    accrue(&mut world).expect("the fees accrue");
+    tick(&mut world.state, T0 + SIX_DAYS + 1_000);
+    let after_a_second = charge(&world, user.id(), 0);
 
     // With the controller running, the redemption price compounds over the gap as well.
     publish_price(&mut world, 2 * ORACLE_ONE);

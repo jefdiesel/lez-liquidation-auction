@@ -291,14 +291,16 @@ fn handle_public(input: &ReceiveInput) -> Response {
                 debt_ceiling,
             },
         ),
-        Message::SetLiquidationActor {
+        Message::ConfigureLiquidation {
             liquidation_account_id,
             liquidation_program_id,
+            liquidation_ratio,
         } => admin::forward(
             input,
-            AdminAction::SetLiquidationActor {
+            AdminAction::ConfigureLiquidation {
                 liquidation_account_id,
                 liquidation_program_id,
+                liquidation_ratio,
             },
         ),
         Message::Liquidate {
@@ -381,14 +383,10 @@ fn position_state(input: &ReceiveInput) -> Position {
     }
 }
 
-/// Saves the engine, under the variant that keeps the liquidation actor it is configured with.
+/// Saves the engine, under the variant that keeps its liquidation configuration.
 fn save_engine(input: &ReceiveInput, engine: Engine) -> Response {
-    let state = match StablecoinState::liquidation_actor(&input.pre_state) {
-        Some(liquidation) => StablecoinState::LiquidatableEngine(LiquidatableEngine {
-            liquidation_account_id: liquidation.account_id,
-            liquidation_program_id: liquidation.program_account_id,
-            engine,
-        }),
+    let state = match StablecoinState::liquidation_config(&input.pre_state) {
+        Some(config) => StablecoinState::LiquidatableEngine(LiquidatableEngine { config, engine }),
         None => StablecoinState::Engine(engine),
     };
     Response::set_state(state.encode())

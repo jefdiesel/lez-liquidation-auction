@@ -1,5 +1,6 @@
 //! `Liquidate`: the liquidation hook. One configured actor of another program asks the engine to
-//! take the whole collateral of a position that is under the minimum ratio and to remove its debt.
+//! take the whole collateral of a position that is under the liquidation ratio and to remove its
+//! debt.
 //!
 //! The conversation, in the transaction of whoever triggered the liquidation, depth first:
 //!
@@ -15,8 +16,9 @@
 //! The debt that leaves the position stays in circulation as stablecoin until the liquidation
 //! program burns as much: the reply's `debt_to_cover` says how much that is.
 //!
-//! The health check is the one a withdrawal or a mint must pass (`checks`), with the redemption
-//! price. No market price is read here; a liquidation program that wants one checks it before it
+//! The health check has the arithmetic of the one a withdrawal or a mint must pass (`checks`), with
+//! the redemption price, but its own, lower ratio: a position borrowed to the limit has a margin
+//! before it can be liquidated. No market price is read here; a liquidation program that wants one checks it before it
 //! asks.
 
 use lee_core::{
@@ -27,9 +29,10 @@ use program_revert::{require, INVALID_INPUT};
 use stablecoin_core::{
     collateralization::collateralization_values,
     compute_position_vault_pda, compute_position_vault_pda_seed,
-    event::{LiquidationActorChanged, PositionLiquidated, StablecoinEvent as _},
+    event::{LiquidationConfigured, PositionLiquidated, StablecoinEvent as _},
     math::{compute_current_redemption_price_wide, mul_div_ceil, FIXED_POINT_ONE},
-    Engine, Internal, LiquidatableEngine, LiquidationReply, Pending, StablecoinState,
+    Engine, Internal, LiquidatableEngine, LiquidationConfig, LiquidationReply, Pending,
+    StablecoinState,
 };
 
 use crate::{
@@ -38,34 +41,44 @@ use crate::{
 };
 
 /// At the engine, from the admin's seat (the caller checks the role): store the only actor whose
-/// `Liquidate` is accepted.
+/// `Liquidate` is accepted and the ratio under which it is. Once: the pair can never change, so an
+/// admin cannot later point the hook at an actor of its own or move the line under open positions.
 ///
 /// # Failures
+/// - `"liquidation is already configured"` on any second call.
 /// - `"Liquidation program must be another program"` for the all-zero id or this program's own: a
 ///   message from this program is decoded as an [`Internal`].
-pub(crate) fn set_liquidation_actor(
+/// - `"liquidation_ratio must be above 1.0 and below the minimum collateralization ratio"`.
+pub(crate) fn configure(
     input: &ReceiveInput,
     engine: Engine,
-    liquidation: Actor,
+    config: LiquidationConfig,
 ) -> Response {
-    let program = liquidation.program_account_id;
+    require!(
+        INVALID_INPUT,
+        StablecoinState::liquidation_config(&input.pre_state).is_none(),
+        "liquidation is already configured"
+    );
+    let program = config.liquidation_program_id;
     require!(
         INVALID_INPUT,
         program != AccountId::new([0; 32]) && program != program_id(input),
         "Liquidation program must be another program"
     );
+    require!(
+        INVALID_INPUT,
+        config.liquidation_ratio > FIXED_POINT_ONE
+            && config.liquidation_ratio < engine.parameters.minimum_collateralization_ratio,
+        "liquidation_ratio must be above 1.0 and below the minimum collateralization ratio"
+    );
     Response::set_state(
-        StablecoinState::LiquidatableEngine(LiquidatableEngine {
-            liquidation_account_id: liquidation.account_id,
-            liquidation_program_id: liquidation.program_account_id,
-            engine,
-        })
-        .encode(),
+        StablecoinState::LiquidatableEngine(LiquidatableEngine { config, engine }).encode(),
     )
     .event(
-        LiquidationActorChanged {
-            liquidation_account_id: liquidation.account_id,
-            liquidation_program_id: liquidation.program_account_id,
+        LiquidationConfigured {
+            liquidation_account_id: config.liquidation_account_id,
+            liquidation_program_id: config.liquidation_program_id,
+            liquidation_ratio: config.liquidation_ratio,
         }
         .to_program_event(),
     )
@@ -86,7 +99,10 @@ pub(crate) fn liquidate(
     let engine = engine_state(input);
     require!(
         INVALID_INPUT,
-        input.from.is_some() && input.from == StablecoinState::liquidation_actor(&input.pre_state),
+        input.from.is_some()
+            && input.from
+                == StablecoinState::liquidation_config(&input.pre_state)
+                    .map(|config| config.actor()),
         "only the liquidation actor may send this"
     );
     require!(
@@ -148,7 +164,7 @@ pub(crate) fn request(
 ///
 /// # Failures
 /// - `"Redemption price projected to zero"` when the projected price is zero.
-/// - `"Position is not undercollateralized"` when the position meets the ratio, which one without
+/// - `"Position is not undercollateralized"` when the position meets the liquidation ratio, which one without
 ///   debt always does.
 pub(crate) fn finish(
     input: &ReceiveInput,
@@ -159,6 +175,8 @@ pub(crate) fn finish(
     normalized_debt_amount: u128,
     now: u64,
 ) -> Response {
+    let config = StablecoinState::liquidation_config(&input.pre_state)
+        .expect("only a configured liquidation actor starts a liquidation");
     let accrued = accrue(input, &mut engine, now);
     let current_accumulator = engine.fee.accumulated_rate_at_last_accrual;
     let redemption_price = compute_current_redemption_price_wide(
@@ -177,7 +195,7 @@ pub(crate) fn finish(
         normalized_debt_amount,
         alloy_primitives::U512::from(current_accumulator),
         redemption_price,
-        engine.parameters.minimum_collateralization_ratio,
+        config.liquidation_ratio,
     );
     require!(
         INVALID_INPUT,
@@ -190,8 +208,6 @@ pub(crate) fn finish(
         .total_normalized_debt
         .checked_sub(normalized_debt_amount)
         .expect("Total normalized debt underflow");
-    let liquidation = StablecoinState::liquidation_actor(&input.pre_state)
-        .expect("only a configured liquidation actor starts a liquidation");
     accrued
         .attach(save_engine(input, engine))
         .send_sync(
@@ -203,7 +219,7 @@ pub(crate) fn finish(
             },
         )
         .send_sync(
-            liquidation,
+            config.actor(),
             &LiquidationReply {
                 position,
                 collateral_to,
@@ -278,6 +294,13 @@ mod tests {
 
     const LIQUIDATION: AccountId = AccountId::new([0x11; 32]);
 
+    /// Liquidated under 1.4, against the 1.5 that `parameters()` borrows at.
+    const CONFIG: LiquidationConfig = LiquidationConfig {
+        liquidation_account_id: LIQUIDATION,
+        liquidation_program_id: OTHER_PROGRAM,
+        liquidation_ratio: FIXED_POINT_ONE / 10 * 14,
+    };
+
     fn liquidation() -> Actor {
         outsider(LIQUIDATION)
     }
@@ -287,8 +310,7 @@ mod tests {
         engine.fee.total_normalized_debt = debt;
         engine.pending = pending;
         StablecoinState::LiquidatableEngine(LiquidatableEngine {
-            liquidation_account_id: LIQUIDATION,
-            liquidation_program_id: OTHER_PROGRAM,
+            config: CONFIG,
             engine,
         })
     }
@@ -374,25 +396,22 @@ mod tests {
             engine(),
             Some(clock()),
             false,
-            Some(&parked(150)),
+            Some(&parked(140)),
             &clock_reply(1_000),
         );
     }
 
     #[test]
-    fn one_unit_under_the_ratio_is_seized_and_keeps_the_liquidation_actor() {
+    fn one_unit_under_the_ratio_is_seized_and_keeps_the_configuration() {
         let response = run(
             engine(),
             Some(clock()),
             false,
-            Some(&parked(149)),
+            Some(&parked(139)),
             &clock_reply(1_000),
         );
         let bytes = response.post_state.clone().expect("state is set");
-        assert_eq!(
-            StablecoinState::liquidation_actor(&bytes),
-            Some(liquidation())
-        );
+        assert_eq!(StablecoinState::liquidation_config(&bytes), Some(CONFIG));
         assert_eq!(saved_engine(&response).fee.total_normalized_debt, 50);
         assert_eq!(saved_engine(&response).pending, None);
         assert_eq!(
@@ -402,7 +421,7 @@ mod tests {
                     stablecoin(OWNER),
                     &Internal::Seize {
                         collateral_to: RECIPIENT,
-                        collateral_amount: 149,
+                        collateral_amount: 139,
                         normalized_debt_amount: 100,
                     }
                 ),
@@ -411,7 +430,7 @@ mod tests {
                     &LiquidationReply {
                         position: OWNER,
                         collateral_to: RECIPIENT,
-                        collateral_seized: 149,
+                        collateral_seized: 139,
                         debt_to_cover: 100,
                         normalized_debt_removed: 100,
                         redemption_price: FIXED_POINT_ONE,
@@ -454,5 +473,114 @@ mod tests {
         );
     }
 
-    use stablecoin_core::{LiquidatableEngine, LiquidationReply};
+    // ── Configuration ────────────────────────────────────────────────────────────
+
+    fn configure(
+        state: &StablecoinState,
+        config: LiquidationConfig,
+        signer: AccountId,
+    ) -> Response {
+        run(
+            engine(),
+            Some(stablecoin(signer)),
+            false,
+            Some(state),
+            &Internal::Admin(AdminAction::ConfigureLiquidation {
+                liquidation_account_id: config.liquidation_account_id,
+                liquidation_program_id: config.liquidation_program_id,
+                liquidation_ratio: config.liquidation_ratio,
+            }),
+        )
+    }
+
+    fn unconfigured() -> StablecoinState {
+        StablecoinState::Engine(engine_at(1_000))
+    }
+
+    fn with_ratio(liquidation_ratio: u128) -> LiquidationConfig {
+        LiquidationConfig {
+            liquidation_ratio,
+            ..CONFIG
+        }
+    }
+
+    fn set_minimum_ratio(new_ratio: u128) -> Response {
+        run(
+            engine(),
+            Some(stablecoin(ADMIN)),
+            false,
+            Some(&engine_state(None, 100)),
+            &Internal::Admin(AdminAction::SetMinimumCollateralizationRatio { new_ratio }),
+        )
+    }
+
+    #[test]
+    fn the_admin_configures_an_unconfigured_engine() {
+        for ratio in [FIXED_POINT_ONE + 1, FIXED_POINT_ONE / 2 * 3 - 1] {
+            let response = configure(&unconfigured(), with_ratio(ratio), ADMIN);
+            let bytes = response.post_state.clone().expect("state is set");
+            assert_eq!(
+                StablecoinState::liquidation_config(&bytes),
+                Some(with_ratio(ratio))
+            );
+            assert_eq!(saved_engine(&response), engine_at(1_000));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "Signer is not the protocol's admin")]
+    fn anyone_else_configuring_panics() {
+        let _ = configure(&unconfigured(), CONFIG, OWNER);
+    }
+
+    /// Not even the same configuration, and not even by the admin.
+    #[test]
+    #[should_panic(expected = "liquidation is already configured")]
+    fn configuring_twice_panics() {
+        let _ = configure(&engine_state(None, 100), CONFIG, ADMIN);
+    }
+
+    #[test]
+    #[should_panic(expected = "liquidation_ratio must be above 1.0 and below")]
+    fn a_liquidation_ratio_of_one_panics() {
+        let _ = configure(&unconfigured(), with_ratio(FIXED_POINT_ONE), ADMIN);
+    }
+
+    #[test]
+    #[should_panic(expected = "liquidation_ratio must be above 1.0 and below")]
+    fn a_liquidation_ratio_equal_to_the_minimum_panics() {
+        let _ = configure(&unconfigured(), with_ratio(FIXED_POINT_ONE / 2 * 3), ADMIN);
+    }
+
+    #[test]
+    #[should_panic(expected = "Liquidation program must be another program")]
+    fn the_stablecoin_itself_as_liquidation_program_panics() {
+        let config = LiquidationConfig {
+            liquidation_program_id: STABLECOIN,
+            ..CONFIG
+        };
+        let _ = configure(&unconfigured(), config, ADMIN);
+    }
+
+    #[test]
+    fn the_minimum_ratio_moves_freely_above_the_liquidation_ratio() {
+        let ratio = CONFIG.liquidation_ratio + 1;
+        let response = set_minimum_ratio(ratio);
+        assert_eq!(
+            saved_engine(&response)
+                .parameters
+                .minimum_collateralization_ratio,
+            ratio
+        );
+        let bytes = response.post_state.expect("state is set");
+        assert_eq!(StablecoinState::liquidation_config(&bytes), Some(CONFIG));
+    }
+
+    #[test]
+    #[should_panic(expected = "must stay above the liquidation ratio")]
+    fn the_minimum_ratio_cannot_reach_the_liquidation_ratio() {
+        let _ = set_minimum_ratio(CONFIG.liquidation_ratio);
+    }
+
+    use stablecoin_core::{AdminAction, LiquidatableEngine, LiquidationConfig, LiquidationReply};
 }

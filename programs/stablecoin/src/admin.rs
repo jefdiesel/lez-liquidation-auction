@@ -14,7 +14,8 @@ use stablecoin_core::{
     bound_redemption_price,
     event::{FrozenChanged, ParametersChanged, StablecoinEvent as _},
     math::{compute_current_redemption_price_wide, FIXED_POINT_ONE},
-    AdminAction, Engine, Internal, Pending, ProtocolParameters, RedemptionPriceState,
+    AdminAction, Engine, Internal, LiquidationConfig, Pending, ProtocolParameters,
+    RedemptionPriceState, StablecoinState,
 };
 
 use crate::{
@@ -64,6 +65,14 @@ pub(crate) fn apply(input: &ReceiveInput, from: Actor, action: AdminAction) -> R
                     new_ratio,
                     "new_minimum_collateralization_ratio",
                 );
+                // The gap between the two ratios must survive every later change of this one.
+                if let Some(config) = StablecoinState::liquidation_config(&input.pre_state) {
+                    require!(
+                        INVALID_INPUT,
+                        config.liquidation_ratio < new_ratio,
+                        "new_minimum_collateralization_ratio must stay above the liquidation ratio"
+                    );
+                }
                 parameters.minimum_collateralization_ratio = new_ratio;
             })
         }
@@ -122,15 +131,20 @@ pub(crate) fn apply(input: &ReceiveInput, from: Actor, action: AdminAction) -> R
             parameters.minimum_debt_amount = minimum_debt_amount;
             parameters.debt_ceiling = debt_ceiling;
         }),
-        AdminAction::SetLiquidationActor {
+        AdminAction::ConfigureLiquidation {
             liquidation_account_id,
             liquidation_program_id,
+            liquidation_ratio,
         } => {
             assert_admin(&engine, signer);
-            liquidate::set_liquidation_actor(
+            liquidate::configure(
                 input,
                 engine,
-                Actor::new(liquidation_account_id, liquidation_program_id),
+                LiquidationConfig {
+                    liquidation_account_id,
+                    liquidation_program_id,
+                    liquidation_ratio,
+                },
             )
         }
     }

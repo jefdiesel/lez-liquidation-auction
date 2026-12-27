@@ -2,7 +2,7 @@
 //! operation it is waiting on.
 
 use borsh::{BorshDeserialize, BorshSerialize};
-use lee_core::account::AccountId;
+use lee_core::account::{AccountId, Actor};
 use serde::{Deserialize, Serialize};
 
 use crate::{ProtocolParameters, RedemptionPriceState, StabilityFeeAccumulator};
@@ -17,16 +17,37 @@ pub struct Engine {
     pub pending: Option<Pending>,
 }
 
+/// Who may liquidate, and when. Set once by the admin (`Message::ConfigureLiquidation`) and never
+/// changed after that: it decides who can take a position's collateral.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, BorshSerialize, BorshDeserialize,
+)]
+pub struct LiquidationConfig {
+    /// The only actor whose `Message::Liquidate` the engine accepts, as its account and its
+    /// program.
+    pub liquidation_account_id: AccountId,
+    pub liquidation_program_id: AccountId,
+    /// A position under this ratio (`FIXED_POINT_ONE` = 1.0) can be liquidated. Always above 1.0
+    /// and strictly below `ProtocolParameters::minimum_collateralization_ratio`, which borrowing
+    /// and withdrawing keep to.
+    pub liquidation_ratio: u128,
+}
+
+impl LiquidationConfig {
+    #[must_use]
+    pub const fn actor(&self) -> Actor {
+        Actor::new(self.liquidation_account_id, self.liquidation_program_id)
+    }
+}
+
 /// An engine that accepts liquidations from one actor of another program.
 ///
 /// A variant of its own, because stored layouts are append-only: an engine without a liquidation
 /// actor keeps the encoding it always had.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
 pub struct LiquidatableEngine {
-    /// The only actor whose `Message::Liquidate` the engine accepts, as its account and
-    /// its program. First, so that they can be read without decoding the engine.
-    pub liquidation_account_id: AccountId,
-    pub liquidation_program_id: AccountId,
+    /// First, so that it can be read without decoding the engine.
+    pub config: LiquidationConfig,
     pub engine: Engine,
 }
 

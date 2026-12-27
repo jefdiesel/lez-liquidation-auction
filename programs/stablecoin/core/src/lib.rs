@@ -44,11 +44,8 @@ pub use controller::{
     bound_redemption_price, run_controller_tick, ControllerOutput, INTEGRAL_CLAMP,
     MAXIMUM_REDEMPTION_PRICE, MINIMUM_REDEMPTION_PRICE, RATE_DELTA_CLAMP,
 };
-pub use engine::{Engine, LiquidatableEngine, Pending};
-use lee_core::{
-    account::{AccountId, Actor},
-    program::PdaSeed,
-};
+pub use engine::{Engine, LiquidatableEngine, LiquidationConfig, Pending};
+use lee_core::{account::AccountId, program::PdaSeed};
 pub use math::FIXED_POINT_ONE;
 pub use position::Position;
 pub use protocol_parameters::{
@@ -81,7 +78,7 @@ const POSITION_VAULT_PDA_DOMAIN: &[u8] = b"POSITION_VAULT";
 pub enum StablecoinState {
     Engine(Engine),
     Position(Position),
-    /// The engine once `SetLiquidationActor` has configured it.
+    /// The engine once `ConfigureLiquidation` has configured it.
     LiquidatableEngine(LiquidatableEngine),
 }
 
@@ -99,21 +96,19 @@ impl StablecoinState {
         Some(borsh::from_slice(bytes).expect("stablecoin state must decode"))
     }
 
-    /// The liquidation actor of an encoded engine, read without decoding the rest; `None` for any
-    /// other state.
+    /// The liquidation configuration of an encoded engine, read without decoding the rest; `None`
+    /// for any other state.
     ///
     /// # Panics
     /// If the bytes are a truncated `LiquidatableEngine`.
     #[must_use]
-    pub fn liquidation_actor(bytes: &[u8]) -> Option<Actor> {
+    pub fn liquidation_config(bytes: &[u8]) -> Option<LiquidationConfig> {
         const LIQUIDATABLE_ENGINE_TAG: u8 = 2;
         let (tag, mut rest) = bytes.split_first()?;
-        (*tag == LIQUIDATABLE_ENGINE_TAG)
-            .then(|| {
-                <(AccountId, AccountId) as BorshDeserialize>::deserialize(&mut rest)
-                    .expect("stablecoin state must decode")
-            })
-            .map(|(account_id, program_id)| Actor::new(account_id, program_id))
+        (*tag == LIQUIDATABLE_ENGINE_TAG).then(|| {
+            <LiquidationConfig as BorshDeserialize>::deserialize(&mut rest)
+                .expect("stablecoin state must decode")
+        })
     }
 
     #[must_use]
@@ -216,14 +211,16 @@ pub enum Message {
         minimum_debt_amount: u128,
         debt_ceiling: u128,
     },
-    // At the signer's own account (seat), like the setters above.
-    SetLiquidationActor {
+    // At the signer's own account (seat), like the setters above. Once: the engine refuses a
+    // second one.
+    ConfigureLiquidation {
         liquidation_account_id: AccountId,
         liquidation_program_id: AccountId,
+        liquidation_ratio: u128,
     },
 
     // At the engine, from the configured liquidation actor: seize the whole collateral of
-    // `position`, if it is under the minimum ratio, into the collateral holding `collateral_to`,
+    // `position`, if it is under the liquidation ratio, into the collateral holding `collateral_to`,
     // and remove its debt. The engine replies with a `LiquidationReply`.
     Liquidate {
         position: AccountId,
@@ -346,9 +343,10 @@ pub enum AdminAction {
         minimum_debt_amount: u128,
         debt_ceiling: u128,
     },
-    SetLiquidationActor {
+    ConfigureLiquidation {
         liquidation_account_id: AccountId,
         liquidation_program_id: AccountId,
+        liquidation_ratio: u128,
     },
 }
 
@@ -680,24 +678,24 @@ mod tests {
     }
 
     #[test]
-    fn a_liquidatable_engine_is_tag_two_and_its_actor_reads_alone() {
-        let liquidation = Actor::new(AccountId::new([31; 32]), AccountId::new([32; 32]));
+    fn a_liquidatable_engine_is_tag_two_and_its_configuration_reads_alone() {
+        let config = LiquidationConfig {
+            liquidation_account_id: AccountId::new([31; 32]),
+            liquidation_program_id: AccountId::new([32; 32]),
+            liquidation_ratio: 33,
+        };
         let engine = distinct_engine(None);
         let state = StablecoinState::LiquidatableEngine(LiquidatableEngine {
-            liquidation_account_id: liquidation.account_id,
-            liquidation_program_id: liquidation.program_account_id,
+            config,
             engine: engine.clone(),
         });
         let bytes = state.encode();
         assert_eq!(bytes.first(), Some(&2));
-        assert_eq!(
-            StablecoinState::liquidation_actor(&bytes),
-            Some(liquidation)
-        );
+        assert_eq!(StablecoinState::liquidation_config(&bytes), Some(config));
         assert_eq!(StablecoinState::decode(&bytes), Some(state));
         let plain = StablecoinState::Engine(engine).encode();
-        assert_eq!(StablecoinState::liquidation_actor(&plain), None);
-        assert_eq!(StablecoinState::liquidation_actor(&[]), None);
+        assert_eq!(StablecoinState::liquidation_config(&plain), None);
+        assert_eq!(StablecoinState::liquidation_config(&[]), None);
     }
 
     #[test]
@@ -866,9 +864,10 @@ mod tests {
         );
         let zero = AccountId::new([0; 32]);
         assert_eq!(
-            borsh::to_vec(&Message::SetLiquidationActor {
+            borsh::to_vec(&Message::ConfigureLiquidation {
                 liquidation_account_id: zero,
                 liquidation_program_id: zero,
+                liquidation_ratio: 0,
             })
             .unwrap()
             .first(),
