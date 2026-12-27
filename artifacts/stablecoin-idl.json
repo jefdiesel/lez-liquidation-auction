@@ -273,7 +273,7 @@
       ]
     },
     {
-      "name": "SetLiquidationActor",
+      "name": "ConfigureLiquidation",
       "tag": 21,
       "fields": [
         {
@@ -283,6 +283,10 @@
         {
           "name": "liquidation_program_id",
           "type": "account_id"
+        },
+        {
+          "name": "liquidation_ratio",
+          "type": "u128"
         }
       ]
     },
@@ -390,10 +394,10 @@
       }
     },
     {
-      "name": "LiquidationActorChanged",
-      "selector": "8efc17a50fad8b68",
+      "name": "LiquidationConfigured",
+      "selector": "c9696b6e67b2ce41",
       "type": {
-        "defined": "LiquidationActorChanged"
+        "defined": "LiquidationConfigured"
       }
     }
   ],
@@ -532,13 +536,11 @@
       "kind": "struct",
       "fields": [
         {
-          "name": "liquidation_account_id",
-          "type": "account_id",
-          "docs": "The only actor whose `Message::Liquidate` the engine accepts, as its account and\nits program. First, so that they can be read without decoding the engine."
-        },
-        {
-          "name": "liquidation_program_id",
-          "type": "account_id"
+          "name": "config",
+          "type": {
+            "defined": "LiquidationConfig"
+          },
+          "docs": "First, so that it can be read without decoding the engine."
         },
         {
           "name": "engine",
@@ -549,7 +551,27 @@
       ]
     },
     {
-      "name": "LiquidationActorChanged",
+      "name": "LiquidationConfig",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "liquidation_account_id",
+          "type": "account_id",
+          "docs": "The only actor whose `Message::Liquidate` the engine accepts, as its account and its\nprogram."
+        },
+        {
+          "name": "liquidation_program_id",
+          "type": "account_id"
+        },
+        {
+          "name": "liquidation_ratio",
+          "type": "u128",
+          "docs": "A position under this ratio (`FIXED_POINT_ONE` = 1.0) can be liquidated. Always above 1.0\nand strictly below `ProtocolParameters::minimum_collateralization_ratio`, which borrowing\nand withdrawing keep to."
+        }
+      ]
+    },
+    {
+      "name": "LiquidationConfigured",
       "kind": "struct",
       "fields": [
         {
@@ -559,6 +581,10 @@
         {
           "name": "liquidation_program_id",
           "type": "account_id"
+        },
+        {
+          "name": "liquidation_ratio",
+          "type": "u128"
         }
       ]
     },

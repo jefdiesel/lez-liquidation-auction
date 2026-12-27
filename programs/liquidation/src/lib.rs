@@ -1,46 +1,67 @@
-//! The liquidation program (RFP-014 spike) on LEZ's actor interface.
+//! The liquidation program (RFP-014 demo) on LEZ's actor interface.
 //!
-//! `Liquidate`, in one transaction, depth first:
+//! `Liquidate`, in one transaction, depth first ([`liquidate`]):
 //!
 //! 1. Anyone sends the house `Liquidate`. The house initializes the auction account's collateral
-//!    holding under the auction's seed, then asks the host's engine to liquidate the position into
-//!    it. The first message is a sync one to the holding, so the transaction must declare it and
-//!    the collateral's credit lands in this transaction, never in a mailbox.
-//! 2. The host checks the position, moves its collateral and replies to the house.
-//! 3. The house opens the auction record on the same account. An auction that exists already
-//!    fails the whole transaction.
+//!    holding under the auction's seed, prepares the auction, asks the host's engine to liquidate
+//!    the position into the holding, and last makes the auction assert that it opened.
+//! 2. The host checks the position by its own rules, moves its collateral and replies to the house,
+//!    which tells the auction.
+//! 3. The auction reads the price feed. A price it cannot use fails the whole transaction, so the
+//!    position keeps its collateral: that is the pause. Otherwise it opens at that price and pays
+//!    the liquidator.
 //!
-//! The house keeps nothing between the request and the reply: the reply names the holding, which
-//! is the auction's account.
+//! `Bid` ([`bid`]) and `Claim` ([`claim`]) start at the sender's own account, which never gets an
+//! answer: a private transaction predicts every public reply to a private actor, and a reply that
+//! depends on the clock would break it.
+//!
+//! The house keeps nothing between messages, and each auction waits only on its own state, so
+//! auctions share nothing but the proceeds holding, through which a bid's payment passes.
+//!
+//! Trust rests on the sender, checked in this order by [`handle_message`]: [`Internal`] messages
+//! only from this program's actors, and each receiver checks which one; the clock's reply only from
+//! `clock_actor()`; the host's and the price feed's replies only from the actors the house is
+//! configured with; then a [`Message`] from anyone else.
 
 use lee_core::{
-    account::Actor,
-    program::{ReceiveInput, Response, SyncMessage},
+    account::{AccountId, Actor},
+    program::{ReceiveInput, Response},
 };
 pub use liquidation_core as core;
 use liquidation_core::{
-    compute_auction_pda, compute_auction_pda_seed, compute_house_pda, compute_house_pda_seed,
-    Auction, House, Internal, LiquidationState, Message,
+    auction::DiscountSchedule, compute_house_pda, Auction, House, Internal, LiquidationState,
+    Message, Opening,
 };
-use program_revert::{require, revert, UnwrapOrRevert as _, INVALID_INPUT};
-use stablecoin_core::LiquidationReply;
+use program_revert::{revert, UnwrapOrRevert as _, INVALID_INPUT};
 
-/// The guest entry point: [`Internal`] from this program's actors, the host's reply from the host
-/// engine the house is configured with, then a [`Message`] from anyone else.
+mod bid;
+mod claim;
+mod initialize;
+mod liquidate;
+#[cfg(test)]
+mod test_utils;
+
+/// The guest entry point.
 pub fn handle_message(input: &ReceiveInput) -> Response {
     if input.from_own_program() {
-        let message: Internal = borsh::from_slice(&input.message)
-            .unwrap_or_revert(INVALID_INPUT, "internal liquidation message must decode");
-        return match message {
-            Internal::InitializeHouse(house) => initialize_house(input, house),
-            Internal::OpenAuction(auction) => open_auction(input, auction),
-        };
+        return handle_internal(input);
     }
     let state = LiquidationState::decode(&input.pre_state);
-    if let Some(LiquidationState::House(house)) = &state {
-        if input.from == Some(house.host_engine()) {
-            return liquidated(input);
+    match &state {
+        Some(LiquidationState::House(house)) if input.from == Some(house.host_engine()) => {
+            return liquidate::on_host_reply(input);
         }
+        Some(LiquidationState::Opening(opening))
+            if input.from == Some(opening.house.price_feed()) =>
+        {
+            return liquidate::on_price(input, opening);
+        }
+        Some(LiquidationState::Auction(auction))
+            if input.from == Some(clock_core::clock_actor()) =>
+        {
+            return bid::on_clock(input, auction.clone());
+        }
+        _ => {}
     }
     let message: Message = borsh::from_slice(&input.message)
         .unwrap_or_revert(INVALID_INPUT, "liquidation message must decode");
@@ -50,113 +71,110 @@ pub fn handle_message(input: &ReceiveInput) -> Response {
             host_program_id,
             token_program_id,
             collateral_definition_id,
-        } => initialize(
+            stablecoin_definition_id,
+            price_feed_id,
+            price_feed_program_id,
+            maximum_price_age_milliseconds,
+            initial_discount,
+            discount_per_millisecond,
+            maximum_discount,
+            reward_ratio,
+        } => initialize::initialize(
             input,
             House {
                 host_engine_id,
                 host_program_id,
                 token_program_id,
                 collateral_definition_id,
+                stablecoin_definition_id,
+                price_feed_id,
+                price_feed_program_id,
+                maximum_price_age_milliseconds,
+                discount: DiscountSchedule {
+                    initial_discount,
+                    discount_per_millisecond,
+                    maximum_discount,
+                },
+                reward_ratio,
             },
         ),
-        Message::Liquidate { position, nonce } => {
+        Message::Liquidate {
+            position,
+            nonce,
+            reward_to,
+        } => {
             let Some(LiquidationState::House(house)) = state else {
                 revert!(INVALID_INPUT, "this actor is not the house");
             };
-            liquidate(input, &house, position, nonce)
+            liquidate::liquidate(input, house, position, nonce, reward_to)
+        }
+        Message::Bid {
+            auction,
+            token_program_id,
+            pay,
+            minimum_collateral,
+            collateral_to,
+            change_to,
+        } => bid::pay_and_bid(
+            input,
+            auction,
+            token_program_id,
+            liquidation_core::Bid {
+                pay,
+                minimum_collateral,
+                collateral_to,
+                change_to,
+            },
+        ),
+        Message::Claim { auction, to } => claim::claim(input, auction, to),
+    }
+}
+
+/// A message only this program's code can have sent.
+fn handle_internal(input: &ReceiveInput) -> Response {
+    let message: Internal = borsh::from_slice(&input.message)
+        .unwrap_or_revert(INVALID_INPUT, "internal liquidation message must decode");
+    match message {
+        Internal::InitializeHouse(house) => initialize::initialize_house(input, house),
+        Internal::Prepare(opening) => liquidate::prepare(input, opening),
+        Internal::Seized { position, seizure } => liquidate::seized(input, position, seizure),
+        Internal::AssertOpened => liquidate::assert_opened(input),
+        Internal::Bid(bid) => bid::bid(input, bid),
+        Internal::Claim { to } => claim::claimed(input, to),
+    }
+}
+
+/// The program's own account id: the header account every PDA derives from.
+fn program_id(input: &ReceiveInput) -> AccountId {
+    input.receiver.program_account_id
+}
+
+/// This program's actor on `account_id`.
+fn own_actor(input: &ReceiveInput, account_id: AccountId) -> Actor {
+    Actor::new(account_id, program_id(input))
+}
+
+fn house_actor(input: &ReceiveInput) -> Actor {
+    own_actor(input, compute_house_pda(program_id(input)))
+}
+
+/// The receiver's open or ended auction.
+///
+/// # Failures
+/// - `"this account has no auction"` for any other state, one still opening included.
+fn auction_state(input: &ReceiveInput) -> Auction {
+    match LiquidationState::decode(&input.pre_state) {
+        Some(LiquidationState::Auction(auction)) => auction,
+        Some(LiquidationState::House(_) | LiquidationState::Opening(_)) | None => {
+            revert!(INVALID_INPUT, "this account has no auction")
         }
     }
 }
 
-/// At the program account, signed by it as a root message.
-fn initialize(input: &ReceiveInput, house: House) -> Response {
-    let program = input.receiver.program_account_id;
-    require!(
-        INVALID_INPUT,
-        input.receiver.account_id == program && input.is_authorized() && input.from.is_none(),
-        "only the program's own account may initialize it"
-    );
-    Response::keep_state().send(
-        SyncMessage::new(house_actor(input), &Internal::InitializeHouse(house))
-            .with_pda_seeds([compute_house_pda_seed()]),
-    )
-}
-
-/// At the house, from the program account.
-fn initialize_house(input: &ReceiveInput, house: House) -> Response {
-    let program = input.receiver.program_account_id;
-    require!(
-        INVALID_INPUT,
-        input.from == Some(Actor::new(program, program)) && input.receiver == house_actor(input),
-        "only the program account may send this"
-    );
-    require!(
-        INVALID_INPUT,
-        input.pre_state.is_empty(),
-        "the house is already initialized"
-    );
-    Response::set_state(LiquidationState::House(house).encode())
-}
-
-/// At the house, from anyone.
-fn liquidate(
-    input: &ReceiveInput,
-    house: &House,
-    position: lee_core::account::AccountId,
-    nonce: u64,
-) -> Response {
-    let auction = compute_auction_pda(input.receiver.program_account_id, position, nonce);
-    Response::keep_state()
-        .send(
-            SyncMessage::new(
-                Actor::new(auction, house.token_program_id),
-                &token_core::Message::InitializeHolding {
-                    definition: house.collateral_definition_id,
-                },
-            )
-            .with_pda_seeds([compute_auction_pda_seed(position, nonce)]),
-        )
-        .send_sync(
-            house.host_engine(),
-            &stablecoin_core::Message::Liquidate {
-                position,
-                collateral_to: auction,
-            },
-        )
-}
-
-/// At the house, from the host's engine: the collateral is in the auction's holding.
-fn liquidated(input: &ReceiveInput) -> Response {
-    let reply: LiquidationReply = borsh::from_slice(&input.message)
-        .unwrap_or_revert(INVALID_INPUT, "the host's reply must decode");
-    Response::keep_state().send_sync(
-        Actor::new(reply.collateral_to, input.receiver.program_account_id),
-        &Internal::OpenAuction(Auction {
-            position: reply.position,
-            collateral_amount: reply.collateral_seized,
-            debt_to_cover: reply.debt_to_cover,
-            redemption_price: reply.redemption_price,
-            opened_at: reply.now,
-        }),
-    )
-}
-
-/// At the auction's account, from the house.
-fn open_auction(input: &ReceiveInput, auction: Auction) -> Response {
-    require!(
-        INVALID_INPUT,
-        input.from == Some(house_actor(input)),
-        "only the house may send this"
-    );
-    require!(
-        INVALID_INPUT,
-        input.pre_state.is_empty(),
-        "this auction already exists"
-    );
+fn save_auction(auction: Auction) -> Response {
     Response::set_state(LiquidationState::Auction(auction).encode())
 }
 
-fn house_actor(input: &ReceiveInput) -> Actor {
-    let program = input.receiver.program_account_id;
-    Actor::new(compute_house_pda(program), program)
+fn save_opening(opening: Opening) -> Response {
+    Response::set_state(LiquidationState::Opening(opening).encode())
 }

@@ -2609,6 +2609,7 @@ dependencies = [
 name = "liquidation_core"
 version = "0.1.0"
 dependencies = [
+ "alloy-primitives",
  "borsh",
  "lee_core",
  "risc0-zkvm",

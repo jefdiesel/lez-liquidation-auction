@@ -70,6 +70,10 @@ name = "private_borrow"
 path = "tests/private_borrow.rs"
 
 [[test]]
+name = "stablecoin_auction"
+path = "tests/stablecoin_auction.rs"
+
+[[test]]
 name = "stablecoin_liquidation"
 path = "tests/stablecoin_liquidation.rs"
 

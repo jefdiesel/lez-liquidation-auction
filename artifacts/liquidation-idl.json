@@ -5,7 +5,7 @@
     {
       "name": "Initialize",
       "tag": 0,
-      "docs": "At the program account, signed by it, root only: create the house.",
+      "docs": "At the program account, signed by it, root only: create the house and the proceeds holding.\nOnce.",
       "fields": [
         {
           "name": "host_engine_id",
@@ -22,13 +22,45 @@
         {
           "name": "collateral_definition_id",
           "type": "account_id"
+        },
+        {
+          "name": "stablecoin_definition_id",
+          "type": "account_id"
+        },
+        {
+          "name": "price_feed_id",
+          "type": "account_id"
+        },
+        {
+          "name": "price_feed_program_id",
+          "type": "account_id"
+        },
+        {
+          "name": "maximum_price_age_milliseconds",
+          "type": "u64"
+        },
+        {
+          "name": "initial_discount",
+          "type": "u128"
+        },
+        {
+          "name": "discount_per_millisecond",
+          "type": "u128"
+        },
+        {
+          "name": "maximum_discount",
+          "type": "u128"
+        },
+        {
+          "name": "reward_ratio",
+          "type": "u128"
         }
       ]
     },
     {
       "name": "Liquidate",
       "tag": 1,
-      "docs": "At the house, from anyone, no signature: liquidate the host's `position` into the auction\n`compute_auction_pda(position, nonce)`, which must not exist yet.",
+      "docs": "At the house, from anyone, no signature: liquidate the host's `position` into the auction\n`compute_auction_pda(position, nonce)`, which must not exist yet, and pay the liquidator's\nreward to the collateral holding `reward_to`.",
       "fields": [
         {
           "name": "position",
@@ -37,6 +69,56 @@
         {
           "name": "nonce",
           "type": "u64"
+        },
+        {
+          "name": "reward_to",
+          "type": "account_id"
+        }
+      ]
+    },
+    {
+      "name": "Bid",
+      "tag": 2,
+      "docs": "At the bidder's stablecoin holding's account, authorized by it: pay up to `pay` for\ncollateral of `auction`. The part of `pay` the auction does not take goes to `change_to`,\nwhich may be the same holding.",
+      "fields": [
+        {
+          "name": "auction",
+          "type": "account_id"
+        },
+        {
+          "name": "token_program_id",
+          "type": "account_id"
+        },
+        {
+          "name": "pay",
+          "type": "u128"
+        },
+        {
+          "name": "minimum_collateral",
+          "type": "u128"
+        },
+        {
+          "name": "collateral_to",
+          "type": "account_id"
+        },
+        {
+          "name": "change_to",
+          "type": "account_id"
+        }
+      ]
+    },
+    {
+      "name": "Claim",
+      "tag": 3,
+      "docs": "At the position's account, authorized by it: send the collateral left in `auction`, whose\ndebt is covered, to the collateral holding `to`.",
+      "fields": [
+        {
+          "name": "auction",
+          "type": "account_id"
+        },
+        {
+          "name": "to",
+          "type": "account_id"
         }
       ]
     }
@@ -52,12 +134,53 @@
         {
           "name": "position",
           "type": "account_id",
-          "docs": "The position's account in the host."
+          "docs": "The position's account in the host. Its owner claims what is left."
         },
         {
-          "name": "collateral_amount",
+          "name": "nonce",
+          "type": "u64"
+        },
+        {
+          "name": "host_program_id",
+          "type": "account_id"
+        },
+        {
+          "name": "token_program_id",
+          "type": "account_id"
+        },
+        {
+          "name": "discount",
+          "type": {
+            "defined": "DiscountSchedule"
+          }
+        },
+        {
+          "name": "starting_price",
           "type": "u128",
-          "docs": "Collateral seized into this auction's holding."
+          "docs": "Collateral per stablecoin when the auction opened, before any discount, scaled by\n`auction::ONE`."
+        },
+        {
+          "name": "opened_at",
+          "type": "u64",
+          "docs": "The clock's time of the liquidation, in Unix milliseconds: the discount's age 0."
+        },
+        {
+          "name": "collateral_seized",
+          "type": "u128"
+        },
+        {
+          "name": "reward",
+          "type": "u128",
+          "docs": "Collateral paid to the liquidator when the auction opened."
+        },
+        {
+          "name": "collateral_sold",
+          "type": "u128"
+        },
+        {
+          "name": "collateral_claimed",
+          "type": "u128",
+          "docs": "Collateral the owner took back after the auction."
         },
         {
           "name": "debt_to_cover",
@@ -65,14 +188,70 @@
           "docs": "Stablecoin the auction has to raise and burn."
         },
         {
-          "name": "redemption_price",
+          "name": "debt_covered",
           "type": "u128",
-          "docs": "Collateral per stablecoin at the liquidation, on the host's fixed-point scale."
+          "docs": "Stablecoin raised and burned."
         },
         {
-          "name": "opened_at",
-          "type": "u64",
-          "docs": "The clock's time of the liquidation, in Unix milliseconds."
+          "name": "shortfall",
+          "type": "u128",
+          "docs": "Debt that was left when the last of the collateral was sold: stablecoin in circulation that\nnothing backs. Zero while the auction runs and when it covered the debt."
+        },
+        {
+          "name": "pending",
+          "type": {
+            "option": {
+              "defined": "Bid"
+            }
+          },
+          "docs": "The bid waiting for the clock; `None` between transactions."
+        }
+      ]
+    },
+    {
+      "name": "Bid",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "pay",
+          "type": "u128",
+          "docs": "The most stablecoin the bidder pays, and what it sent to the proceeds holding."
+        },
+        {
+          "name": "minimum_collateral",
+          "type": "u128",
+          "docs": "The least collateral it takes for the whole of `pay`; a bid cut short keeps the rate."
+        },
+        {
+          "name": "collateral_to",
+          "type": "account_id",
+          "docs": "The collateral holding that receives what it buys."
+        },
+        {
+          "name": "change_to",
+          "type": "account_id",
+          "docs": "The stablecoin holding that receives what is left of `pay`."
+        }
+      ]
+    },
+    {
+      "name": "DiscountSchedule",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "initial_discount",
+          "type": "u128",
+          "docs": "The discount at age 0, scaled by [`ONE`]."
+        },
+        {
+          "name": "discount_per_millisecond",
+          "type": "u128",
+          "docs": "Added for every millisecond of age, scaled by [`ONE`]."
+        },
+        {
+          "name": "maximum_discount",
+          "type": "u128",
+          "docs": "The discount stops here, scaled by [`ONE`]."
         }
       ]
     },
@@ -92,11 +271,40 @@
         {
           "name": "token_program_id",
           "type": "account_id",
-          "docs": "The token program of the host's collateral."
+          "docs": "The token program of the host's collateral and of its stablecoin."
         },
         {
           "name": "collateral_definition_id",
           "type": "account_id"
+        },
+        {
+          "name": "stablecoin_definition_id",
+          "type": "account_id"
+        },
+        {
+          "name": "price_feed_id",
+          "type": "account_id",
+          "docs": "The actor that answers RFP-019's `ReadPrice` with the pair's price, either way round."
+        },
+        {
+          "name": "price_feed_program_id",
+          "type": "account_id"
+        },
+        {
+          "name": "maximum_price_age_milliseconds",
+          "type": "u64",
+          "docs": "A price older than this, in milliseconds, opens no auction."
+        },
+        {
+          "name": "discount",
+          "type": {
+            "defined": "DiscountSchedule"
+          }
+        },
+        {
+          "name": "reward_ratio",
+          "type": "u128",
+          "docs": "The liquidator's share of the seized collateral, scaled by `auction::ONE`."
         }
       ]
     },
@@ -116,6 +324,17 @@
           ]
         },
         {
+          "name": "Opening",
+          "fields": [
+            {
+              "name": "0",
+              "type": {
+                "defined": "Opening"
+              }
+            }
+          ]
+        },
+        {
           "name": "Auction",
           "fields": [
             {
@@ -125,6 +344,61 @@
               }
             }
           ]
+        }
+      ]
+    },
+    {
+      "name": "Opening",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "house",
+          "type": {
+            "defined": "House"
+          }
+        },
+        {
+          "name": "position",
+          "type": "account_id"
+        },
+        {
+          "name": "nonce",
+          "type": "u64"
+        },
+        {
+          "name": "reward_to",
+          "type": "account_id",
+          "docs": "The collateral holding the liquidator's reward goes to."
+        },
+        {
+          "name": "seizure",
+          "type": {
+            "option": {
+              "defined": "Seizure"
+            }
+          },
+          "docs": "What the host seized, once it has."
+        }
+      ]
+    },
+    {
+      "name": "Seizure",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "collateral",
+          "type": "u128",
+          "docs": "Collateral moved into the auction's holding."
+        },
+        {
+          "name": "debt",
+          "type": "u128",
+          "docs": "Stablecoin in circulation that no position owes any more."
+        },
+        {
+          "name": "at",
+          "type": "u64",
+          "docs": "The clock's time of the liquidation, in Unix milliseconds."
         }
       ]
     }

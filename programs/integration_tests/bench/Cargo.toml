@@ -41,5 +41,8 @@ path = "../tests/stablecoin.rs"
 name = "stablecoin_cycles"
 path = "../tests/stablecoin_cycles.rs"
 [[test]]
+name = "stablecoin_auction"
+path = "../tests/stablecoin_auction.rs"
+[[test]]
 name = "stablecoin_liquidation"
 path = "../tests/stablecoin_liquidation.rs"

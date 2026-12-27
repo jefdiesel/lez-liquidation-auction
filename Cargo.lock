@@ -2724,6 +2724,7 @@ dependencies = [
 name = "liquidation_core"
 version = "0.1.0"
 dependencies = [
+ "alloy-primitives",
  "borsh",
  "lee_core",
  "risc0-zkvm",
@@ -2736,11 +2737,13 @@ name = "liquidation_program"
 version = "0.1.0"
 dependencies = [
  "borsh",
+ "clock_core",
  "lee_core",
  "liquidation_core",
  "program-revert",
  "stablecoin_core",
  "token_core",
+ "twap_oracle_core",
 ]
 
 [[package]]
