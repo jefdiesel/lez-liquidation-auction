@@ -2396,6 +2396,7 @@ dependencies = [
 name = "integration_tests"
 version = "0.1.0"
 dependencies = [
+ "alloy-primitives",
  "amm-methods",
  "amm_core",
  "amm_ffi",

@@ -1,0 +1,45 @@
+# The stablecoin and liquidation tests alone, without the guests they do not need, so that a small
+# machine can build them. The sources are the ones of `integration_tests`; see env.sh and run.sh.
+[package]
+name = "integration_tests"
+version = "0.1.0"
+edition = "2021"
+autotests = false
+[workspace]
+[lib]
+path = "../src/lib.rs"
+[dependencies]
+program-revert = { path = "../../common/revert" }
+borsh = { version = "1.5", features = ["derive"] }
+lee = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["test-utils"] }
+lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["host", "test_utils"] }
+clock_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
+fee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
+programs = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["artifacts"] }
+token_core = { path = "../../token/core" }
+token-methods = { path = "../../token/methods" }
+twap_oracle_core = { path = "../../twap_oracle/core" }
+twap-oracle-methods = { path = "../../twap_oracle/methods" }
+stablecoin_core = { path = "../../stablecoin/core" }
+stablecoin-methods = { path = "../../stablecoin/methods" }
+liquidation_core = { path = "../../liquidation/core" }
+liquidation-methods = { path = "../../liquidation/methods" }
+integration-test-methods = { path = "../methods" }
+[dev-dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+hex = "0.4"
+stablecoin_ffi = { path = "../../../modules/stablecoin/ffi" }
+alloy-primitives = { version = "1", default-features = false }
+[[test]]
+name = "private_borrow"
+path = "../tests/private_borrow.rs"
+[[test]]
+name = "stablecoin"
+path = "../tests/stablecoin.rs"
+[[test]]
+name = "stablecoin_cycles"
+path = "../tests/stablecoin_cycles.rs"
+[[test]]
+name = "stablecoin_liquidation"
+path = "../tests/stablecoin_liquidation.rs"

@@ -36,6 +36,7 @@ members = [
     "programs/ata/methods",
 ]
 exclude = [
+    "programs/integration_tests/bench",
     "programs/integration_tests/methods/guest",
     "programs/token/methods/guest",
     "programs/nft/methods/guest",

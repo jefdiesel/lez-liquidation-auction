@@ -146,6 +146,8 @@ pub struct PrivateCall<'a> {
     recoveries: Vec<RecipientEncryption>,
     promoted: Vec<AccountId>,
     presentation: SenderPresentation,
+    /// Tick the clock to this time between the proof and settlement.
+    pub settle_at: Option<u64>,
 }
 
 impl<'a> PrivateCall<'a> {
@@ -168,6 +170,7 @@ impl<'a> PrivateCall<'a> {
             recoveries: Vec::new(),
             promoted: Vec::new(),
             presentation: SenderPresentation::Canonical,
+            settle_at: None,
         }
     }
 
@@ -247,6 +250,7 @@ impl<'a> PrivateCall<'a> {
             recoveries,
             promoted,
             presentation,
+            settle_at,
         } = self;
         let catalog: ProgramCatalog = programs
             .iter()
@@ -331,6 +335,9 @@ impl<'a> PrivateCall<'a> {
                     .collect()
             },
         )?;
+        if let Some(time) = settle_at {
+            crate::tick(state, time);
+        }
         let nonces = signer_ids
             .iter()
             .map(|id| (*id, state.get_account_by_id(*id).nonce))
