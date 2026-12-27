@@ -16,6 +16,7 @@ use crate::{
 /// At the engine, from anyone: park the poke and ask the clock for the time.
 pub(crate) fn refresh_globals(input: &ReceiveInput, consult_oracle: bool) -> Response {
     clock::read_clock(
+        input,
         engine_state(input),
         Pending::RefreshGlobals { consult_oracle },
     )
@@ -34,9 +35,9 @@ pub(crate) fn finish(
         let requests = oracle::request_price(input, &mut engine, now, false);
         requests
             .into_iter()
-            .fold(accrued.attach(save_engine(engine)), Response::send)
+            .fold(accrued.attach(save_engine(input, engine)), Response::send)
     } else {
-        accrued.attach(save_engine(engine))
+        accrued.attach(save_engine(input, engine))
     }
 }
 

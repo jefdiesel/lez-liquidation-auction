@@ -44,8 +44,11 @@ pub use controller::{
     bound_redemption_price, run_controller_tick, ControllerOutput, INTEGRAL_CLAMP,
     MAXIMUM_REDEMPTION_PRICE, MINIMUM_REDEMPTION_PRICE, RATE_DELTA_CLAMP,
 };
-pub use engine::{Engine, Pending};
-use lee_core::{account::AccountId, program::PdaSeed};
+pub use engine::{Engine, LiquidatableEngine, Pending};
+use lee_core::{
+    account::{AccountId, Actor},
+    program::PdaSeed,
+};
 pub use math::FIXED_POINT_ONE;
 pub use position::Position;
 pub use protocol_parameters::{
@@ -75,13 +78,11 @@ const POSITION_VAULT_PDA_DOMAIN: &[u8] = b"POSITION_VAULT";
 /// An empty actor state means "nothing here yet" and is not a `StablecoinState`.
 #[cfg_attr(feature = "idl", spel_attrs::state)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "decoded once per call; the engine is the common large state and boxing would add an indirection to every read"
-)]
 pub enum StablecoinState {
     Engine(Engine),
     Position(Position),
+    /// The engine once `SetLiquidationActor` has configured it.
+    LiquidatableEngine(LiquidatableEngine),
 }
 
 impl StablecoinState {
@@ -96,6 +97,23 @@ impl StablecoinState {
             return None;
         }
         Some(borsh::from_slice(bytes).expect("stablecoin state must decode"))
+    }
+
+    /// The liquidation actor of an encoded engine, read without decoding the rest; `None` for any
+    /// other state.
+    ///
+    /// # Panics
+    /// If the bytes are a truncated `LiquidatableEngine`.
+    #[must_use]
+    pub fn liquidation_actor(bytes: &[u8]) -> Option<Actor> {
+        const LIQUIDATABLE_ENGINE_TAG: u8 = 2;
+        let (tag, mut rest) = bytes.split_first()?;
+        (*tag == LIQUIDATABLE_ENGINE_TAG)
+            .then(|| {
+                <(AccountId, AccountId) as BorshDeserialize>::deserialize(&mut rest)
+                    .expect("stablecoin state must decode")
+            })
+            .map(|(account_id, program_id)| Actor::new(account_id, program_id))
     }
 
     #[must_use]
@@ -198,6 +216,37 @@ pub enum Message {
         minimum_debt_amount: u128,
         debt_ceiling: u128,
     },
+    // At the signer's own account (seat), like the setters above.
+    SetLiquidationActor {
+        liquidation_account_id: AccountId,
+        liquidation_program_id: AccountId,
+    },
+
+    // At the engine, from the configured liquidation actor: seize the whole collateral of
+    // `position`, if it is under the minimum ratio, into the collateral holding `collateral_to`,
+    // and remove its debt. The engine replies with a `LiquidationReply`.
+    Liquidate {
+        position: AccountId,
+        collateral_to: AccountId,
+    },
+}
+
+/// The engine's reply to `Message::Liquidate`, once the collateral has moved.
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct LiquidationReply {
+    pub position: AccountId,
+    /// The holding that received the collateral, as the request named it.
+    pub collateral_to: AccountId,
+    pub collateral_seized: u128,
+    /// The position's nominal debt at the liquidation, rounded up: the stablecoin still in
+    /// circulation that no position owes any more.
+    pub debt_to_cover: u128,
+    /// The normalized debt removed from the position and from the total.
+    pub normalized_debt_removed: u128,
+    /// Collateral per stablecoin at the liquidation, saturated to `u128`.
+    pub redemption_price: u128,
+    /// The clock's time the position was judged at.
+    pub now: u64,
 }
 
 /// Everything `Initialize` sets up: the fields of `Message::Initialize`.
@@ -262,7 +311,7 @@ impl From<InitializeArgs> for Message {
     }
 }
 
-/// The eleven seat-forwarded actions, with the fields of the `Message` variants they come
+/// The twelve seat-forwarded actions, with the fields of the `Message` variants they come
 /// from.
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum AdminAction {
@@ -296,6 +345,10 @@ pub enum AdminAction {
     SetDebtLimits {
         minimum_debt_amount: u128,
         debt_ceiling: u128,
+    },
+    SetLiquidationActor {
+        liquidation_account_id: AccountId,
+        liquidation_program_id: AccountId,
     },
 }
 
@@ -362,6 +415,22 @@ pub enum Internal {
     FundPosition {
         collateral_holding: AccountId,
         amount: u128,
+    },
+    // Engine to position: report what you hold and owe.
+    LiquidationQuery {
+        collateral_to: AccountId,
+    },
+    // Position to engine: the answer.
+    LiquidationRequest {
+        collateral_to: AccountId,
+        collateral_amount: u128,
+        normalized_debt_amount: u128,
+    },
+    // Engine to position: it is under the ratio; give up everything.
+    Seize {
+        collateral_to: AccountId,
+        collateral_amount: u128,
+        normalized_debt_amount: u128,
     },
 }
 
@@ -611,6 +680,27 @@ mod tests {
     }
 
     #[test]
+    fn a_liquidatable_engine_is_tag_two_and_its_actor_reads_alone() {
+        let liquidation = Actor::new(AccountId::new([31; 32]), AccountId::new([32; 32]));
+        let engine = distinct_engine(None);
+        let state = StablecoinState::LiquidatableEngine(LiquidatableEngine {
+            liquidation_account_id: liquidation.account_id,
+            liquidation_program_id: liquidation.program_account_id,
+            engine: engine.clone(),
+        });
+        let bytes = state.encode();
+        assert_eq!(bytes.first(), Some(&2));
+        assert_eq!(
+            StablecoinState::liquidation_actor(&bytes),
+            Some(liquidation)
+        );
+        assert_eq!(StablecoinState::decode(&bytes), Some(state));
+        let plain = StablecoinState::Engine(engine).encode();
+        assert_eq!(StablecoinState::liquidation_actor(&plain), None);
+        assert_eq!(StablecoinState::liquidation_actor(&[]), None);
+    }
+
+    #[test]
     #[should_panic(expected = "stablecoin state must decode")]
     fn garbage_bytes_panic() {
         let _ = StablecoinState::decode(&[0xFF, 1, 2]);
@@ -773,6 +863,25 @@ mod tests {
             .unwrap()
             .first(),
             Some(&20)
+        );
+        let zero = AccountId::new([0; 32]);
+        assert_eq!(
+            borsh::to_vec(&Message::SetLiquidationActor {
+                liquidation_account_id: zero,
+                liquidation_program_id: zero,
+            })
+            .unwrap()
+            .first(),
+            Some(&21)
+        );
+        assert_eq!(
+            borsh::to_vec(&Message::Liquidate {
+                position: zero,
+                collateral_to: zero
+            })
+            .unwrap()
+            .first(),
+            Some(&22)
         );
     }
 }

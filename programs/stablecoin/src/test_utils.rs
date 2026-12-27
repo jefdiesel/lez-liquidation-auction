@@ -9,8 +9,9 @@ pub(crate) use lee_core::{
 };
 pub(crate) use stablecoin_core::{
     compute_engine_pda, compute_position_vault_pda, compute_stablecoin_definition_pda,
-    compute_surplus_holding_pda, Engine, Internal, Message, Pending, Position, ProtocolParameters,
-    RedemptionPriceState, StabilityFeeAccumulator, StablecoinState, FIXED_POINT_ONE,
+    compute_surplus_holding_pda, Engine, Internal, LiquidatableEngine, Message, Pending, Position,
+    ProtocolParameters, RedemptionPriceState, StabilityFeeAccumulator, StablecoinState,
+    FIXED_POINT_ONE,
 };
 pub(crate) use twap_oracle_core::{OraclePrice, PriceReply};
 
@@ -168,7 +169,8 @@ pub(crate) fn price_reply(price: u128, timestamp: u64) -> PriceReply {
 pub(crate) fn saved_engine(response: &Response) -> Engine {
     let state = response.post_state.clone().expect("state is set");
     match StablecoinState::decode(&state).expect("state decodes") {
-        StablecoinState::Engine(engine) => engine,
+        StablecoinState::Engine(engine)
+        | StablecoinState::LiquidatableEngine(LiquidatableEngine { engine, .. }) => engine,
         StablecoinState::Position(_) => panic!("the engine stays an engine"),
     }
 }

@@ -2408,6 +2408,8 @@ dependencies = [
  "integration-test-methods",
  "lee",
  "lee_core",
+ "liquidation-methods",
+ "liquidation_core",
  "nft-methods",
  "nft_core",
  "nft_ffi",
@@ -2707,6 +2709,38 @@ name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
+name = "liquidation-methods"
+version = "0.1.0"
+dependencies = [
+ "liquidation_core",
+ "risc0-build",
+ "risc0-zkvm",
+]
+
+[[package]]
+name = "liquidation_core"
+version = "0.1.0"
+dependencies = [
+ "borsh",
+ "lee_core",
+ "risc0-zkvm",
+ "serde",
+ "spel-attrs",
+]
+
+[[package]]
+name = "liquidation_program"
+version = "0.1.0"
+dependencies = [
+ "borsh",
+ "lee_core",
+ "liquidation_core",
+ "program-revert",
+ "stablecoin_core",
+ "token_core",
+]
 
 [[package]]
 name = "litemap"

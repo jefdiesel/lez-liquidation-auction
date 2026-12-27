@@ -19,13 +19,13 @@ use crate::{clock, engine_state, program_id, save_engine};
 
 /// At the engine, from anyone: park the poke and ask the clock for the time.
 pub(crate) fn accrue_stability_fee(input: &ReceiveInput) -> Response {
-    clock::read_clock(engine_state(input), Pending::AccrueStabilityFee)
+    clock::read_clock(input, engine_state(input), Pending::AccrueStabilityFee)
 }
 
 /// At the engine, on the clock's reply: accrue and save.
 pub(crate) fn finish(input: &ReceiveInput, mut engine: Engine, now: u64) -> Response {
     let accrued = accrue(input, &mut engine, now);
-    accrued.attach(save_engine(engine))
+    accrued.attach(save_engine(input, engine))
 }
 
 /// What [`accrue`] produced besides the engine's new fee accumulator.

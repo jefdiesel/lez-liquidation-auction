@@ -29,8 +29,8 @@ use stablecoin_core::{
     compute_engine_pda, compute_position_vault_pda, compute_stablecoin_definition_pda,
     compute_surplus_holding_pda,
     event::{selector, StablecoinEvent},
-    Engine, InitializeArgs, Message, Position, StablecoinState, FIXED_POINT_ONE,
-    MAXIMUM_STABILITY_FEE_PER_MILLISECOND,
+    Engine, InitializeArgs, LiquidatableEngine, Message, Position, StablecoinState,
+    FIXED_POINT_ONE, MAXIMUM_STABILITY_FEE_PER_MILLISECOND,
 };
 use stablecoin_methods::STABLECOIN_ELF;
 use token_core::{TokenDefinition, TokenHolding, TokenState};
@@ -184,7 +184,11 @@ pub fn send(
         observer(&world.state, &tx);
     }
     let result = world.state.transition_from_public_transaction(&tx, 1, 0);
-    if let Some(StablecoinState::Engine(engine)) = stablecoin_state(world, engine_id(world)) {
+    if let Some(
+        StablecoinState::Engine(engine)
+        | StablecoinState::LiquidatableEngine(LiquidatableEngine { engine, .. }),
+    ) = stablecoin_state(world, engine_id(world))
+    {
         assert_eq!(
             engine.pending, None,
             "the engine was left waiting after {result:?}"
@@ -764,7 +768,10 @@ pub fn token_state(world: &World, account_id: AccountId) -> Option<TokenState> {
 
 pub fn engine(world: &World) -> Engine {
     match stablecoin_state(world, engine_id(world)) {
-        Some(StablecoinState::Engine(engine)) => engine,
+        Some(
+            StablecoinState::Engine(engine)
+            | StablecoinState::LiquidatableEngine(LiquidatableEngine { engine, .. }),
+        ) => engine,
         other => panic!("expected the engine, got {other:?}"),
     }
 }

@@ -8,8 +8,8 @@ use program_revert::{require, revert, UnwrapOrRevert as _, INVALID_INPUT};
 use stablecoin_core::{Engine, Pending};
 
 use crate::{
-    accrue_stability_fee, admin, engine_state, generate_debt, initialize, refresh_globals,
-    repay_debt, save_engine, update_redemption_rate, withdraw_collateral,
+    accrue_stability_fee, admin, engine_state, generate_debt, initialize, liquidate,
+    refresh_globals, repay_debt, save_engine, update_redemption_rate, withdraw_collateral,
 };
 
 /// Each read returns the previous block's timestamp in milliseconds, unrounded.
@@ -19,9 +19,9 @@ const GRANULARITY: u64 = 1;
 ///
 /// # Failures
 /// - `"the engine is already waiting for a reply"` when another operation is parked.
-pub(crate) fn read_clock(mut engine: Engine, operation: Pending) -> Response {
+pub(crate) fn read_clock(input: &ReceiveInput, mut engine: Engine, operation: Pending) -> Response {
     park(&mut engine, operation);
-    save_engine(engine).send_sync(
+    save_engine(input, engine).send_sync(
         clock_core::clock_actor(),
         &clock_core::Message::ReadTimestamp {
             granularity: GRANULARITY,
@@ -110,6 +110,20 @@ pub(crate) fn on_reply(input: &ReceiveInput) -> Response {
             amount,
             to,
             collateral_after,
+            normalized_debt_amount,
+            now,
+        ),
+        Pending::Liquidate {
+            position,
+            collateral_to,
+            collateral_amount,
+            normalized_debt_amount,
+        } => liquidate::finish(
+            input,
+            engine,
+            position,
+            collateral_to,
+            collateral_amount,
             normalized_debt_amount,
             now,
         ),

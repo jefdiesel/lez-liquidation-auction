@@ -92,6 +92,7 @@ pub(crate) fn request(
     normalized_debt_amount: u128,
 ) -> Response {
     clock::read_clock(
+        input,
         engine_state(input),
         Pending::RepayDebt {
             position: from.account_id,
@@ -143,7 +144,7 @@ pub(crate) fn finish(
         );
     }
     accrued
-        .attach(save_engine(engine))
+        .attach(save_engine(input, engine))
         .send_sync(
             stablecoin_actor(input, position),
             &Internal::DebtRepaid {

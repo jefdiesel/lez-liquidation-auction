@@ -17,6 +17,19 @@ pub struct Engine {
     pub pending: Option<Pending>,
 }
 
+/// An engine that accepts liquidations from one actor of another program.
+///
+/// A variant of its own, because stored layouts are append-only: an engine without a liquidation
+/// actor keeps the encoding it always had.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
+pub struct LiquidatableEngine {
+    /// The only actor whose `Message::Liquidate` the engine accepts, as its account and
+    /// its program. First, so that they can be read without decoding the engine.
+    pub liquidation_account_id: AccountId,
+    pub liquidation_program_id: AccountId,
+    pub engine: Engine,
+}
+
 /// What the engine is waiting on. One at a time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
 pub enum Pending {
@@ -54,5 +67,12 @@ pub enum Pending {
     OraclePrice {
         now: u64,
         hard: bool,
+    },
+    // Waiting for the clock.
+    Liquidate {
+        position: AccountId,
+        collateral_to: AccountId,
+        collateral_amount: u128,
+        normalized_debt_amount: u128,
     },
 }

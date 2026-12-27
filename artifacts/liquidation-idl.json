@@ -1,0 +1,132 @@
+{
+  "version": "2",
+  "name": "liquidation",
+  "messages": [
+    {
+      "name": "Initialize",
+      "tag": 0,
+      "docs": "At the program account, signed by it, root only: create the house.",
+      "fields": [
+        {
+          "name": "host_engine_id",
+          "type": "account_id"
+        },
+        {
+          "name": "host_program_id",
+          "type": "account_id"
+        },
+        {
+          "name": "token_program_id",
+          "type": "account_id"
+        },
+        {
+          "name": "collateral_definition_id",
+          "type": "account_id"
+        }
+      ]
+    },
+    {
+      "name": "Liquidate",
+      "tag": 1,
+      "docs": "At the house, from anyone, no signature: liquidate the host's `position` into the auction\n`compute_auction_pda(position, nonce)`, which must not exist yet.",
+      "fields": [
+        {
+          "name": "position",
+          "type": "account_id"
+        },
+        {
+          "name": "nonce",
+          "type": "u64"
+        }
+      ]
+    }
+  ],
+  "state_types": [
+    "LiquidationState"
+  ],
+  "types": [
+    {
+      "name": "Auction",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "position",
+          "type": "account_id",
+          "docs": "The position's account in the host."
+        },
+        {
+          "name": "collateral_amount",
+          "type": "u128",
+          "docs": "Collateral seized into this auction's holding."
+        },
+        {
+          "name": "debt_to_cover",
+          "type": "u128",
+          "docs": "Stablecoin the auction has to raise and burn."
+        },
+        {
+          "name": "redemption_price",
+          "type": "u128",
+          "docs": "Collateral per stablecoin at the liquidation, on the host's fixed-point scale."
+        },
+        {
+          "name": "opened_at",
+          "type": "u64",
+          "docs": "The clock's time of the liquidation, in Unix milliseconds."
+        }
+      ]
+    },
+    {
+      "name": "House",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "host_engine_id",
+          "type": "account_id",
+          "docs": "The host's engine actor: it receives `Liquidate`, and only its reply opens an auction."
+        },
+        {
+          "name": "host_program_id",
+          "type": "account_id"
+        },
+        {
+          "name": "token_program_id",
+          "type": "account_id",
+          "docs": "The token program of the host's collateral."
+        },
+        {
+          "name": "collateral_definition_id",
+          "type": "account_id"
+        }
+      ]
+    },
+    {
+      "name": "LiquidationState",
+      "kind": "enum",
+      "variants": [
+        {
+          "name": "House",
+          "fields": [
+            {
+              "name": "0",
+              "type": {
+                "defined": "House"
+              }
+            }
+          ]
+        },
+        {
+          "name": "Auction",
+          "fields": [
+            {
+              "name": "0",
+              "type": {
+                "defined": "Auction"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -80,6 +80,7 @@ pub(crate) fn request(
         return Response::keep_state().send_sync(from, &Internal::WithdrawApproved { amount, to });
     }
     clock::read_clock(
+        input,
         engine,
         Pending::Withdraw {
             position: from.account_id,
@@ -137,7 +138,7 @@ pub(crate) fn finish(
         redemption_price,
         engine.parameters.minimum_collateralization_ratio,
     );
-    save_engine(engine).send_sync(
+    save_engine(input, engine).send_sync(
         crate::stablecoin_actor(input, position),
         &Internal::WithdrawApproved { amount, to },
     )

@@ -65,6 +65,7 @@ pub(crate) fn request(
         "Protocol is frozen"
     );
     clock::read_clock(
+        input,
         engine,
         Pending::GenerateDebt {
             position: from.account_id,
@@ -158,7 +159,7 @@ pub(crate) fn finish(
     let definition = engine.parameters.stablecoin_definition_id;
     let token_program_id = engine.parameters.token_program_id;
     accrued
-        .attach(save_engine(engine))
+        .attach(save_engine(input, engine))
         .send(
             SyncMessage::new(
                 Actor::new(definition, token_program_id),

@@ -17,7 +17,9 @@ use stablecoin_core::{
     AdminAction, Engine, Internal, Pending, ProtocolParameters, RedemptionPriceState,
 };
 
-use crate::{accrue_stability_fee::accrue, checks, clock, engine_actor, engine_state, save_engine};
+use crate::{
+    accrue_stability_fee::accrue, checks, clock, engine_actor, engine_state, liquidate, save_engine,
+};
 
 /// At the seat, signed by the seat's account as a root message: forward `action` to the engine.
 ///
@@ -40,8 +42,8 @@ pub(crate) fn apply(input: &ReceiveInput, from: Actor, action: AdminAction) -> R
     let engine = engine_state(input);
     let signer = from.account_id;
     match action {
-        AdminAction::Freeze => set_frozen(engine, signer, true),
-        AdminAction::Unfreeze => set_frozen(engine, signer, false),
+        AdminAction::Freeze => set_frozen(input, engine, signer, true),
+        AdminAction::Unfreeze => set_frozen(input, engine, signer, false),
         AdminAction::ResetRedemptionRateController => {
             require!(
                 INVALID_INPUT,
@@ -49,15 +51,15 @@ pub(crate) fn apply(input: &ReceiveInput, from: Actor, action: AdminAction) -> R
                     || signer == engine.parameters.freeze_authority_account_id,
                 "Signer is neither the protocol's admin nor its freeze authority"
             );
-            clock::read_clock(engine, Pending::ResetController)
+            clock::read_clock(input, engine, Pending::ResetController)
         }
         AdminAction::SetStabilityFeePerMillisecond { new_rate } => {
             assert_admin(&engine, signer);
             checks::assert_stability_fee_in_band(new_rate, "new_stability_fee_per_millisecond");
-            clock::read_clock(engine, Pending::SetStabilityFee { new_rate })
+            clock::read_clock(input, engine, Pending::SetStabilityFee { new_rate })
         }
         AdminAction::SetMinimumCollateralizationRatio { new_ratio } => {
-            change(engine, signer, |parameters| {
+            change(input, engine, signer, |parameters| {
                 checks::assert_collateralization_ratio_in_band(
                     new_ratio,
                     "new_minimum_collateralization_ratio",
@@ -68,7 +70,7 @@ pub(crate) fn apply(input: &ReceiveInput, from: Actor, action: AdminAction) -> R
         AdminAction::SetControllerGains {
             new_proportional_gain,
             new_integral_gain,
-        } => change(engine, signer, |parameters| {
+        } => change(input, engine, signer, |parameters| {
             checks::assert_controller_gains_in_band(new_proportional_gain, new_integral_gain);
             parameters.controller_proportional_gain = new_proportional_gain;
             parameters.controller_integral_gain = new_integral_gain;
@@ -76,7 +78,7 @@ pub(crate) fn apply(input: &ReceiveInput, from: Actor, action: AdminAction) -> R
         AdminAction::SetMarketPriceOracle {
             oracle_account_id,
             oracle_program_id,
-        } => change(engine, signer, |parameters| {
+        } => change(input, engine, signer, |parameters| {
             checks::assert_oracle_program_is_set(oracle_program_id);
             parameters.market_price_oracle_id = oracle_account_id;
             parameters.market_price_oracle_program_id = oracle_program_id;
@@ -84,7 +86,7 @@ pub(crate) fn apply(input: &ReceiveInput, from: Actor, action: AdminAction) -> R
         AdminAction::SetTimingParameters {
             minimum_milliseconds_between_rate_updates,
             maximum_oracle_price_age_milliseconds,
-        } => change(engine, signer, |parameters| {
+        } => change(input, engine, signer, |parameters| {
             checks::assert_timing_milliseconds_in_band(
                 minimum_milliseconds_between_rate_updates,
                 "new_minimum_milliseconds_between_rate_updates",
@@ -100,18 +102,18 @@ pub(crate) fn apply(input: &ReceiveInput, from: Actor, action: AdminAction) -> R
         }),
         AdminAction::SetAdmin {
             new_admin_account_id,
-        } => change(engine, signer, |parameters| {
+        } => change(input, engine, signer, |parameters| {
             parameters.admin_account_id = new_admin_account_id;
         }),
         AdminAction::SetFreezeAuthority {
             new_freeze_authority_account_id,
-        } => change(engine, signer, |parameters| {
+        } => change(input, engine, signer, |parameters| {
             parameters.freeze_authority_account_id = new_freeze_authority_account_id;
         }),
         AdminAction::SetDebtLimits {
             minimum_debt_amount,
             debt_ceiling,
-        } => change(engine, signer, |parameters| {
+        } => change(input, engine, signer, |parameters| {
             require!(
                 INVALID_INPUT,
                 stablecoin_core::debt_limits::valid_debt_limits(minimum_debt_amount, debt_ceiling),
@@ -120,6 +122,17 @@ pub(crate) fn apply(input: &ReceiveInput, from: Actor, action: AdminAction) -> R
             parameters.minimum_debt_amount = minimum_debt_amount;
             parameters.debt_ceiling = debt_ceiling;
         }),
+        AdminAction::SetLiquidationActor {
+            liquidation_account_id,
+            liquidation_program_id,
+        } => {
+            assert_admin(&engine, signer);
+            liquidate::set_liquidation_actor(
+                input,
+                engine,
+                Actor::new(liquidation_account_id, liquidation_program_id),
+            )
+        }
     }
 }
 
@@ -133,32 +146,38 @@ fn assert_admin(engine: &Engine, signer: AccountId) {
 
 /// The shape of the plain setters: the admin signed, `mutate` checks the band and writes.
 fn change(
+    input: &ReceiveInput,
     mut engine: Engine,
     signer: AccountId,
     mutate: impl FnOnce(&mut ProtocolParameters),
 ) -> Response {
     assert_admin(&engine, signer);
     mutate(&mut engine.parameters);
-    parameters_changed(engine)
+    parameters_changed(input, engine)
 }
 
-fn parameters_changed(engine: Engine) -> Response {
+fn parameters_changed(input: &ReceiveInput, engine: Engine) -> Response {
     let event = ParametersChanged {
         parameters: engine.parameters.clone(),
     }
     .to_program_event();
-    save_engine(engine).event(event)
+    save_engine(input, engine).event(event)
 }
 
 /// Idempotent: freezing a frozen protocol (or unfreezing an unfrozen one) succeeds.
-fn set_frozen(mut engine: Engine, signer: AccountId, is_frozen: bool) -> Response {
+fn set_frozen(
+    input: &ReceiveInput,
+    mut engine: Engine,
+    signer: AccountId,
+    is_frozen: bool,
+) -> Response {
     require!(
         INVALID_INPUT,
         signer == engine.parameters.freeze_authority_account_id,
         "Signer is not the protocol's freeze authority"
     );
     engine.parameters.is_frozen = is_frozen;
-    save_engine(engine).event(FrozenChanged { is_frozen }.to_program_event())
+    save_engine(input, engine).event(FrozenChanged { is_frozen }.to_program_event())
 }
 
 /// At the engine, on the clock's reply: accrue at the OLD rate up to `now`, then store the new
@@ -175,7 +194,7 @@ pub(crate) fn finish_set_stability_fee(
         parameters: engine.parameters.clone(),
     }
     .to_program_event();
-    accrued.attach(save_engine(engine)).event(event)
+    accrued.attach(save_engine(input, engine)).event(event)
 }
 
 /// At the engine, on the clock's reply: re-anchor the redemption price at its current
@@ -185,7 +204,7 @@ pub(crate) fn finish_set_stability_fee(
 /// that does change the collateralization of positions with debt: a withdrawal checks against
 /// the unclamped projection.
 pub(crate) fn finish_reset_controller(
-    _input: &ReceiveInput,
+    input: &ReceiveInput,
     mut engine: Engine,
     now: u64,
 ) -> Response {
@@ -202,7 +221,7 @@ pub(crate) fn finish_reset_controller(
         controller_integral_term: 0,
         last_updated_at: now,
     };
-    save_engine(engine)
+    save_engine(input, engine)
 }
 
 #[cfg(test)]

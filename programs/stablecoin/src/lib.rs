@@ -20,8 +20,8 @@ use lee_core::{
 use program_revert::{revert, UnwrapOrRevert as _, INVALID_INPUT};
 pub use stablecoin_core as core;
 use stablecoin_core::{
-    compute_engine_pda, AdminAction, Engine, InitializeArgs, Internal, Message, Position,
-    StablecoinState,
+    compute_engine_pda, AdminAction, Engine, InitializeArgs, Internal, LiquidatableEngine, Message,
+    Position, StablecoinState,
 };
 
 mod accrue_stability_fee;
@@ -32,6 +32,7 @@ mod close_position;
 mod deposit_collateral;
 mod generate_debt;
 mod initialize;
+mod liquidate;
 mod open_position;
 mod oracle;
 mod refresh_globals;
@@ -131,6 +132,28 @@ fn handle_internal(input: &ReceiveInput) -> Response {
             collateral_holding,
             amount,
         } => open_position::fund(input, collateral_holding, amount),
+        Internal::LiquidationQuery { collateral_to } => liquidate::report(input, collateral_to),
+        Internal::LiquidationRequest {
+            collateral_to,
+            collateral_amount,
+            normalized_debt_amount,
+        } => liquidate::request(
+            input,
+            sender(input),
+            collateral_to,
+            collateral_amount,
+            normalized_debt_amount,
+        ),
+        Internal::Seize {
+            collateral_to,
+            collateral_amount,
+            normalized_debt_amount,
+        } => liquidate::seize(
+            input,
+            collateral_to,
+            collateral_amount,
+            normalized_debt_amount,
+        ),
     }
 }
 
@@ -268,6 +291,20 @@ fn handle_public(input: &ReceiveInput) -> Response {
                 debt_ceiling,
             },
         ),
+        Message::SetLiquidationActor {
+            liquidation_account_id,
+            liquidation_program_id,
+        } => admin::forward(
+            input,
+            AdminAction::SetLiquidationActor {
+                liquidation_account_id,
+                liquidation_program_id,
+            },
+        ),
+        Message::Liquidate {
+            position,
+            collateral_to,
+        } => liquidate::liquidate(input, position, collateral_to),
     }
 }
 
@@ -280,7 +317,10 @@ fn sent_by_configured_oracle(input: &ReceiveInput) -> bool {
         return false;
     };
     match StablecoinState::decode(&input.pre_state) {
-        Some(StablecoinState::Engine(engine)) => {
+        Some(
+            StablecoinState::Engine(engine)
+            | StablecoinState::LiquidatableEngine(LiquidatableEngine { engine, .. }),
+        ) => {
             from == Actor::new(
                 engine.parameters.market_price_oracle_id,
                 engine.parameters.market_price_oracle_program_id,
@@ -318,7 +358,10 @@ fn engine_actor(input: &ReceiveInput) -> Actor {
 /// - `"this actor is not the engine"` when the receiver holds no engine state.
 fn engine_state(input: &ReceiveInput) -> Engine {
     match StablecoinState::decode(&input.pre_state) {
-        Some(StablecoinState::Engine(engine)) => engine,
+        Some(
+            StablecoinState::Engine(engine)
+            | StablecoinState::LiquidatableEngine(LiquidatableEngine { engine, .. }),
+        ) => engine,
         Some(StablecoinState::Position(_)) | None => {
             revert!(INVALID_INPUT, "this actor is not the engine")
         }
@@ -332,14 +375,23 @@ fn engine_state(input: &ReceiveInput) -> Engine {
 fn position_state(input: &ReceiveInput) -> Position {
     match StablecoinState::decode(&input.pre_state) {
         Some(StablecoinState::Position(position)) => position,
-        Some(StablecoinState::Engine(_)) | None => {
+        Some(StablecoinState::Engine(_) | StablecoinState::LiquidatableEngine(_)) | None => {
             revert!(INVALID_INPUT, "this account has no position")
         }
     }
 }
 
-fn save_engine(engine: Engine) -> Response {
-    Response::set_state(StablecoinState::Engine(engine).encode())
+/// Saves the engine, under the variant that keeps the liquidation actor it is configured with.
+fn save_engine(input: &ReceiveInput, engine: Engine) -> Response {
+    let state = match StablecoinState::liquidation_actor(&input.pre_state) {
+        Some(liquidation) => StablecoinState::LiquidatableEngine(LiquidatableEngine {
+            liquidation_account_id: liquidation.account_id,
+            liquidation_program_id: liquidation.program_account_id,
+            engine,
+        }),
+        None => StablecoinState::Engine(engine),
+    };
+    Response::set_state(state.encode())
 }
 
 fn save_position(position: Position) -> Response {

@@ -173,7 +173,9 @@ pub(crate) fn fund(input: &ReceiveInput, collateral_holding: AccountId, amount: 
 /// The receiver has no position yet.
 fn assert_no_state(input: &ReceiveInput) {
     match StablecoinState::decode(&input.pre_state) {
-        Some(StablecoinState::Engine(_)) => revert!(INVALID_INPUT, "this actor is the engine"),
+        Some(StablecoinState::Engine(_) | StablecoinState::LiquidatableEngine(_)) => {
+            revert!(INVALID_INPUT, "this actor is the engine")
+        }
         Some(StablecoinState::Position(_)) => {
             revert!(INVALID_INPUT, "this account already has a position")
         }

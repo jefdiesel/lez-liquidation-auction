@@ -17,7 +17,7 @@ use crate::{clock, engine_state, oracle};
 
 /// At the engine, from anyone: park the poke and ask the clock for the time.
 pub(crate) fn update_redemption_rate(input: &ReceiveInput) -> Response {
-    clock::read_clock(engine_state(input), Pending::UpdateRedemptionRate)
+    clock::read_clock(input, engine_state(input), Pending::UpdateRedemptionRate)
 }
 
 /// At the engine, on the clock's reply: check the interval, then ask the oracle.

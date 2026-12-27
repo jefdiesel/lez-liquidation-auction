@@ -132,7 +132,7 @@ pub(crate) fn initialize_engine(
         },
         pending: None,
     };
-    clock::read_clock(engine, Pending::Initialize)
+    clock::read_clock(input, engine, Pending::Initialize)
 }
 
 /// At the engine, on the clock's reply: stamp both timestamps with `now` and announce it.
@@ -144,7 +144,7 @@ pub(crate) fn finish(input: &ReceiveInput, mut engine: Engine, now: u64) -> Resp
         stablecoin_definition: engine.parameters.stablecoin_definition_id,
     }
     .to_program_event();
-    save_engine(engine).event(event)
+    save_engine(input, engine).event(event)
 }
 
 fn assert_from_program_account(input: &ReceiveInput, from: Actor) {

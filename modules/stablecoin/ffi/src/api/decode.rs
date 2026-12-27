@@ -1,7 +1,7 @@
 use lee_core::account::{AccountId, Actor};
 use serde_json::{json, Value};
 use stablecoin_core::{
-    compute_engine_pda, Engine, ProtocolParameters, RedemptionPriceState, StabilityFeeAccumulator,
+    compute_engine_pda, Engine, LiquidatableEngine, ProtocolParameters, RedemptionPriceState, StabilityFeeAccumulator,
     StablecoinState,
 };
 
@@ -18,7 +18,10 @@ pub(super) fn engine(program: AccountId, read: &AccountRead) -> Result<Engine, S
         return Err(StablecoinApiError::new("not_initialized"));
     }
     match borsh::from_slice(&bytes) {
-        Ok(StablecoinState::Engine(engine)) => Ok(engine),
+        Ok(
+            StablecoinState::Engine(engine)
+            | StablecoinState::LiquidatableEngine(LiquidatableEngine { engine, .. }),
+        ) => Ok(engine),
         _ => Err(StablecoinApiError::new("invalid_engine_data")),
     }
 }

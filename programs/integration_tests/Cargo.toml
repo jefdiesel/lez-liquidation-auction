@@ -65,6 +65,10 @@ path = "tests/stablecoin.rs"
 name = "stablecoin_cycles"
 path = "tests/stablecoin_cycles.rs"
 
+[[test]]
+name = "stablecoin_liquidation"
+path = "tests/stablecoin_liquidation.rs"
+
 [dependencies]
 program-revert = { path = "../common/revert" }
 amm_core = { workspace = true }
@@ -86,6 +90,8 @@ token_mint_authority_core = { workspace = true }
 token-mint-authority-methods = { path = "../token_mint_authority/methods" }
 stablecoin_core = { workspace = true }
 stablecoin-methods = { path = "../stablecoin/methods" }
+liquidation_core = { workspace = true }
+liquidation-methods = { path = "../liquidation/methods" }
 integration-test-methods = { path = "methods" }
 clock_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
 # LEZ's system programs, prebuilt (`artifacts`): the tests deploy its clock.

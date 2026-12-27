@@ -66,7 +66,7 @@ pub(crate) fn read_price(
     let requests = request_price(input, &mut engine, now, hard);
     requests
         .into_iter()
-        .fold(save_engine(engine), Response::send)
+        .fold(save_engine(input, engine), Response::send)
 }
 
 /// At the engine, from the engine itself: the oracle must have replied by now.
@@ -111,10 +111,10 @@ pub(crate) fn on_reply(input: &ReceiveInput) -> Response {
                 now,
             }
             .to_program_event();
-            return save_engine(engine).event(event);
+            return save_engine(input, engine).event(event);
         }
     }
-    save_engine(engine)
+    save_engine(input, engine)
 }
 
 /// Validate the reply and return the fixed-point price in collateral per stablecoin.

@@ -271,6 +271,34 @@
           "type": "u128"
         }
       ]
+    },
+    {
+      "name": "SetLiquidationActor",
+      "tag": 21,
+      "fields": [
+        {
+          "name": "liquidation_account_id",
+          "type": "account_id"
+        },
+        {
+          "name": "liquidation_program_id",
+          "type": "account_id"
+        }
+      ]
+    },
+    {
+      "name": "Liquidate",
+      "tag": 22,
+      "fields": [
+        {
+          "name": "position",
+          "type": "account_id"
+        },
+        {
+          "name": "collateral_to",
+          "type": "account_id"
+        }
+      ]
     }
   ],
   "state_types": [
@@ -352,6 +380,20 @@
       "selector": "875f82465beee407",
       "type": {
         "defined": "FrozenChanged"
+      }
+    },
+    {
+      "name": "PositionLiquidated",
+      "selector": "f1fd16f907cce86f",
+      "type": {
+        "defined": "PositionLiquidated"
+      }
+    },
+    {
+      "name": "LiquidationActorChanged",
+      "selector": "8efc17a50fad8b68",
+      "type": {
+        "defined": "LiquidationActorChanged"
       }
     }
   ],
@@ -486,6 +528,41 @@
       ]
     },
     {
+      "name": "LiquidatableEngine",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "liquidation_account_id",
+          "type": "account_id",
+          "docs": "The only actor whose `Message::Liquidate` the engine accepts, as its account and\nits program. First, so that they can be read without decoding the engine."
+        },
+        {
+          "name": "liquidation_program_id",
+          "type": "account_id"
+        },
+        {
+          "name": "engine",
+          "type": {
+            "defined": "Engine"
+          }
+        }
+      ]
+    },
+    {
+      "name": "LiquidationActorChanged",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "liquidation_account_id",
+          "type": "account_id"
+        },
+        {
+          "name": "liquidation_program_id",
+          "type": "account_id"
+        }
+      ]
+    },
+    {
       "name": "ParametersChanged",
       "kind": "struct",
       "fields": [
@@ -610,6 +687,27 @@
               "type": "bool"
             }
           ]
+        },
+        {
+          "name": "Liquidate",
+          "fields": [
+            {
+              "name": "position",
+              "type": "account_id"
+            },
+            {
+              "name": "collateral_to",
+              "type": "account_id"
+            },
+            {
+              "name": "collateral_amount",
+              "type": "u128"
+            },
+            {
+              "name": "normalized_debt_amount",
+              "type": "u128"
+            }
+          ]
         }
       ]
     },
@@ -653,6 +751,32 @@
         {
           "name": "owner",
           "type": "account_id"
+        }
+      ]
+    },
+    {
+      "name": "PositionLiquidated",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "owner",
+          "type": "account_id"
+        },
+        {
+          "name": "collateral_to",
+          "type": "account_id"
+        },
+        {
+          "name": "collateral_seized",
+          "type": "u128"
+        },
+        {
+          "name": "debt_to_cover",
+          "type": "u128"
+        },
+        {
+          "name": "normalized_debt_removed",
+          "type": "u128"
         }
       ]
     },
@@ -865,6 +989,17 @@
               "name": "0",
               "type": {
                 "defined": "Position"
+              }
+            }
+          ]
+        },
+        {
+          "name": "LiquidatableEngine",
+          "fields": [
+            {
+              "name": "0",
+              "type": {
+                "defined": "LiquidatableEngine"
               }
             }
           ]
