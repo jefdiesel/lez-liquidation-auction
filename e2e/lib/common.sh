@@ -8,8 +8,9 @@
 #
 # Needs FEE_PAYER (a funded public account) and LEE_WALLET_HOME_DIR (a wallet holding its key).
 # STEP_TIMEOUT (default 300) fails a step that takes longer, in seconds. --private also needs
-# RISC0_DEV_MODE=1 and reads PRIVATE_FEE_BUDGET (default 1000000000), the native balance each
-# private account gets for its fees.
+# RISC0_DEV_MODE=1 (or E2E_REAL_PROOFS=1, to really prove every private call) and reads
+# PRIVATE_FEE_BUDGET (default 1000000000), the native balance each private account gets for its
+# fees.
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
@@ -24,7 +25,7 @@ e2e_init() {
   export LEE_WALLET_HOME_DIR
   step_timeout="${STEP_TIMEOUT:-300}"
   fee_budget="${PRIVATE_FEE_BUDGET:-1000000000}"
-  if [ "$private" = 1 ] && [ "${RISC0_DEV_MODE:-}" != 1 ]; then
+  if [ "$private" = 1 ] && [ "${RISC0_DEV_MODE:-}" != 1 ] && [ "${E2E_REAL_PROOFS:-}" != 1 ]; then
     echo "set RISC0_DEV_MODE=1, and start the sequencer with it: real proving takes tens of minutes per private call" >&2
     exit 1
   fi

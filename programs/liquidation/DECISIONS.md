@@ -87,10 +87,19 @@ The address has its own domain and is derived from the auction's id, which is it
 
 **Result.** Private bids proven once and settled 0, 12 and 60 seconds later all pass, each at the discount of the moment it settles, also under a blinded sender. The collateral goes to a private holding through the mailbox, which its owner then receives (tested).
 
+With real proofs (`RISC0_DEV_MODE=0`, r0vm 3.1.0, Mac mini M4 with 16 GB, on a `V03State`):
+
+| Test | Proofs | Time per proof |
+|---|---|---|
+| `a_private_bid_can_be_the_last_one` | 4, the bid last | 282, 230, 256 and 324 s |
+| `a_private_account_triggers_a_liquidation` | 1 | 288 s |
+
+Each proof peaked at about 9.4 GB of memory.
+
 **Trade-off.**
 - The bid's amount, its minimum, the collateral bought and both destination ids are public.
 - The bidder does not know the exact fill in advance. The minimum protects them.
-- Another bid that lands first can take the rest of the lot. The later one then fails.
+- A private bid takes over 5 minutes to prove on that machine. A public bid can land first and take the rest of the lot; the private one may then fail.
 - Bid fees paid privately were not tested.
 
 ## 7. Loan accounts are public
@@ -109,3 +118,25 @@ The address has its own domain and is derived from the auction's id, which is it
 - Every rounding goes against the bidder and the liquidator.
 - There is no minimum bid. A bidder can leave a few units unsold, and the shortfall is recorded only when somebody buys them.
 - The discount stops at its maximum and the auction does not restart. If the market falls further than that, it waits for a bidder.
+
+## 9. On a local sequencer
+
+`e2e/suites/liquidation.sh` and `liquidation-private.sh` run the programs through `spel` against a LEZ v0.4.1 sequencer.
+
+| Suite | Mode | Result |
+|---|---|---|
+| `liquidation` | dev mode, and `RISC0_DEV_MODE=0` | 70 of 70 checks each |
+| `liquidation-private` | dev mode only | 43 of 43 checks |
+
+Fees the sequencer charged in the `RISC0_DEV_MODE=0` run, at 8 units per gas:
+
+| Call | Execution gas | Storage gas | Fee |
+|---|---|---|---|
+| Liquidate | 541,852 | 1,293 | 4,345,160 |
+| Bid | 167,780 | 1,269 | 1,352,392 |
+| Last bid | 197,749 | 1,269 | 1,592,144 |
+| Claim | 68,875 | 913 | 558,304 |
+| Liquidate, reverted | 304,680 | 1,326 | 2,448,048 |
+
+- `spel` refuses a healthy position in simulation, for free. A liquidation signed while the position is unhealthy and sent after the owner repaid reverts on chain: nothing moves, but the keeper pays the fee.
+- The suites set the liquidation ratio just under the borrowing ratio and the highest stability fee, so a loan turns unhealthy in about three minutes. These are test values.

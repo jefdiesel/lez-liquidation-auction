@@ -13,13 +13,16 @@
 # ${TMPDIR:-/tmp}/lez-programs-e2e.XXXXXX per run). Build the binaries with
 # `e2e/build-tools.sh lez <LEZ_DIR>`.
 #
+# SEQUENCER_PORT (default 3040) and SEQUENCER_METRICS_PORT (default 9000) move its two ports.
+#
 # Everything (sequencer home, wallet, logs) stays in WORK_DIR. A WORK_DIR you name is emptied
 # first, but only if it is empty already or an earlier run's (it holds $E2E_MARKER), and not
-# while that run is alive. The sequencer listens on 127.0.0.1:3040, where LEZ's debug wallet
-# config points.
+# while that run is alive. The sequencer listens on 127.0.0.1, and the wallet's config is pointed
+# at it.
 
 # Proofs are faked and not verified: the sequencer, the wallet and spel all read this.
-export RISC0_DEV_MODE=1
+# RISC0_DEV_MODE=0 makes them real: slow for every private call, no difference for public ones.
+export RISC0_DEV_MODE="${RISC0_DEV_MODE:-1}"
 
 # LEZ's published test secret for the public account its local genesis funds
 # (lez/sequencer/service/networks/local.json). Debug networks only.
@@ -79,8 +82,9 @@ chain_init() {
 
   # Before touching WORK_DIR: a run already using these ports may be using it too.
   # Another sequencer on them would also answer for ours, and the suites would run on its chain.
+  SEQUENCER_PORT="${SEQUENCER_PORT:-3040}"
   local port
-  for port in 3040 9000; do
+  for port in "$SEQUENCER_PORT" "${SEQUENCER_METRICS_PORT:=9000}"; do
     if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
       chain_fail "127.0.0.1:$port is in use (a sequencer already running?): stop it first"
     fi
@@ -114,7 +118,10 @@ chain_start() {
   local home="$WORK_DIR/sequencer"
   chain_step sequencer-setup "$SEQUENCER_BIN" setup "$home" --config "$SEQ_TEMPLATE" \
     --funding-public-key "$LEZ_DEBUG_FUNDING_KEY" --create-channel
-  (cd "$home" && RUST_LOG=info,risc0_zkvm=warn exec "$SEQUENCER_BIN" start "$home") \
+  (cd "$home" && RUST_LOG=info,risc0_zkvm=warn exec "$SEQUENCER_BIN" start "$home" \
+    --rpc-listen-address "127.0.0.1:$SEQUENCER_PORT" \
+    --metrics-listen-address "127.0.0.1:$SEQUENCER_METRICS_PORT" \
+    --gossip-listen-addr 127.0.0.1:0) \
     >"$LOG_DIR/sequencer.log" 2>&1 &
   SEQ_PID=$!
   trap chain_stop EXIT
@@ -124,8 +131,14 @@ chain_start() {
   mkdir -p "$LEE_WALLET_HOME_DIR"
   # LEZ's debug config sleeps 30s between polls, so every transaction would take at least that.
   # seq_tx_poll_max_blocks counts polls, not blocks: 210 keeps the 7 minutes it waits in total.
-  jq '.seq_poll_timeout = "2s" | .seq_tx_poll_max_blocks = 210' "$WALLET_TEMPLATE" \
+  jq --arg address "http://127.0.0.1:$SEQUENCER_PORT" '.sequencer.sequencer_addr = $address
+    | .seq_poll_timeout = "2s" | .seq_tx_poll_max_blocks = 210' "$WALLET_TEMPLATE" \
     >"$LEE_WALLET_HOME_DIR/wallet_config.json"
+
+  local address
+  address="$(jq -r .sequencer.sequencer_addr "$LEE_WALLET_HOME_DIR/wallet_config.json")"
+  [ "$address" = "http://127.0.0.1:$SEQUENCER_PORT" ] || chain_fail "the wallet points at $address"
+  chain_log "Wallet: $address"
 
   local _
   for _ in $(seq 1 60); do

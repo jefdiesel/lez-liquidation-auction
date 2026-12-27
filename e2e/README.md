@@ -28,6 +28,8 @@ suite, `<program>-module`, drives a Logos core module and `lez_core` through a h
 | `nft-private` | private holdings, prints and sealed transfers, a copy waiting for its holder, a recipient in a second wallet |
 | `token_mint_authority` | faucet claims into existing and fresh holdings, cooldown, refusals |
 | `token_mint_authority-private` | faucet claims by private claimants |
+| `liquidation` | borrow, go unhealthy, liquidate, partial bids, a capped last bid, the claim; a liquidation the chain refuses |
+| `liquidation-private` | a last bid from a private stablecoin holding |
 | `token-module` | `token_module`: create, initialize, transfer, burn, mint, the mint authority (also minting into its own holding), revocation; refusals before sending and in simulation |
 | `nft-module` | `nft_module`: create, initialize, print, transfer, burn; refusals before sending and in simulation |
 | `oracle-module` | `oracle_module`: a key creates its feed, opens a window and moves its price; anyone records and publishes, the source paying for its own record; refusals before sending |
@@ -61,8 +63,12 @@ included, goes to `WORK_DIR`: by default a new `${TMPDIR:-/tmp}/lez-programs-e2e
 run, which it prints. A `WORK_DIR` you set is emptied first, if it is empty or an earlier run's
 and that run has ended; it refuses any other.
 
+`RISC0_DEV_MODE=0` turns dev mode off. Public calls need no proof, so their suites run as before;
+a private suite also needs `E2E_REAL_PROOFS=1` and a longer `STEP_TIMEOUT`, and proves every
+private call for minutes. `SEQUENCER_PORT` and `SEQUENCER_METRICS_PORT` move the sequencer's ports.
+
 A suite also runs on its own against a sequencer you started, testnet included (the private
-suites need a dev-mode sequencer); each header says how. `<PROGRAM>_PROGRAM` (`TOKEN_PROGRAM`,
+suites need a dev-mode sequencer, or real proofs); each header says how. `<PROGRAM>_PROGRAM` (`TOKEN_PROGRAM`,
 `NFT_PROGRAM`, `TOKEN_MINT_AUTHORITY_PROGRAM`) reuses a deployed program instead of deploying
 `target/guest/<program>.bin`; `<PROGRAM>_PROGRAM_BIN` names the binary deployed there, for a
 module suite that checks it (`run.sh` sets both). A suite that deploys a program itself deploys

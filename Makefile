@@ -8,7 +8,7 @@ clippy:
 	RISC0_SKIP_BUILD=1 cargo clippy --workspace --all-targets -- -D warnings
 
 # Every guest crate, all ported to the actor model.
-GUEST_PROGRAMS := nft token twap_oracle token_mint_authority ata amm stablecoin integration_tests
+GUEST_PROGRAMS := nft token twap_oracle token_mint_authority ata amm stablecoin liquidation integration_tests
 
 clippy-guest:
 	for program in $(GUEST_PROGRAMS); do \
@@ -47,7 +47,7 @@ fmt:
 
 # Program IDLs, generated from their core crates, which mark their message enum, state types
 # and event trait. `make idl PROGRAM=<name>` generates only that one.
-IDL_PROGRAMS := token nft twap_oracle token_mint_authority ata amm stablecoin
+IDL_PROGRAMS := token nft twap_oracle token_mint_authority ata amm stablecoin liquidation
 
 idl:
 	@if [ -n "$(PROGRAM)" ] && ! echo " $(IDL_PROGRAMS) " | grep -q " $(PROGRAM) "; then \
