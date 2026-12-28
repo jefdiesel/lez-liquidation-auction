@@ -1489,7 +1489,7 @@ fn charge(
 }
 
 #[test]
-#[ignore = "cycle measurement; run explicitly with --ignored --nocapture"]
+#[ignore = "cycle measurement; run with --include-ignored, and --nocapture for the figures"]
 fn every_step_fits_a_block_many_times() {
     let (mut world, user, [alice, bob]) = auction_world(price_actor);
     publish_price(&mut world, QUOTE);

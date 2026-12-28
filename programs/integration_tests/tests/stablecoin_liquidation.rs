@@ -304,10 +304,17 @@ fn the_liquidation_actor_cannot_be_the_price_oracle() {
         refused,
     );
     assert_eq!(engine_bytes(&world), before);
-    // Any other actor is the admin's choice, and does not stop a liquidation.
-    let silent = Actor::new(house.account_id, SOURCE);
-    admin(&mut world, &set_oracle(silent)).expect("another program's actor is accepted");
-    liquidate(&mut world, user.id(), 0).expect("the position is liquidated");
+    // Any other actor is the admin's choice, and does not stop a liquidation: the engine compares
+    // the account and the program, here and when it routes a message.
+    let state = world.state.clone();
+    for near in [
+        Actor::new(house.account_id, SOURCE),
+        Actor::new(account(&world.admin), house.program_account_id),
+    ] {
+        world.state = state.clone();
+        admin(&mut world, &set_oracle(near)).expect("another actor is accepted");
+        liquidate(&mut world, user.id(), 0).expect("the position is liquidated");
+    }
 
     let mut world = world_before_the_configuration();
     admin(&mut world, &set_oracle(house)).expect("no liquidation actor is set yet");
@@ -703,7 +710,7 @@ fn charge(world: &mut World, position: AccountId, nonce: u64) -> u64 {
 }
 
 #[test]
-#[ignore = "cycle measurement; run explicitly with --ignored --nocapture"]
+#[ignore = "cycle measurement; run with --include-ignored, and --nocapture for the figures"]
 fn a_liquidation_fits_the_cycle_budget() {
     let (mut world, user) = world_at_the_ratio();
     tick(&mut world.state, T0 + SIX_DAYS);

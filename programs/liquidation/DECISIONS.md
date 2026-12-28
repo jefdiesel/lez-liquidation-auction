@@ -7,7 +7,7 @@ RISC0_DEV_MODE=1 cargo test -p integration_tests --test stablecoin_auction \
   --test stablecoin_liquidation --test private_borrow -- --include-ignored
 ```
 
-Two tests run random auctions with a fixed seed, which they print. After every bid, the seized collateral is what was sold, rewarded, claimed and is still held, and the stablecoin burned is the debt cleared.
+Two tests are random, with a fixed seed that they print. `random_auctions_keep_their_books` runs six auctions through the guests. After every bid, the seized collateral is what was sold, rewarded, claimed and is still held, and the stablecoin burned is the debt cleared. A unit test in `liquidation_core` puts random bids on 2,000 lots and checks that none takes more than is left or beats the discounted price.
 
 ## 1. Trigger price
 
@@ -109,12 +109,12 @@ With real proofs (`RISC0_DEV_MODE=0`, r0vm 3.1.0, Mac mini M4 with 16 GB, on a `
 | `a_private_bid_can_be_the_last_one` | 4, the bid last | 282, 230, 256 and 324 s |
 | `a_private_account_triggers_a_liquidation` | 1 | 288 s |
 
-Each proof peaked at about 9.4 GB of memory. These proofs, and those of section 9, were made with commit `22c903c` or earlier ones. The bid and both programs have changed since, so they do not cover this version.
+Each proof peaked at about 9.4 GB of memory. These proofs, and the five of section 9, were made with commit `22c903c` or earlier ones. The bid and both programs have changed since, so they do not cover this version.
 
 **Trade-off.**
 - The bid's amount, its minimum, the collateral bought and both destination ids are public.
 - The bidder does not know the exact fill in advance. The minimum protects them.
-- A private bid takes over 5 minutes to prove on that machine. A public bid can land first and take the rest of the lot; the private one may then fail.
+- A private bid takes 5 to 8 minutes to prove on that machine. A public bid can land first and take the rest of the lot; the private one may then fail.
 - Bid fees paid privately were not tested.
 
 ## 7. Loan accounts are public
@@ -147,18 +147,19 @@ Each proof peaked at about 9.4 GB of memory. These proofs, and those of section 
 
 | Suite | Mode | Result |
 |---|---|---|
-| `liquidation` | dev mode, and `RISC0_DEV_MODE=0` | 70 of 70 checks each |
-| `liquidation-private` | dev mode only | 43 of 43 checks |
+| `liquidation` | dev mode, and `RISC0_DEV_MODE=0` | 76 of 76 checks each |
+| `liquidation-private` | dev mode | 43 of 43 checks |
+| `liquidation-private`, at commit `22c903c` | `RISC0_DEV_MODE=0`, five real proofs on the Mac mini | 43 of 43 checks; the bid's proof took 467 s, the others 287 to 434 s |
 
-Fees the sequencer charged in the `RISC0_DEV_MODE=0` run, at 8 units per gas:
+Fees the sequencer charged in one dev-mode run, at 8 units per gas. They change a little from run to run, with the time that has passed:
 
 | Call | Execution gas | Storage gas | Fee |
 |---|---|---|---|
-| Liquidate | 541,852 | 1,293 | 4,345,160 |
-| Bid | 167,780 | 1,269 | 1,352,392 |
-| Last bid | 197,749 | 1,269 | 1,592,144 |
-| Claim | 68,875 | 913 | 558,304 |
-| Liquidate, reverted | 304,680 | 1,326 | 2,448,048 |
+| Liquidate | 546,331 | 1,293 | 4,380,992 |
+| Bid | 171,347 | 1,269 | 1,380,928 |
+| Last bid | 201,342 | 1,269 | 1,620,888 |
+| Claim | 69,071 | 913 | 559,872 |
+| Liquidate, reverted | 305,230 | 1,326 | 2,452,448 |
 
 - `spel` refuses a healthy position in simulation, for free. A liquidation signed while the position is unhealthy and sent after the owner repaid reverts on chain: nothing moves, but the keeper pays the fee.
 - The suites set the liquidation ratio just under the borrowing ratio and the highest stability fee, so a loan turns unhealthy in about three minutes. These are test values.
