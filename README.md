@@ -20,6 +20,8 @@ AI agents wrote most of the added code, and a separate AI agent reviewed it.
 
 [DECISIONS.md](programs/liquidation/DECISIONS.md) has the choices, their costs, the known limits and what each test result covers.
 
+**License:** what this copy adds or changes since `22305f1` is available under the [MIT License](LICENSE) and the [Apache License 2.0](LICENSE-APACHE), whichever you prefer. Logos's own code, including any of it reused in the added files, stays under their MIT License.
+
 Essential programs for the **Logos Execution Zone (LEZ)** — a zkVM-based execution environment built on [RISC Zero](https://risczero.com/). Programs run inside the RISC Zero zkVM (`riscv32im-risc0-zkvm-elf` target) and interact with the LEZ runtime via the `lee_core` library.
 
 ## Programs
