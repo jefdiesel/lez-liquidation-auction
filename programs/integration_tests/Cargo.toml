@@ -77,6 +77,10 @@ path = "tests/stablecoin_auction.rs"
 name = "stablecoin_liquidation"
 path = "tests/stablecoin_liquidation.rs"
 
+[[test]]
+name = "liquidation_ffi"
+path = "tests/liquidation_ffi.rs"
+
 [dependencies]
 program-revert = { path = "../common/revert" }
 amm_core = { workspace = true }
@@ -109,6 +113,7 @@ programs = { git = "https://github.com/logos-blockchain/logos-execution-zone.git
 alloy-primitives = { version = "1", default-features = false }
 serde = { workspace = true }
 stablecoin_ffi = { path = "../../modules/stablecoin/ffi" }
+liquidation_ffi = { path = "../../modules/liquidation/ffi" }
 # `MAX_GAS_EXEC`: the cap on a transaction's `gas_limit`, for the cycle measurements.
 fee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
 amm_ffi = { path = "../../modules/amm/ffi" }

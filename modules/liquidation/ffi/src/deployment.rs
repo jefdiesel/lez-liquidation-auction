@@ -1,0 +1,296 @@
+//! One liquidation program, the stablecoin it was initialized for, and their state at one block.
+
+use std::collections::BTreeMap;
+
+use clock_core::{clock_actor, ClockAccountData};
+use lee_core::account::{Account, AccountId, Actor};
+use liquidation_core::{
+    auction::{starting_price, QuoteDirection},
+    compute_house_pda, House, LiquidationState,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use stablecoin_core::{
+    math::{compute_current_accumulated_rate, compute_current_redemption_price_wide},
+    Engine, LiquidationConfig, StablecoinState,
+};
+use token_core::{TokenHolding, TokenState};
+use twap_oracle_core::{OraclePrice, OracleState};
+
+use crate::{
+    chain::{Chain, Rpc},
+    ids::{parse_id, with_ids},
+    LiquidationError, LiquidationResult,
+};
+
+/// Accounts read while no block was added, so that amounts of different accounts add up.
+pub(crate) struct Snapshot {
+    pub block: u64,
+    accounts: BTreeMap<AccountId, Account>,
+}
+
+impl Snapshot {
+    pub fn read(chain: &dyn Chain, ids: &[AccountId]) -> LiquidationResult<Self> {
+        let mut before = chain.last_block()?;
+        for _ in 0..4 {
+            let accounts = chain.accounts(ids)?;
+            let block = chain.last_block()?;
+            if block == before {
+                return Ok(Self {
+                    block,
+                    accounts: ids.iter().copied().zip(accounts).collect(),
+                });
+            }
+            before = block;
+        }
+        Err(LiquidationError("chain_moved_while_reading"))
+    }
+
+    pub fn state(&self, actor: Actor) -> &[u8] {
+        self.accounts.get(&actor.account_id).map_or(&[], |account| {
+            account.data.actor_state(actor.program_account_id).as_ref()
+        })
+    }
+
+    pub fn holding(&self, actor: Actor) -> Option<TokenHolding> {
+        match borsh::from_slice(self.state(actor)) {
+            Ok(TokenState::Holding(holding)) => Some(holding),
+            Ok(TokenState::Definition(_)) | Err(_) => None,
+        }
+    }
+}
+
+/// The house never changes once it is initialized.
+pub(crate) fn read_house(chain: &dyn Chain, program: AccountId) -> LiquidationResult<House> {
+    let id = compute_house_pda(program);
+    let accounts = chain.accounts(&[id])?;
+    let state = accounts
+        .first()
+        .map(|account| account.data.actor_state(program).as_ref())
+        .unwrap_or_default();
+    if state.is_empty() {
+        return Err(LiquidationError("not_initialized"));
+    }
+    match borsh::from_slice(state) {
+        Ok(LiquidationState::House(house)) => Ok(house),
+        _ => Err(LiquidationError("invalid_house_data")),
+    }
+}
+
+/// Why no position can be liquidated, or a request would be refused: a stable code and the words
+/// of the program where it has any.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Refusal(pub &'static str, pub &'static str);
+
+impl Refusal {
+    pub fn json(self) -> Value {
+        json!({"code": self.0, "message": self.1})
+    }
+}
+
+pub(crate) struct Deployment {
+    pub program: AccountId,
+    pub house: House,
+    pub config: Option<LiquidationConfig>,
+    pub engine: Engine,
+    /// The chain's clock: the time of its last block.
+    pub now: u64,
+    /// `None` when the feed's account holds no price in the TWAP oracle's layout.
+    pub quote: Option<OraclePrice>,
+}
+
+impl Deployment {
+    /// The accounts [`Self::from_snapshot`] needs.
+    pub fn accounts(house: &House) -> [AccountId; 3] {
+        [
+            house.host_engine_id,
+            house.price_feed_id,
+            clock_actor().account_id,
+        ]
+    }
+
+    pub fn from_snapshot(
+        program: AccountId,
+        house: House,
+        snapshot: &Snapshot,
+    ) -> LiquidationResult<Self> {
+        let (config, engine) = match borsh::from_slice(snapshot.state(house.host_engine())) {
+            Ok(StablecoinState::LiquidatableEngine(state)) => (Some(state.config), state.engine),
+            Ok(StablecoinState::Engine(engine)) => (None, engine),
+            _ => return Err(LiquidationError("invalid_engine_data")),
+        };
+        let clock: ClockAccountData = borsh::from_slice(snapshot.state(clock_actor()))
+            .map_err(|_| LiquidationError("invalid_clock"))?;
+        let quote = match borsh::from_slice(snapshot.state(house.price_feed())) {
+            Ok(OracleState::Price(price)) => Some(price),
+            _ => None,
+        };
+        Ok(Self {
+            program,
+            house,
+            config,
+            engine,
+            now: clock.timestamp,
+            quote,
+        })
+    }
+
+    pub fn token(&self, account: AccountId) -> Actor {
+        Actor::new(account, self.house.token_program_id)
+    }
+
+    pub fn own(&self, account: AccountId) -> Actor {
+        Actor::new(account, self.program)
+    }
+
+    /// The fee accumulator the engine would accrue to now.
+    pub fn accumulator(&self) -> u128 {
+        compute_current_accumulated_rate(
+            self.engine.fee.accumulated_rate_at_last_accrual,
+            self.engine.parameters.stability_fee_per_millisecond,
+            self.engine.fee.last_accrued_at,
+            self.now,
+        )
+    }
+
+    pub fn redemption_price(&self) -> alloy_primitives::U512 {
+        compute_current_redemption_price_wide(
+            self.engine.redemption.redemption_price_at_last_update,
+            self.engine.redemption.redemption_rate_per_millisecond,
+            self.engine.redemption.last_updated_at,
+            self.now,
+        )
+    }
+
+    /// The price an auction opened now would start at: `usable_price` of the program's
+    /// `liquidate.rs`, on the price in the feed's account.
+    pub fn starting_price(&self) -> Result<u128, Refusal> {
+        let quote = self.quote.as_ref().ok_or(Refusal(
+            "price_unavailable",
+            "the price feed's account holds no price this module can read",
+        ))?;
+        let stablecoin = self.house.stablecoin_definition_id;
+        let collateral = self.house.collateral_definition_id;
+        let pair = (quote.base_asset, quote.quote_asset);
+        let direction = if pair == (stablecoin, collateral) {
+            QuoteDirection::CollateralPerStablecoin
+        } else if pair == (collateral, stablecoin) {
+            QuoteDirection::StablecoinPerCollateral
+        } else {
+            return Err(Refusal(
+                "price_of_other_pair",
+                "the price feed does not price the stablecoin/collateral pair",
+            ));
+        };
+        let age = self.now.checked_sub(quote.timestamp).ok_or(Refusal(
+            "price_in_future",
+            "the feed's price is dated in the future",
+        ))?;
+        if age > self.house.maximum_price_age_milliseconds {
+            return Err(Refusal("price_stale", "the feed's price is stale"));
+        }
+        starting_price(quote.price, direction).ok_or(Refusal(
+            "price_out_of_range",
+            "the feed's price is zero or out of range",
+        ))
+    }
+
+    /// The liquidation ratio, when the engine takes liquidations from this house.
+    pub fn liquidation_ratio(&self) -> Option<u128> {
+        self.config
+            .filter(|config| config.actor() == self.own(compute_house_pda(self.program)))
+            .map(|config| config.liquidation_ratio)
+    }
+
+    /// What stops every liquidation, in the order the programs would find it.
+    pub fn blockers(&self) -> Vec<Refusal> {
+        let mut blockers = Vec::new();
+        if self.liquidation_ratio().is_none() {
+            blockers.push(Refusal(
+                "liquidation_not_configured",
+                "only the liquidation actor may send this",
+            ));
+        }
+        if self.engine.parameters.is_frozen {
+            blockers.push(Refusal("protocol_frozen", "Protocol is frozen"));
+        }
+        if self.redemption_price().is_zero() {
+            blockers.push(Refusal(
+                "redemption_price_zero",
+                "Redemption price projected to zero",
+            ));
+        }
+        let parameters = &self.engine.parameters;
+        if parameters.token_program_id != self.house.token_program_id
+            || parameters.collateral_definition_id != self.house.collateral_definition_id
+            || parameters.stablecoin_definition_id != self.house.stablecoin_definition_id
+        {
+            blockers.push(Refusal(
+                "tokens_differ",
+                "the host uses other tokens than this program was initialized with",
+            ));
+        }
+        blockers.extend(self.starting_price().err());
+        blockers
+    }
+
+    pub fn json(&self) -> Value {
+        let house = &self.house;
+        let parameters = &self.engine.parameters;
+        let quote = self.quote.as_ref().map(|quote| {
+            json!({
+                "timestamp": quote.timestamp.to_string(),
+                "expiresAt": quote
+                    .timestamp
+                    .saturating_add(house.maximum_price_age_milliseconds)
+                    .to_string(),
+            })
+        });
+        with_ids(
+            json!({
+                "liquidationRatio": self.liquidation_ratio().map(|ratio| ratio.to_string()),
+                "minimumCollateralizationRatio":
+                    parameters.minimum_collateralization_ratio.to_string(),
+                "rewardRatio": house.reward_ratio.to_string(),
+                "initialDiscount": house.discount.initial_discount.to_string(),
+                "discountPerMillisecond": house.discount.discount_per_millisecond.to_string(),
+                "maximumDiscount": house.discount.maximum_discount.to_string(),
+                "maximumPriceAgeMilliseconds": house.maximum_price_age_milliseconds.to_string(),
+                "price": quote,
+                "startingPrice": self.starting_price().ok().map(|price| price.to_string()),
+                "blockers": self.blockers().into_iter().map(Refusal::json).collect::<Vec<_>>(),
+            }),
+            [
+                ("liquidationProgramId", self.program),
+                ("houseId", compute_house_pda(self.program)),
+                ("stablecoinProgramId", house.host_program_id),
+                ("engineId", house.host_engine_id),
+                ("tokenProgramId", house.token_program_id),
+                ("collateralDefinitionId", house.collateral_definition_id),
+                ("stablecoinDefinitionId", house.stablecoin_definition_id),
+                ("priceFeedId", house.price_feed_id),
+            ],
+        )
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeploymentRequest {
+    pub sequencer: String,
+    pub liquidation_program_id: String,
+}
+
+/// The configured deployment: its addresses, settings and what stops liquidations now.
+pub fn deployment(request: DeploymentRequest) -> LiquidationResult {
+    let chain = Rpc::new(&request.sequencer)?;
+    let program = parse_id(&request.liquidation_program_id)?;
+    let house = read_house(&chain, program)?;
+    let snapshot = Snapshot::read(&chain, &Deployment::accounts(&house))?;
+    let deployment = Deployment::from_snapshot(program, house, &snapshot)?;
+    Ok(json!({
+        "block": snapshot.block,
+        "chainTime": deployment.now.to_string(),
+        "deployment": deployment.json(),
+    }))
+}

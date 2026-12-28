@@ -1,0 +1,364 @@
+#include "liquidation_module_impl.h"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <utility>
+
+#include <logos_test.h>
+
+#include "chain_fixture.h"
+#include "logos_sdk.h"
+
+namespace {
+
+using json = nlohmann::json;
+const std::string TX(64, 'a');
+
+// The sequencer's JSON-RPC endpoint on a loopback port, answering from the fixture.
+class Sequencer {
+public:
+    Sequencer() : accounts(json::parse(fixture::ACCOUNTS)), blocks(json::parse(fixture::BLOCKS)) {
+        listener_ = socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t size = sizeof(address);
+        if (listener_ < 0 || bind(listener_, reinterpret_cast<sockaddr*>(&address), size) != 0
+            || listen(listener_, 16) != 0
+            || getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &size) != 0)
+            throw std::runtime_error("the test endpoint does not start");
+        port_ = ntohs(address.sin_port);
+        thread_ = std::thread([this] { serve(); });
+    }
+
+    ~Sequencer() {
+        stopping_ = true;
+        const int wake = socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_port = htons(port_);
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        connect(wake, reinterpret_cast<sockaddr*>(&address), sizeof(address));
+        thread_.join();
+        close(wake);
+        close(listener_);
+    }
+
+    Sequencer(const Sequencer&) = delete;
+    Sequencer& operator=(const Sequencer&) = delete;
+
+    std::string url() const { return "http://127.0.0.1:" + std::to_string(port_); }
+
+    json accounts;
+    json blocks;
+    std::atomic<int> blocks_served{0};
+
+private:
+    json answer(const json& call) {
+        const auto method = call.at("method").get<std::string>();
+        const auto& params = call.at("params");
+        json result;
+        if (method == "getLastBlockId") {
+            result = blocks.size();
+        } else if (method == "getBlockRange") {
+            result = json::array();
+            for (auto id = params.at(0).get<std::size_t>(); id <= params.at(1).get<std::size_t>(); ++id) {
+                result.push_back(blocks.at(id - 1));
+                ++blocks_served;
+            }
+        } else if (method == "getAccount") {
+            result = accounts.value(params.at(0).get<std::string>(), json());
+        }
+        return {{"jsonrpc", "2.0"}, {"id", call.at("id")}, {"result", result}};
+    }
+
+    void serve() {
+        while (true) {
+            const int client = accept(listener_, nullptr, nullptr);
+            if (stopping_) {
+                if (client >= 0) close(client);
+                return;
+            }
+            if (client < 0) continue;
+            reply(client);
+            close(client);
+        }
+    }
+
+    void reply(int client) {
+        std::string request;
+        char buffer[4096];
+        std::size_t body = std::string::npos;
+        std::size_t length = 0;
+        while (body == std::string::npos || request.size() < body + length) {
+            const auto count = recv(client, buffer, sizeof(buffer), 0);
+            if (count <= 0) return;
+            request.append(buffer, static_cast<std::size_t>(count));
+            if (body != std::string::npos) continue;
+            const auto end = request.find("\r\n\r\n");
+            if (end == std::string::npos) continue;
+            body = end + 4;
+            std::string head = request.substr(0, end);
+            for (auto& character : head) character = static_cast<char>(std::tolower(character));
+            length = std::stoul(head.substr(head.find("content-length:") + 15));
+        }
+        const json calls = json::parse(request.substr(body, length));
+        json answers;
+        if (calls.is_array()) {
+            for (const auto& call : calls) answers.push_back(answer(call));
+        } else {
+            answers = answer(calls);
+        }
+        const auto text = answers.dump();
+        const auto response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                              "Content-Length: " + std::to_string(text.size()) + "\r\n\r\n" + text;
+        std::size_t sent = 0;
+        while (sent < response.size()) {
+            const auto count = send(client, response.data() + sent, response.size() - sent, 0);
+            if (count <= 0) return;
+            sent += static_cast<std::size_t>(count);
+        }
+    }
+
+    int listener_ = -1;
+    std::uint16_t port_ = 0;
+    std::atomic<bool> stopping_{false};
+    std::thread thread_;
+};
+
+class ScopedEnvironment {
+public:
+    ScopedEnvironment(std::string name, const char* value) : name_(std::move(name)) {
+        if (const char* previous = std::getenv(name_.c_str()); previous != nullptr) previous_ = previous;
+        set(value);
+    }
+    ~ScopedEnvironment() { set(previous_ ? previous_->c_str() : nullptr); }
+    ScopedEnvironment(const ScopedEnvironment&) = delete;
+    ScopedEnvironment& operator=(const ScopedEnvironment&) = delete;
+
+private:
+    void set(const char* value) {
+        if (value == nullptr) unsetenv(name_.c_str());
+        else setenv(name_.c_str(), value, 1);
+    }
+
+    std::string name_;
+    std::optional<std::string> previous_;
+};
+
+json dryRun(const char* revert_reason) {
+    return {{"success", revert_reason == nullptr},
+            {"is_dry_run", true},
+            {"dry_run", {{"fee_at_head", "1400000"},
+                         {"reserve_at_head", "2000000"},
+                         {"revert_reason", revert_reason == nullptr ? json() : json(revert_reason)}}},
+            {"fee", {{"max_fee", "4000000"}}}};
+}
+
+struct Fixture {
+    Sequencer sequencer;
+    ScopedEnvironment program{"LIQUIDATION_PROGRAM_ID", fixture::PROGRAM};
+    ScopedEnvironment start{"LIQUIDATION_START_BLOCK", "1"};
+    ScopedEnvironment endpoint{"LIQUIDATION_SEQUENCER_RPC_URL", nullptr};
+    LogosModules modules;
+    LiquidationModuleImpl module;
+
+    Fixture() {
+        module._logosCoreSetLogosModulesPtr_(&modules);
+        auto& wallet = modules.lez_core;
+        wallet.sequencer = sequencer.url();
+        wallet.base58_ids = {{fixture::PROGRAM, fixture::PROGRAM_HEX}, {fixture::PAYER, fixture::PAYER_HEX}};
+        for (const auto* id : {fixture::PAYER_HEX, fixture::BIDDER_HEX, fixture::POSITION_HEX})
+            wallet.inventory.push_back({{"account_id", id}, {"is_public", true}});
+        wallet.dry_run_reply = dryRun(nullptr).dump();
+        wallet.reply = json{{"success", true}, {"tx_hash", TX}}.dump();
+    }
+
+    TestLezCore& wallet() { return modules.lez_core; }
+
+    LogosMap liquidation() {
+        return {{"positionId", fixture::POSITION}, {"rewardToId", fixture::REWARD}, {"feePayerId", fixture::PAYER}};
+    }
+    LogosMap bid() {
+        return {{"auctionId", fixture::AUCTION}, {"bidderId", fixture::BIDDER}, {"pay", "400000000"},
+                {"minimumCollateral", "1"}, {"collateralToId", fixture::REWARD}, {"feePayerId", fixture::PAYER}};
+    }
+};
+
+}  // namespace
+
+LOGOS_TEST(the_scan_finds_the_loan_and_the_auction) {
+    Fixture f;
+    LOGOS_ASSERT_EQ(f.module.overview().at("error"), json("not_scanned_yet"));
+    const auto scanned = f.module.sync(LogosMap::object());
+    LOGOS_ASSERT_EQ(scanned.at("status"), json("ok"));
+    LOGOS_ASSERT_EQ(scanned.at("upToDate"), json(true));
+    LOGOS_ASSERT_EQ(scanned.at("scannedTo"), json(2));
+    LOGOS_ASSERT(!scanned.contains("cursor"));
+
+    const auto view = f.module.overview();
+    LOGOS_ASSERT_EQ(view.at("status"), json("ok"));
+    LOGOS_ASSERT_EQ(view.at("coverage"), json("complete"));
+    LOGOS_ASSERT_EQ(view.at("unlistedDebt"), json("0"));
+    LOGOS_ASSERT_EQ(view.at("loans").size(), std::size_t{1});
+    LOGOS_ASSERT_EQ(view.at("loans").at(0).at("positionId"), json(fixture::POSITION));
+    LOGOS_ASSERT_EQ(view.at("auctions").at(0).at("auctionId"), json(fixture::AUCTION));
+    LOGOS_ASSERT_EQ(view.at("auctions").at(0).at("status"), json("open"));
+    LOGOS_ASSERT(!view.contains("cursor"));
+
+    // A second call reads only new blocks.
+    const int served = f.sequencer.blocks_served;
+    LOGOS_ASSERT_EQ(f.module.sync(LogosMap::object()).at("status"), json("ok"));
+    LOGOS_ASSERT(f.sequencer.blocks_served - served <= 1);
+}
+
+LOGOS_TEST(the_scan_continues_after_a_restart_and_survives_a_broken_file) {
+    std::string pattern = (std::filesystem::temp_directory_path() / "liquidation-XXXXXX").string();
+    LOGOS_ASSERT(mkdtemp(pattern.data()) != nullptr);
+    const auto file = std::filesystem::path(pattern) / "liquidation-scan.json";
+    {
+        Fixture f;
+        f.module._logosCoreSetContext_("", "test", pattern);
+        LOGOS_ASSERT_EQ(f.module.sync(LogosMap::object()).at("status"), json("ok"));
+        LOGOS_ASSERT(std::filesystem::exists(file));
+    }
+    {
+        Fixture f;
+        f.module._logosCoreSetContext_("", "test", pattern);
+        LOGOS_ASSERT_EQ(f.module.overview().at("loans").size(), std::size_t{1});
+        // Another deployment's scan is not this one's.
+        ScopedEnvironment other{"LIQUIDATION_PROGRAM_ID", fixture::POSITION_HEX};
+        LOGOS_ASSERT_EQ(f.module.overview().at("error"), json("not_scanned_yet"));
+    }
+    std::ofstream(file) << "{\"cut";
+    Fixture f;
+    f.module._logosCoreSetContext_("", "test", pattern);
+    LOGOS_ASSERT_EQ(f.module.overview().at("error"), json("not_scanned_yet"));
+    LOGOS_ASSERT_EQ(f.module.sync(LogosMap::object()).at("upToDate"), json(true));
+    std::filesystem::remove_all(pattern);
+}
+
+LOGOS_TEST(settings_that_are_missing_or_ambiguous_are_named) {
+    Fixture f;
+    LOGOS_ASSERT_EQ(f.module.deployment().at("deployment").at("houseId"), json(fixture::HOUSE));
+    {
+        ScopedEnvironment unset{"LIQUIDATION_PROGRAM_ID", nullptr};
+        LOGOS_ASSERT_EQ(f.module.deployment().at("error"), json("config_missing"));
+        LOGOS_ASSERT_EQ(f.module.sync(LogosMap::object()).at("error"), json("config_missing"));
+    }
+    {
+        ScopedEnvironment bad{"LIQUIDATION_START_BLOCK", "-1"};
+        LOGOS_ASSERT_EQ(f.module.sync(LogosMap::object()).at("error"), json("invalid_start_block"));
+    }
+    // A wallet with its own sequencer may be configured for another network.
+    f.wallet().local_sequencer = true;
+    LOGOS_ASSERT_EQ(f.module.deployment().at("error"), json("sequencer_not_configured"));
+    const auto url = f.sequencer.url();
+    ScopedEnvironment endpoint{"LIQUIDATION_SEQUENCER_RPC_URL", url.c_str()};
+    LOGOS_ASSERT_EQ(f.module.deployment().at("status"), json("ok"));
+}
+
+LOGOS_TEST(a_preview_never_sends_and_asks_the_programs_only_with_a_payer) {
+    Fixture f;
+    auto request = f.liquidation();
+    request.erase("feePayerId");
+    auto preview = f.module.previewLiquidate(request);
+    LOGOS_ASSERT_EQ(preview.at("status"), json("ok"));
+    LOGOS_ASSERT_EQ(preview.at("accepted"), json(false));
+    LOGOS_ASSERT_EQ(preview.at("refusals").at(0).at("code"), json("position_healthy"));
+    LOGOS_ASSERT_EQ(preview.at("collateralSeized"), json("3000000000"));
+    LOGOS_ASSERT_EQ(preview.at("reward"), json("150000000"));
+    LOGOS_ASSERT(!preview.contains("plan") && !preview.contains("fee"));
+    LOGOS_ASSERT(f.wallet().dry_runs.empty());
+
+    f.wallet().dry_run_reply = dryRun("Position is not undercollateralized").dump();
+    preview = f.module.previewLiquidate(f.liquidation());
+    LOGOS_ASSERT_EQ(preview.at("fee").at("expected"), json("1400000"));
+    LOGOS_ASSERT_EQ(preview.at("fee").at("maximum"), json("4000000"));
+    LOGOS_ASSERT_EQ(preview.at("refusals").at(0).at("code"), json("position_healthy"));
+    LOGOS_ASSERT_EQ(f.wallet().dry_runs.size(), std::size_t{1});
+
+    // Without the wallet the amounts are still there, and the fee says it is not known.
+    f.wallet().dry_run_reply = "";
+    preview = f.module.previewBid(f.bid());
+    LOGOS_ASSERT_EQ(preview.at("status"), json("ok"));
+    LOGOS_ASSERT_EQ(preview.at("feeError"), json("dry_run_failed"));
+    LOGOS_ASSERT_EQ(preview.at("paid"), json("400000000"));
+    LOGOS_ASSERT(f.wallet().submissions.empty());
+}
+
+LOGOS_TEST(what_the_programs_refuse_is_never_sent) {
+    Fixture f;
+    f.wallet().dry_run_reply = dryRun("something the preview does not know").dump();
+    const auto refused = f.module.placeBid(f.bid());
+    LOGOS_ASSERT_EQ(refused.at("error"), json("refused"));
+    LOGOS_ASSERT_EQ(refused.at("refusals").at(0).at("code"), json("refused_by_program"));
+    LOGOS_ASSERT_EQ(refused.at("refusals").at(0).at("message"), json("something the preview does not know"));
+    f.wallet().dry_run_reply = "";
+    LOGOS_ASSERT_EQ(f.module.placeBid(f.bid()).at("error"), json("dry_run_failed"));
+    LOGOS_ASSERT(f.wallet().submissions.empty());
+}
+
+LOGOS_TEST(a_bid_is_signed_by_its_holding_and_needs_a_minimum) {
+    Fixture f;
+    auto request = f.bid();
+    request.erase("minimumCollateral");
+    LOGOS_ASSERT_EQ(f.module.placeBid(request).at("error"), json("minimum_missing"));
+
+    const auto placed = f.module.placeBid(f.bid());
+    LOGOS_ASSERT_EQ(placed.at("transactionId"), json(TX));
+    LOGOS_ASSERT_EQ(placed.at("paid"), json("400000000"));
+    const auto& sent = f.wallet().submissions.at(0);
+    LOGOS_ASSERT_EQ(sent.root, 0u);
+    LOGOS_ASSERT_EQ(sent.payer, std::string(fixture::PAYER_HEX));
+    LOGOS_ASSERT_EQ(sent.accounts.size(), sent.programs.size());
+    LOGOS_ASSERT_EQ(sent.accounts.size(), sent.grants.size());
+    for (std::size_t i = 0; i < sent.grants.size(); ++i)
+        LOGOS_ASSERT_EQ(static_cast<bool>(sent.grants[i]), sent.accounts[i] == fixture::BIDDER_HEX);
+    // What was sent is what the wallet ran first.
+    LOGOS_ASSERT(f.wallet().dry_runs.back().message == sent.message);
+}
+
+LOGOS_TEST(nothing_is_sent_for_an_account_the_wallet_does_not_hold) {
+    Fixture f;
+    f.wallet().inventory = json::array({{{"account_id", fixture::PAYER_HEX}, {"is_public", true}}});
+    LOGOS_ASSERT_EQ(f.module.placeBid(f.bid()).at("error"), json("account_not_in_wallet"));
+    // Anyone may liquidate: only the payer signs.
+    LOGOS_ASSERT_EQ(f.module.liquidate(f.liquidation()).at("transactionId"), json(TX));
+    f.wallet().inventory = json::array();
+    LOGOS_ASSERT_EQ(f.module.liquidate(f.liquidation()).at("error"), json("account_not_in_wallet"));
+    auto request = f.liquidation();
+    request.erase("feePayerId");
+    LOGOS_ASSERT_EQ(f.module.liquidate(request).at("error"), json("invalid_fee_payer"));
+    LOGOS_ASSERT_EQ(f.wallet().submissions.size(), std::size_t{1});
+}
+
+LOGOS_TEST(a_running_auction_has_nothing_to_claim) {
+    Fixture f;
+    f.wallet().dry_run_reply = dryRun("this auction is still running").dump();
+    const auto claim = f.module.claimCollateral(
+        {{"auctionId", fixture::AUCTION}, {"toId", fixture::REWARD}, {"feePayerId", fixture::PAYER}});
+    // Its owner is not in this wallet either, which is found first.
+    LOGOS_ASSERT_EQ(claim.at("error"), json("account_not_in_wallet"));
+    const auto preview = f.module.previewClaim({{"auctionId", fixture::AUCTION}, {"toId", fixture::REWARD}});
+    LOGOS_ASSERT_EQ(preview.at("refusals").at(0).at("code"), json("auction_running"));
+}
+
+LOGOS_TEST(an_answer_that_never_came_is_not_a_failure) {
+    Fixture f;
+    f.wallet().reply = R"({"success":false,"error":"rejected"})";
+    LOGOS_ASSERT_EQ(f.module.placeBid(f.bid()).at("error"), json("wallet_submission_failed"));
+    f.wallet().reply = "";
+    LOGOS_ASSERT_EQ(f.module.placeBid(f.bid()).at("error"), json("submission_unknown"));
+}

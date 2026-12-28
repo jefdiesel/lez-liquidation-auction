@@ -2411,6 +2411,7 @@ dependencies = [
  "lee_core",
  "liquidation-methods",
  "liquidation_core",
+ "liquidation_ffi",
  "nft-methods",
  "nft_core",
  "nft_ffi",
@@ -2730,6 +2731,27 @@ dependencies = [
  "risc0-zkvm",
  "serde",
  "spel-attrs",
+]
+
+[[package]]
+name = "liquidation_ffi"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "base64",
+ "borsh",
+ "cbindgen",
+ "clock_core",
+ "hex",
+ "lee_core",
+ "liquidation_core",
+ "memchr",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "stablecoin_core",
+ "token_core",
+ "twap_oracle_core",
 ]
 
 [[package]]

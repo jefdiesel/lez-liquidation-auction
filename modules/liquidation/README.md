@@ -1,0 +1,104 @@
+# Liquidation core module
+
+`liquidation_module` 0.1 gives Logos applications the collateral auctions of one stablecoin deployment, through `lez_core` 0.8.1 at the revision `flake.nix` pins. It lists the loans by how close they are to liquidation, shows the auctions, previews a liquidation, a bid and a claim, and sends them through the connected wallet.
+
+**A first version: not audited, not for real funds.** Not in this version: debt and surplus auctions, private bids, a bot and a command line tool. It works with public accounts only.
+
+The C++ adapter holds the settings and talks to the wallet. Its Rust library, `liquidation_ffi`, reads the chain, computes every amount with `liquidation_core`, `stablecoin_core` and `twap_oracle_core`, and encodes the messages.
+
+## Settings
+
+Set these on the module host.
+
+| Variable | Meaning |
+| --- | --- |
+| `LIQUIDATION_PROGRAM_ID` | Required. The address of the deployed liquidation program, in base58 or hex. The stablecoin, both tokens and the price feed come from its house, which never changes. |
+| `LIQUIDATION_START_BLOCK` | The block to start reading at: the one the stablecoin was deployed in, or an earlier one. Default 1, which reads the whole chain. |
+| `LIQUIDATION_SEQUENCER_RPC_URL` | The sequencer's endpoint. Default: the one the wallet is configured with. Required when the wallet runs its own sequencer. It must be the network the wallet is on. Basic Auth credentials go in the URL; the wallet's own are not read. |
+| `LIQUIDATION_DEBUG` | Any value prints unexpected adapter errors. |
+
+For the deployment on Logos's public testnet: program `6yBK3JRxATvSmQfEqoiniEa1zPvEeLfTGX4cYZ9rRN6s`, start block `33392`.
+
+## How it finds the loans
+
+The endpoint can't list accounts, and it has no index by program. So the module reads the blocks.
+
+A public account's state changes only in a transaction that declares the account and the program next to each other, private transactions included. `sync` reads every block from the start block on and keeps each account that a transaction declares with the stablecoin program or the liquidation program. It does not decode the transactions: it takes the 32 bytes before each occurrence of the program's id, which finds every declared account and some byte strings that are not accounts. `overview` then reads the state of each one. Only an account that holds a position is listed, so a false match costs a read and nothing else.
+
+**The list checks itself.** The engine stores the sum of all debt, in the same units as each position. The module adds up the debt of the positions it found and compares:
+
+| `coverage` | Meaning |
+| --- | --- |
+| `scanning` | Blocks are left to read. The list may be incomplete. |
+| `complete` | The debt of the listed positions is all the debt there is. |
+| `debt_unlisted` | Every block since the start block was read, and `unlistedDebt` of the debt is in positions that are not listed. |
+
+What it can't see:
+
+- **Positions of private accounts.** Their debt is in the engine's sum, so it shows as `unlistedDebt`. The chain holds no owner or collateral for them, so there is nothing else to show.
+- **Positions last touched before the start block**, if it is set too late. Their debt shows as `unlistedDebt` too. The two can't be told apart, except by reading from an earlier block.
+- **Collateral without debt** that it did not find. It is not in the sum, and can't be liquidated.
+- **Auctions that it did not find** are not in any sum. An auction is declared by the liquidation that opens it, so a start block at or before the liquidation program's own deployment finds all of them.
+
+The endpoint is trusted: it could leave out blocks, accounts or the engine's state. The module checks that the blocks are numbered and linked to each other, not who signed them.
+
+**Cost.** The module reads everything on the chain, not only this stablecoin's transactions. On the public testnet in December 2026 that was about 150 MB and two to three minutes for each day of chain history, once. The position in the chain is saved in the module's data directory, so a restart continues there. A wallet that opens after a month away has gigabytes to read. A public indexer would replace this, and there is none today.
+
+## Methods
+
+Every reply has `status` and `error`: `ok` and an empty string, or `error` and a stable code. Token amounts, prices and times in milliseconds are decimal strings; blocks are numbers. Prices, ratios and discounts have 27 decimals. A price is collateral per stablecoin. Ids are base58, each with a hex companion such as `auctionIdHex`. Requests take either form.
+
+| Method | Result |
+| --- | --- |
+| `deployment()` | `block`, `chainTime` and `deployment`: the addresses, the auction's settings, the liquidation and borrowing ratios, the feed's price with its `timestamp` and `expiresAt`, and `blockers`: why no position can be liquidated now. |
+| `sync({seconds?})` | Reads blocks for about that long (default 8 s) and returns `scannedTo`, `lastBlock`, `upToDate` and `scanError`. Call it until `upToDate`, then every so often. |
+| `overview()` | `block`, `chainTime`, `coverage`, `totalDebt`, `unlistedDebt`, `positionsWithoutDebt`, `deployment`, `loans` and `auctions`, all from one block. |
+| `previewLiquidate({positionId, rewardToId, feePayerId?})` | `collateralSeized`, `reward`, `collateralForSale`, `debtToCover`, `startingPrice`, `nonce` and the `auctionId` it would open. |
+| `previewBid({auctionId, bidderId, pay, collateralToId, minimumCollateral?, changeToId?, rivalPay?, feePayerId?})` | `paid`, `collateral`, `change`, `minimumCollateral`, `suggestedMinimum`, `auction`, and `afterRival`: the same bid after someone else's of `rivalPay`. |
+| `previewClaim({auctionId, toId, feePayerId?})` | `collateral` and the `ownerId` that signs. |
+| `liquidate`, `placeBid`, `claimCollateral` | The same requests, with `feePayerId`, sent. The reply is the preview it was sent with, and `transactionId`. `placeBid` needs `minimumCollateral`. |
+
+A loan has `collateral`, `debt`, `collateralizationRatio`, `estimatedReward`, `liquidatable` and `health`: how far its ratio is above the line, where 1000000000 is exactly at the line and less can be liquidated. Loans are sorted by it, riskiest first. `health` is null when there is no valid price or ratio to compare with. `liquidatable` includes `blockers`, so it is false while the price is stale.
+
+An auction has `status` (`open`, `claimable`, `finished`), `collateralLeft`, `debtLeft`, `discount`, `price`, `openingPrice`, `discountPerMillisecond`, `maximumDiscount`, `millisecondsToMaximumDiscount`, `costOfRest` and its totals. An app can move the discount between two reads with `discountPerMillisecond`. The chain uses the time of its last block, not the wall clock.
+
+### Previews and refusals
+
+A preview has `accepted` and `refusals`, each a `code` and the program's own message. Without `feePayerId` it is the module's computation. With one, the wallet also runs the transaction on the deployed programs without sending it, and that result decides `accepted`. It adds `fee`: `expected`, `held` while the transaction runs, and the `maximum` it can cost. The module reads only prices stored by this repository's TWAP oracle program. With any other feed its own answer is `price_unavailable`, and only the wallet's run can tell. If the wallet can't run it, `feeError` is `dry_run_failed` and the module's own answer stands.
+
+| About | Codes |
+| --- | --- |
+| Any liquidation | `liquidation_not_configured`, `protocol_frozen`, `redemption_price_zero`, `tokens_differ`, `price_unavailable`, `price_stale`, `price_in_future`, `price_of_other_pair`, `price_out_of_range` |
+| This position | `position_not_found`, `position_healthy`, `invalid_reward_holding` |
+| A bid | `auction_over`, `nothing_offered`, `buys_nothing`, `below_minimum`, `insufficient_balance`, `invalid_bidder_holding`, `invalid_collateral_holding`, `invalid_change_holding` |
+| A claim | `auction_running`, `nothing_to_claim`, `invalid_collateral_holding` |
+| Anything the module does not know | `refused_by_program`, with the program's message |
+
+### Bids
+
+A bid offers `pay` stablecoins and names the least collateral it accepts for all of them. The auction takes at most what is left of the debt, and the rest comes back as `change`. The minimum is a rate: when only part of `pay` is taken, the same part of the minimum applies.
+
+If another bid lands first, there is less left. The bid then buys what is left at the same rate or better, with more change, or fails as a whole if the auction is over or the rate is under the minimum. A failed bid costs its fee and nothing else. The discount only grows, so waiting never breaks a minimum. `suggestedMinimum` is 0.1 % under the current rate, for rounding.
+
+### Sending
+
+The wallet must hold the fee payer and whoever signs: the bidder's holding for a bid, the position's owner for a claim. A liquidation needs only the payer. The deployed programs run in the wallet first, and a refused transaction is not sent: the reply has `error: "refused"` and the reasons.
+
+`transactionId` means the wallet handed the transaction over, not that it is on the chain. `submission_unknown` means no answer came from the wallet, so the transaction may or may not be on its way: check the auction before sending again. `wallet_submission_failed` means the wallet answered that it did not send it.
+
+Other errors: `config_missing`, `invalid_start_block`, `sequencer_unknown`, `sequencer_not_configured`, `invalid_sequencer_url`, `sequencer_unreachable`, `sequencer_bad_reply`, `response_too_big`, `block_unavailable`, `start_block_ahead_of_chain`, `chain_moved_while_reading` (try again), `not_scanned_yet`, `not_initialized`, `auction_not_found`, `too_many_auctions`, `invalid_house_data`, `invalid_engine_data`, `invalid_clock`, `invalid_account_id`, `invalid_amount`, `bad_request`, `invalid_fee_payer`, `minimum_missing`, `account_not_in_wallet`, `wallet_unavailable`, `dry_run_failed` and `backend_error`.
+
+## Where the arithmetic comes from
+
+Fees, redemption price, collateral ratios, the discount, a bid's result and the opening price are the programs' own functions. Three things are private to the program binaries, so the module repeats them: the checks on the feed's price before it becomes an opening price, the order and conditions of the refusals, and the engine's last step that takes the collateral and clears the debt. `programs/integration_tests/tests/liquidation_ffi.rs` runs the module's plans on the real guests. It compares every amount with the state afterwards, and submits each refused transaction to see it refused, so a change on either side fails there.
+
+## Test
+
+```bash
+RISC0_SKIP_BUILD=1 cargo test -p liquidation_ffi
+RISC0_DEV_MODE=1 cargo test -p integration_tests --test liquidation_ffi
+nix build -L .#liquidation-module-tests
+LEZ_DIR=<LEZ checkout> e2e/run.sh liquidation-module
+```
+
+The last one runs the module in a headless `logoscore` against a local sequencer: [`e2e/README.md`](../../e2e/README.md).

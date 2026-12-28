@@ -26,6 +26,7 @@ members = [
     "modules/token/ffi",
     "modules/nft/ffi",
     "modules/stablecoin/ffi",
+    "modules/liquidation/ffi",
     "modules/amm/ffi",
     "modules/oracle/ffi",
     "programs/amm/core",

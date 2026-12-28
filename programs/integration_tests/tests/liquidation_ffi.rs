@@ -1,0 +1,652 @@
+//! The liquidation module's FFI against the real guests: what it lists, what its previews promise,
+//! and what the chain then does with the plans it builds.
+//!
+//! Each plan is submitted the way the wallet sends it. A preview's refusal is checked against the
+//! same transaction being refused, and its amounts against the state afterwards, so the parts of
+//! the programs that the module composes itself can't drift from them unseen.
+
+#![expect(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    reason = "small test amounts, and JSON fields that the test expects"
+)]
+
+#[expect(
+    dead_code,
+    reason = "the harness is shared with tests/stablecoin.rs; this target uses part of it"
+)]
+#[path = "stablecoin/harness.rs"]
+mod harness;
+#[expect(
+    dead_code,
+    reason = "the harness is shared with tests/stablecoin_auction.rs; this target uses part of it"
+)]
+#[path = "stablecoin/liquidation_harness.rs"]
+mod liquidation_harness;
+
+use harness::*;
+use integration_tests::{account, assert_refused, key, tick, TestSigner};
+use lee::{error::LeeError, PublicExecutionContext};
+use lee_core::{
+    account::{Account, AccountId, Actor},
+    program::TransactionEvent,
+};
+use liquidation_core::Message as LiquidationMessage;
+use liquidation_ffi::{
+    advance, bid, chain::Chain, claim, ids::parse_id, liquidate, read_overview, Bid, Cursor,
+    LiquidationResult,
+};
+use liquidation_harness::{
+    auction, auction_id, configure, deploy_liquidation, house, keeper_id, liquidation_id,
+    liquidation_key, now, quote, world_at_the_ratio_with, COLLATERAL, DEBT, MAXIMUM_PRICE_AGE,
+    QUOTE, SIX_DAYS,
+};
+use program_revert::{INSUFFICIENT_BALANCE, INVALID_INPUT};
+use serde_json::Value;
+use twap_oracle_core::{OraclePrice, OracleState};
+
+/// The world as the sequencer would show it, with one block for each entry of `declared`.
+struct Shown<'a> {
+    world: &'a World,
+    blocks: Vec<Vec<u8>>,
+}
+
+impl<'a> Shown<'a> {
+    fn new(world: &'a World, declared: &[&[Actor]]) -> Self {
+        let mut previous = [0; 32];
+        let blocks = (1_u64..)
+            .zip(declared)
+            .map(|(id, actors)| {
+                let hash = [u8::try_from(id).expect("few blocks"); 32];
+                // The context every transaction carries, public or private.
+                let context = PublicExecutionContext::new(
+                    actors.iter().map(|actor| (*actor, lee::Authority::None)),
+                    [],
+                );
+                let mut block = borsh::to_vec(&(id, previous, hash, 0_u64)).expect("encodes");
+                block.extend(borsh::to_vec(&context).expect("encodes"));
+                previous = hash;
+                block
+            })
+            .collect();
+        Self { world, blocks }
+    }
+}
+
+impl Chain for Shown<'_> {
+    fn last_block(&self) -> LiquidationResult<u64> {
+        Ok(u64::try_from(self.blocks.len()).expect("few blocks"))
+    }
+
+    fn blocks(&self, first: u64, last: u64) -> LiquidationResult<Vec<Vec<u8>>> {
+        let index = |id: u64| usize::try_from(id - 1).expect("few blocks");
+        Ok(self.blocks[index(first)..=index(last)].to_vec())
+    }
+
+    fn accounts(&self, ids: &[AccountId]) -> LiquidationResult<Vec<Account>> {
+        Ok(ids
+            .iter()
+            .map(|id| self.world.state.get_account_by_id(*id))
+            .collect())
+    }
+}
+
+/// The accounts alone, for the previews.
+fn shown(world: &World) -> Shown<'_> {
+    Shown::new(world, &[&[]])
+}
+
+fn overview(world: &World, declared: &[&[Actor]]) -> Value {
+    let chain = Shown::new(world, declared);
+    let mut cursor = Cursor::new(liquidation_id(), world.stablecoin, 1);
+    advance(&chain, &mut cursor, || true).expect("the scan runs");
+    read_overview(&chain, cursor).expect("the overview reads")
+}
+
+fn amount(value: &Value) -> u128 {
+    value
+        .as_str()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or_else(|| panic!("{value} is not an amount"))
+}
+
+fn codes(preview: &Value) -> Vec<&str> {
+    preview["refusals"]
+        .as_array()
+        .expect("refusals")
+        .iter()
+        .map(|refusal| refusal["code"].as_str().expect("a code"))
+        .collect()
+}
+
+/// Submits a preview's plan, whether or not the preview accepts it, signing where it asks for it.
+fn send_plan(
+    world: &mut World,
+    preview: &Value,
+    keys: &[&TestSigner],
+) -> Result<Vec<TransactionEvent>, LeeError> {
+    let plan = &preview["plan"];
+    let ids = |key: &str| -> Vec<AccountId> {
+        plan[key]
+            .as_array()
+            .expect("ids")
+            .iter()
+            .map(|id| parse_id(id.as_str().expect("text")).expect("an id"))
+            .collect()
+    };
+    let actors: Vec<Actor> = ids("accountIds")
+        .into_iter()
+        .zip(ids("actorProgramIds"))
+        .map(|(id, program)| Actor::new(id, program))
+        .collect();
+    let signs: Vec<bool> =
+        serde_json::from_value(plan["signingRequirements"].clone()).expect("signers");
+    assert_eq!(signs.len(), actors.len());
+    let mut signers: Vec<&TestSigner> = Vec::new();
+    for (actor, _) in actors.iter().zip(&signs).filter(|(_, signs)| **signs) {
+        let signer = keys
+            .iter()
+            .find(|key| account(key) == actor.account_id)
+            .expect("a key for every signer");
+        if !signers
+            .iter()
+            .any(|known| account(known) == actor.account_id)
+        {
+            signers.push(signer);
+        }
+    }
+    let bytes: Vec<u8> = serde_json::from_value(plan["message"].clone()).expect("a message");
+    let message: LiquidationMessage = borsh::from_slice(&bytes).expect("it decodes");
+    assert_eq!(plan["rootMention"], 0);
+    send(world, actors[0], &actors[1..], &signers, &message)
+}
+
+fn preview_liquidate(world: &World, position: AccountId, reward_to: AccountId) -> Value {
+    liquidate(&shown(world), liquidation_id(), position, reward_to).expect("the preview reads")
+}
+
+/// The preview says `code` and nothing else, and the chain refuses the same transaction.
+#[track_caller]
+fn assert_liquidation_refused(world: &mut World, position: AccountId, code: &str) {
+    let preview = preview_liquidate(world, position, keeper_id());
+    assert_eq!(codes(&preview), [code]);
+    assert_eq!(preview["accepted"], false);
+    let message = preview["refusals"][0]["message"]
+        .as_str()
+        .expect("text")
+        .to_owned();
+    let result = send_plan(world, &preview, &[]);
+    assert_refused(&result, INVALID_INPUT, &message);
+}
+
+struct Bidder {
+    stable: TestSigner,
+    collateral: TestSigner,
+}
+
+const FUNDS: u128 = 120_000_000;
+
+/// A position at the borrowing limit, a safer one, and a bidder with [`FUNDS`] borrowed from it.
+fn scene() -> (World, User, User, Bidder) {
+    let (mut world, user) = world_at_the_ratio_with(price_actor);
+    let lender = harness::user(&mut world, 40, 450_000_000);
+    open_position(&mut world, &lender, 450_000_000).expect("it opens");
+    generate(&mut world, &lender, 2 * FUNDS).expect("the lender borrows");
+    let bidder = Bidder {
+        stable: key(90),
+        collateral: key(91),
+    };
+    let definitions = (definition_id(&world), world.collateral_definition);
+    initialize_holding(&mut world, &bidder.stable, definitions.0);
+    initialize_holding(&mut world, &bidder.collateral, definitions.1);
+    transfer(&mut world, &lender.stable, account(&bidder.stable), FUNDS).expect("it lends");
+    (world, user, lender, bidder)
+}
+
+/// Puts `price` in the feed's own account, where its real program reads it from.
+fn set_price(world: &mut World, price: OraclePrice) {
+    let feed = price_actor(world);
+    let state = borsh::to_vec(&OracleState::Price(price)).expect("it encodes");
+    let account = Account::default().with_actor_state(feed.program_account_id, state.into());
+    world.state =
+        std::mem::take(&mut world.state).with_public_accounts([(feed.account_id, account)]);
+}
+
+fn fresh_price(world: &mut World) {
+    let price = quote(world, QUOTE);
+    set_price(world, price);
+}
+
+fn offer(user: &User, bidder: &Bidder, pay: u128) -> Bid {
+    Bid {
+        auction: auction_id(liquidation_id(), user.id(), 0),
+        bidder: account(&bidder.stable),
+        pay,
+        minimum_collateral: None,
+        collateral_to: account(&bidder.collateral),
+        change_to: account(&bidder.stable),
+        rival_pay: None,
+    }
+}
+
+fn preview_bid(world: &World, offer: &Bid) -> Value {
+    bid(&shown(world), liquidation_id(), offer).expect("the preview reads")
+}
+
+#[test]
+fn positions_are_listed_by_risk_and_add_up_to_the_engines_debt() {
+    let (mut world, user, lender, _) = scene();
+    fresh_price(&mut world);
+    let opened = [
+        stablecoin(&world, lender.id()),
+        stablecoin(&world, engine_id(&world)),
+    ];
+    let second = [stablecoin(&world, user.id())];
+    let view = overview(&world, &[&opened, &second]);
+    assert_eq!(view["coverage"], "complete");
+    assert_eq!(view["unlistedDebt"], "0");
+    assert_eq!(amount(&view["totalDebt"]), DEBT + 2 * FUNDS);
+    let loans = view["loans"].as_array().expect("loans");
+    let owners: Vec<&str> = loans
+        .iter()
+        .map(|loan| loan["positionId"].as_str().expect("an id"))
+        .collect();
+    assert_eq!(owners, [user.id().to_string(), lender.id().to_string()]);
+    assert_eq!(loans[0]["liquidatable"], false);
+    // 150 % and 187.5 %, over the line at 149 %, give or take the fee of a moment.
+    let health = |loan: &Value| amount(&loan["health"]);
+    assert!(health(&loans[0]).abs_diff(1_500_000_000 * 100 / 149) < 1_000);
+    assert!(health(&loans[1]).abs_diff(1_875_000_000_u128 * 100 / 149) < 1_000);
+    assert_eq!(amount(&loans[0]["collateral"]), COLLATERAL);
+
+    // A position the scan did not see, as a private account's would not be.
+    let view = overview(&world, &[&opened]);
+    assert_eq!(view["coverage"], "debt_unlisted");
+    assert_eq!(amount(&view["unlistedDebt"]), DEBT);
+    assert_eq!(view["loans"].as_array().map(Vec::len), Some(1));
+}
+
+/// The line is where the engine draws it: at every moment around it, the overview and the preview
+/// say what the chain then does.
+#[test]
+fn a_position_is_liquidatable_from_the_very_moment_the_engine_agrees() {
+    let (mut world, user, ..) = scene();
+    let declared = [stablecoin(&world, user.id())];
+    let start = world.state.clone();
+    let go_to = |world: &mut World, time: u64| {
+        world.state = start.clone();
+        tick(&mut world.state, time);
+        fresh_price(world);
+        overview(world, &[&declared])["loans"][0]["liquidatable"]
+            .as_bool()
+            .expect("a flag")
+    };
+    let (mut healthy, mut unhealthy) = (T0, T0 + SIX_DAYS);
+    assert!(!go_to(&mut world, healthy) && go_to(&mut world, unhealthy));
+    while unhealthy - healthy > 1 {
+        let middle = healthy + (unhealthy - healthy) / 2;
+        if go_to(&mut world, middle) {
+            unhealthy = middle;
+        } else {
+            healthy = middle;
+        }
+    }
+    go_to(&mut world, healthy);
+    assert_liquidation_refused(&mut world, user.id(), "position_healthy");
+    go_to(&mut world, unhealthy);
+    let preview = preview_liquidate(&world, user.id(), keeper_id());
+    assert_eq!(preview["accepted"], true, "{preview}");
+    send_plan(&mut world, &preview, &[]).expect("the engine agrees a millisecond later");
+}
+
+#[test]
+fn a_liquidation_seizes_and_pays_what_its_preview_says() {
+    let (mut world, user, ..) = scene();
+    tick(&mut world.state, T0 + SIX_DAYS);
+    fresh_price(&mut world);
+    let preview = preview_liquidate(&world, user.id(), keeper_id());
+    assert_eq!(preview["accepted"], true, "{preview}");
+    send_plan(&mut world, &preview, &[]).expect("it is liquidated");
+
+    let opened = auction(&world, liquidation_id(), user.id(), 0).expect("the auction is open");
+    assert_eq!(
+        amount(&preview["collateralSeized"]),
+        opened.collateral_seized
+    );
+    assert_eq!(amount(&preview["reward"]), opened.reward);
+    assert_eq!(
+        amount(&preview["reward"]),
+        holding_balance(&world, keeper_id())
+    );
+    assert_eq!(
+        amount(&preview["collateralForSale"]),
+        opened.remaining_collateral()
+    );
+    assert_eq!(amount(&preview["debtToCover"]), opened.debt_to_cover);
+    assert_eq!(amount(&preview["startingPrice"]), opened.starting_price);
+    assert_eq!(preview["nonce"], "0");
+
+    // The next one of the same position gets the next number, and there is nothing to liquidate.
+    let again = preview_liquidate(&world, user.id(), keeper_id());
+    assert_eq!(again["nonce"], "1");
+    assert_liquidation_refused(&mut world, user.id(), "position_healthy");
+
+    let lot = Actor::new(auction_id(liquidation_id(), user.id(), 0), liquidation_id());
+    let view = overview(&world, &[&[lot, house(liquidation_id())]]);
+    let auctions = view["auctions"].as_array().expect("auctions");
+    assert_eq!(auctions.len(), 1);
+    assert_eq!(auctions[0]["status"], "open");
+    assert_eq!(auctions[0]["positionId"], user.id().to_string());
+    assert_eq!(auctions[0]["auctionId"], preview["auctionId"]);
+}
+
+#[test]
+fn every_reason_a_liquidation_is_refused_for_is_the_chains() {
+    let (mut world, user, lender, bidder) = scene();
+    tick(&mut world.state, T0 + SIX_DAYS);
+    fresh_price(&mut world);
+    let good = world.state.clone();
+
+    assert_liquidation_refused(&mut world, lender.id(), "position_healthy");
+    assert_liquidation_refused(&mut world, keeper_id(), "position_not_found");
+    freeze(&mut world);
+    assert_liquidation_refused(&mut world, user.id(), "protocol_frozen");
+    world.state = good.clone();
+
+    let price = quote(&world, QUOTE);
+    let other = AccountId::new([0x77; 32]);
+    for (code, price) in [
+        (
+            "price_stale",
+            OraclePrice {
+                timestamp: price.timestamp - MAXIMUM_PRICE_AGE - 1,
+                ..price
+            },
+        ),
+        (
+            "price_in_future",
+            OraclePrice {
+                timestamp: price.timestamp + 1,
+                ..price
+            },
+        ),
+        ("price_out_of_range", OraclePrice { price: 0, ..price }),
+        (
+            "price_of_other_pair",
+            OraclePrice {
+                quote_asset: other,
+                ..price
+            },
+        ),
+    ] {
+        set_price(&mut world, price);
+        assert_liquidation_refused(&mut world, user.id(), code);
+        world.state = good.clone();
+    }
+    // The oldest price that is still accepted.
+    set_price(
+        &mut world,
+        OraclePrice {
+            timestamp: price.timestamp - MAXIMUM_PRICE_AGE,
+            ..price
+        },
+    );
+    assert_eq!(
+        preview_liquidate(&world, user.id(), keeper_id())["accepted"],
+        true
+    );
+    world.state = good;
+
+    // A reward needs a collateral holding.
+    for wrong in [user.id(), account(&bidder.stable)] {
+        let preview = preview_liquidate(&world, user.id(), wrong);
+        assert_eq!(codes(&preview), ["invalid_reward_holding"]);
+        let result = send_plan(&mut world, &preview, &[]);
+        assert_refused(&result, INVALID_INPUT, "the reward has nowhere to go");
+    }
+}
+
+#[test]
+fn an_engine_without_this_house_takes_no_liquidation() {
+    let mut world = harness::world();
+    initialize(&mut world);
+    let feed = price_actor(&world);
+    deploy_liquidation(&mut world, &liquidation_key(), feed);
+    let user = harness::user(&mut world, 30, 400_000_000);
+    open_position(&mut world, &user, COLLATERAL).expect("it opens");
+    generate(&mut world, &user, DEBT).expect("it borrows");
+    tick(&mut world.state, T0 + SIX_DAYS);
+    fresh_price(&mut world);
+    assert_liquidation_refused(&mut world, user.id(), "liquidation_not_configured");
+    let view = overview(&world, &[&[stablecoin(&world, user.id())]]);
+    assert_eq!(view["loans"][0]["health"], Value::Null);
+    configure(&mut world, liquidation_id());
+    let preview = preview_liquidate(&world, user.id(), keeper_id());
+    assert_eq!(preview["accepted"], true, "{preview}");
+}
+
+/// A scene with the user's position liquidated.
+fn open_auction() -> (World, User, User, Bidder) {
+    let (mut world, user, lender, bidder) = scene();
+    tick(&mut world.state, T0 + SIX_DAYS);
+    fresh_price(&mut world);
+    let preview = preview_liquidate(&world, user.id(), keeper_id());
+    send_plan(&mut world, &preview, &[]).expect("it is liquidated");
+    (world, user, lender, bidder)
+}
+
+fn wait(world: &mut World, seconds: u64) {
+    let time = now(world) + seconds * 1_000;
+    tick(&mut world.state, time);
+}
+
+#[test]
+fn bids_and_the_claim_move_what_their_previews_say() {
+    let (mut world, user, _, bidder) = open_auction();
+    let id = auction_id(liquidation_id(), user.id(), 0);
+    let keys = [&bidder.stable, &user.owner];
+
+    // Part of the debt, then more than the rest of it, each at the discount of its moment.
+    for (seconds, pay) in [(10, 40_000_000), (30, 60_000_000), (20, 1)] {
+        wait(&mut world, seconds);
+        let mut offer = offer(&user, &bidder, pay);
+        let before = auction(&world, liquidation_id(), user.id(), 0).expect("it is there");
+        if pay == 1 {
+            // Whatever is left, and change.
+            offer.pay = before.remaining_debt() + 5;
+        }
+        let preview = preview_bid(&world, &offer);
+        assert_eq!(preview["accepted"], true, "{preview}");
+        let stable = holding_balance(&world, offer.bidder);
+        let collateral = holding_balance(&world, offer.collateral_to);
+        send_plan(&mut world, &preview, &keys).expect("the bid settles");
+        let after = auction(&world, liquidation_id(), user.id(), 0).expect("it is there");
+        let paid = amount(&preview["paid"]);
+        assert_eq!(paid + amount(&preview["change"]), offer.pay);
+        assert_eq!(stable - holding_balance(&world, offer.bidder), paid);
+        assert_eq!(after.debt_covered - before.debt_covered, paid);
+        assert_eq!(
+            holding_balance(&world, offer.collateral_to) - collateral,
+            amount(&preview["collateral"])
+        );
+        assert!(amount(&preview["minimumCollateral"]) > 0);
+        if after.lot().is_open() {
+            let early = claim(&shown(&world), liquidation_id(), id, user.collateral_id())
+                .expect("the preview reads");
+            assert_eq!(codes(&early), ["auction_running"]);
+            let result = send_plan(&mut world, &early, &keys);
+            assert_refused(&result, INVALID_INPUT, "this auction is still running");
+        }
+    }
+
+    let late = preview_bid(&world, &offer(&user, &bidder, 1_000));
+    assert_eq!(codes(&late), ["auction_over"]);
+    assert_refused(
+        &send_plan(&mut world, &late, &keys),
+        INVALID_INPUT,
+        "this auction is over",
+    );
+
+    // To a holding of the other token, then to the right one, then once more.
+    let claim_to = |world: &World, to| {
+        claim(&shown(world), liquidation_id(), id, to).expect("the preview reads")
+    };
+    let wrong = claim_to(&world, account(&bidder.stable));
+    assert_eq!(codes(&wrong), ["invalid_collateral_holding"]);
+    assert_refused(
+        &send_plan(&mut world, &wrong, &keys),
+        INVALID_INPUT,
+        "recipient holds another token",
+    );
+    let vault = claim_to(&world, vault_id(&world, user.id()));
+    assert_eq!(codes(&vault), ["invalid_collateral_holding"]);
+    assert_refused(
+        &send_plan(&mut world, &vault, &keys),
+        INVALID_INPUT,
+        "the collateral cannot go to the position's vault",
+    );
+    let right = claim_to(&world, user.collateral_id());
+    assert_eq!(right["accepted"], true, "{right}");
+    assert_eq!(right["ownerId"], user.id().to_string());
+    let before = holding_balance(&world, user.collateral_id());
+    send_plan(&mut world, &right, &keys).expect("the owner claims");
+    assert_eq!(
+        holding_balance(&world, user.collateral_id()) - before,
+        amount(&right["collateral"])
+    );
+    let again = claim_to(&world, user.collateral_id());
+    assert_eq!(codes(&again), ["nothing_to_claim"]);
+    assert_refused(
+        &send_plan(&mut world, &again, &keys),
+        INVALID_INPUT,
+        "nothing is left to claim",
+    );
+}
+
+/// Someone else's bid lands first: the bid still settles as `afterRival` said, for less and with
+/// more change, or is refused whole.
+#[test]
+fn a_bid_that_comes_second_gets_what_was_said() {
+    let (mut world, user, lender, bidder) = open_auction();
+    wait(&mut world, 10);
+    let rival = Bidder {
+        stable: lender.stable,
+        collateral: lender.collateral,
+    };
+    let debt = auction(&world, liquidation_id(), user.id(), 0)
+        .expect("it is there")
+        .debt_to_cover;
+    let start = world.state.clone();
+    for (rival_pay, accepted) in [(70_000_000, true), (debt + 10, false)] {
+        let mut ours = offer(&user, &bidder, 60_000_000);
+        ours.rival_pay = Some(rival_pay);
+        let preview = preview_bid(&world, &ours);
+        assert_eq!(preview["accepted"], true, "{preview}");
+        let second = &preview["afterRival"];
+        assert_eq!(second["accepted"], accepted, "{second}");
+
+        let theirs = preview_bid(&world, &offer(&user, &rival, rival_pay));
+        send_plan(&mut world, &theirs, &[&rival.stable]).expect("the rival is first");
+        let before = holding_balance(&world, ours.bidder);
+        let result = send_plan(&mut world, &preview, &[&bidder.stable]);
+        if accepted {
+            result.expect("the second bid settles");
+            let paid = amount(&second["paid"]);
+            assert_eq!(paid, debt - rival_pay);
+            assert_eq!(paid + amount(&second["change"]), ours.pay);
+            assert_eq!(before - holding_balance(&world, ours.bidder), paid);
+            assert_eq!(
+                holding_balance(&world, ours.collateral_to),
+                amount(&second["collateral"])
+            );
+        } else {
+            assert_eq!(codes(second), ["auction_over"]);
+            assert_refused(&result, INVALID_INPUT, "this auction is over");
+            assert_eq!(holding_balance(&world, ours.bidder), before);
+        }
+        world.state = start.clone();
+    }
+}
+
+#[test]
+fn every_reason_a_bid_is_refused_for_is_the_chains() {
+    let (mut world, user, lender, bidder) = open_auction();
+    let id = auction_id(liquidation_id(), user.id(), 0);
+    // Enough collateral that paying with it fails for being the wrong token.
+    transfer(
+        &mut world,
+        &user.collateral,
+        account(&bidder.collateral),
+        50_000_000,
+    )
+    .expect("the user has some left");
+    let good = offer(&user, &bidder, 40_000_000);
+    let expected = amount(&preview_bid(&world, &good)["collateral"]);
+    let keys = [&bidder.stable, &bidder.collateral];
+    let with = |change: fn(&mut Bid, u128, AccountId)| {
+        let mut bid = offer(&user, &bidder, 40_000_000);
+        change(&mut bid, expected, lender.id());
+        bid
+    };
+    let cases = [
+        (
+            "nothing_offered",
+            INVALID_INPUT,
+            with(|bid, _, _| bid.pay = 0),
+        ),
+        (
+            "below_minimum",
+            INVALID_INPUT,
+            with(|bid, expected, _| bid.minimum_collateral = Some(expected + 1)),
+        ),
+        (
+            "insufficient_balance",
+            INSUFFICIENT_BALANCE,
+            with(|bid, _, _| bid.pay = FUNDS + 1),
+        ),
+        (
+            "invalid_collateral_holding",
+            INVALID_INPUT,
+            with(|bid, _, _| bid.collateral_to = bid.auction),
+        ),
+        (
+            "invalid_collateral_holding",
+            INVALID_INPUT,
+            with(|bid, _, stranger| bid.collateral_to = stranger),
+        ),
+        (
+            "invalid_collateral_holding",
+            INVALID_INPUT,
+            with(|bid, _, _| bid.collateral_to = bid.bidder),
+        ),
+        (
+            "invalid_bidder_holding",
+            INVALID_INPUT,
+            with(|bid, _, _| std::mem::swap(&mut bid.bidder, &mut bid.collateral_to)),
+        ),
+    ];
+    for (code, exit, bid) in cases {
+        let preview = preview_bid(&world, &bid);
+        assert!(codes(&preview).contains(&code), "{code}: {preview}");
+        assert_refused(&send_plan(&mut world, &preview, &keys), exit, code);
+    }
+    // The minimum that the first of them missed by one is met exactly.
+    let mut exact = good;
+    exact.minimum_collateral = Some(expected);
+    let preview = preview_bid(&world, &exact);
+    assert_eq!(preview["accepted"], true, "{preview}");
+    send_plan(&mut world, &preview, &keys).expect("exactly the minimum is enough");
+    assert_eq!(
+        bid(
+            &shown(&world),
+            liquidation_id(),
+            &Bid {
+                auction: keeper_id(),
+                ..exact
+            }
+        )
+        .map_err(|error| error.0),
+        Err("auction_not_found")
+    );
+    assert_ne!(id, keeper_id());
+}

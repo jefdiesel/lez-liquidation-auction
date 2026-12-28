@@ -1,0 +1,206 @@
+//! What the module asks of a chain, and the sequencer's public endpoint as one.
+
+use std::{sync::OnceLock, time::Duration};
+
+use base64::{prelude::BASE64_STANDARD, Engine as _};
+use lee_core::account::{Account, AccountId};
+use reqwest::{blocking::Client, redirect::Policy, Url};
+use serde::Deserialize;
+use serde_json::{json, value::RawValue, Value};
+
+use crate::{LiquidationError, LiquidationResult};
+
+pub const UNREACHABLE: LiquidationError = LiquidationError("sequencer_unreachable");
+pub const TOO_BIG: LiquidationError = LiquidationError("response_too_big");
+const BAD_REPLY: LiquidationError = LiquidationError("sequencer_bad_reply");
+
+/// jsonrpsee's code for a response over its size limit.
+const RESPONSE_TOO_BIG: i64 = -32_008;
+const ACCOUNTS_PER_REQUEST: usize = 25;
+
+/// Reads of a chain. Tests run the module against an in-process chain through it.
+pub trait Chain {
+    fn last_block(&self) -> LiquidationResult<u64>;
+    /// The Borsh bytes of the blocks `first..=last`, in order. [`TOO_BIG`] when a smaller range
+    /// may work.
+    fn blocks(&self, first: u64, last: u64) -> LiquidationResult<Vec<Vec<u8>>>;
+    /// The accounts of `ids`, in order; the default account for one that doesn't exist.
+    fn accounts(&self, ids: &[AccountId]) -> LiquidationResult<Vec<Account>>;
+}
+
+/// The JSON-RPC endpoint of a sequencer. Credentials in the URL are sent as Basic Auth.
+pub struct Rpc {
+    endpoint: Url,
+    client: Client,
+}
+
+#[derive(Deserialize)]
+struct Reply {
+    id: usize,
+    result: Option<Box<RawValue>>,
+    error: Option<RpcError>,
+}
+
+#[derive(Deserialize)]
+struct RpcError {
+    code: i64,
+}
+
+impl Rpc {
+    pub fn new(endpoint: &str) -> LiquidationResult<Self> {
+        static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
+        let endpoint = Url::parse(endpoint.trim())
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
+            .ok_or(LiquidationError("invalid_sequencer_url"))?;
+        let client = CLIENT
+            .get_or_init(|| {
+                Client::builder()
+                    .connect_timeout(Duration::from_secs(5))
+                    .timeout(Duration::from_secs(20))
+                    .redirect(Policy::none())
+                    .build()
+                    .ok()
+            })
+            .clone()
+            .ok_or(LiquidationError("backend_error"))?;
+        Ok(Self { endpoint, client })
+    }
+
+    fn post(&self, body: &Value) -> LiquidationResult<String> {
+        let response = self
+            .client
+            .post(self.endpoint.clone())
+            .json(body)
+            .send()
+            .map_err(|_| UNREACHABLE)?;
+        if !response.status().is_success() {
+            return Err(UNREACHABLE);
+        }
+        response.text().map_err(|_| UNREACHABLE)
+    }
+
+    fn call(&self, method: &str, params: Value) -> LiquidationResult<Box<RawValue>> {
+        let body = json!({"jsonrpc": "2.0", "id": 0, "method": method, "params": params});
+        result(serde_json::from_str(&self.post(&body)?).map_err(|_| BAD_REPLY)?)
+    }
+}
+
+fn result(reply: Reply) -> LiquidationResult<Box<RawValue>> {
+    match (reply.result, reply.error) {
+        (_, Some(error)) if error.code == RESPONSE_TOO_BIG => Err(TOO_BIG),
+        (Some(result), None) => Ok(result),
+        _ => Err(BAD_REPLY),
+    }
+}
+
+/// `null` is the endpoint's answer for an account that doesn't exist. The raw text keeps `u128`
+/// nonces whole.
+fn account(result: &RawValue) -> LiquidationResult<Account> {
+    serde_json::from_str::<Option<Account>>(result.get())
+        .map(Option::unwrap_or_default)
+        .map_err(|_| BAD_REPLY)
+}
+
+fn accounts(body: &str, expected: usize) -> LiquidationResult<Vec<Account>> {
+    let mut replies: Vec<Reply> = serde_json::from_str(body).map_err(|_| BAD_REPLY)?;
+    // A batch may be answered in any order.
+    replies.sort_by_key(|reply| reply.id);
+    if replies.len() != expected || replies.iter().enumerate().any(|(i, reply)| reply.id != i) {
+        return Err(BAD_REPLY);
+    }
+    replies
+        .into_iter()
+        .map(|reply| {
+            // serde reads `"result":null` as `None`, like a missing one.
+            match (reply.result, reply.error) {
+                (Some(value), None) => account(&value),
+                (None, None) => Ok(Account::default()),
+                _ => Err(BAD_REPLY),
+            }
+        })
+        .collect()
+}
+
+impl Chain for Rpc {
+    fn last_block(&self) -> LiquidationResult<u64> {
+        serde_json::from_str(self.call("getLastBlockId", json!([]))?.get()).map_err(|_| BAD_REPLY)
+    }
+
+    fn blocks(&self, first: u64, last: u64) -> LiquidationResult<Vec<Vec<u8>>> {
+        let reply = self.call("getBlockRange", json!([first, last]))?;
+        let blocks: Vec<&str> = serde_json::from_str(reply.get()).map_err(|_| BAD_REPLY)?;
+        blocks
+            .into_iter()
+            .map(|block| BASE64_STANDARD.decode(block).map_err(|_| BAD_REPLY))
+            .collect()
+    }
+
+    fn accounts(&self, ids: &[AccountId]) -> LiquidationResult<Vec<Account>> {
+        let mut found = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(ACCOUNTS_PER_REQUEST) {
+            let batch: Vec<Value> = chunk
+                .iter()
+                .enumerate()
+                .map(|(i, id)| {
+                    json!({"jsonrpc": "2.0", "id": i, "method": "getAccount",
+                           "params": [id.to_string()]})
+                })
+                .collect();
+            found.extend(accounts(&self.post(&json!(batch))?, chunk.len())?);
+        }
+        Ok(found)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_batch_is_matched_by_id_and_null_is_a_missing_account() {
+        let body = r#"[
+            {"jsonrpc":"2.0","id":1,"result":null},
+            {"jsonrpc":"2.0","id":0,"result":{"nonce":340282366920938463463374607431768211455,"data":{"actor_states":{}}}}
+        ]"#;
+        let read = accounts(body, 2).expect("the batch parses");
+        assert_eq!(read[0].nonce.0, u128::MAX);
+        assert_eq!(read[1], Account::default());
+    }
+
+    #[test]
+    fn a_short_or_failed_batch_is_an_error_and_never_an_empty_account() {
+        let missing = r#"[{"jsonrpc":"2.0","id":0,"result":null}]"#;
+        assert_eq!(accounts(missing, 2), Err(BAD_REPLY));
+        let failed = r#"[{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"no"}}]"#;
+        assert_eq!(accounts(failed, 1), Err(BAD_REPLY));
+        // The whole batch refused.
+        assert_eq!(
+            accounts(r#"{"jsonrpc":"2.0","id":null,"error":{"code":-1}}"#, 1),
+            Err(BAD_REPLY)
+        );
+    }
+
+    #[test]
+    fn an_oversized_response_is_told_apart() {
+        let reply = |code| {
+            serde_json::from_str(&format!(
+                r#"{{"jsonrpc":"2.0","id":0,"error":{{"code":{code},"message":""}}}}"#
+            ))
+            .expect("a reply")
+        };
+        assert_eq!(result(reply(-32_008)).err(), Some(TOO_BIG));
+        assert_eq!(result(reply(-32_000)).err(), Some(BAD_REPLY));
+    }
+
+    #[test]
+    fn only_http_endpoints_are_accepted() {
+        for url in ["", "file:///etc/passwd", "localhost:3040"] {
+            assert_eq!(
+                Rpc::new(url).err(),
+                Some(LiquidationError("invalid_sequencer_url")),
+                "{url}"
+            );
+        }
+    }
+}

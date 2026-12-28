@@ -42,7 +42,7 @@ RISC0_DEV_MODE=1 cargo test -p twap_oracle_program
 RISC0_DEV_MODE=1 cargo test -p token_mint_authority_program
 RISC0_DEV_MODE=1 cargo test -p integration_tests
 
-# Build and run the Logos module test suites (amm, token, nft, stablecoin, oracle)
+# Build and run the Logos module test suites (amm, token, nft, stablecoin, liquidation, oracle)
 make test-modules
 
 # Run the e2e suites (e2e/, and the module suites in modules/<module>/tests/e2e/) against a
@@ -197,7 +197,7 @@ programs/
 tools/
   idl-gen/              # IDL generator (make idl)
   risc0-packager/       # Packages a raw guest ELF into the deployable .bin
-modules/                # Logos core modules (amm, token, nft, stablecoin, oracle): C++ plugin + Rust FFI
+modules/                # Logos core modules (amm, token, nft, stablecoin, liquidation, oracle): C++ plugin + Rust FFI
 e2e/                    # spel + wallet suites against a real sequencer; run.sh starts a local one
 apps/
   amm/                  # QML UI for the AMM program (nix run .#amm-ui)

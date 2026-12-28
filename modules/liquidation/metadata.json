@@ -1,0 +1,27 @@
+{
+  "name": "liquidation_module",
+  "version": "0.1.0",
+  "type": "core",
+  "interface": "universal",
+  "category": "liquidation",
+  "description": "Universal Logos core module for the collateral auctions of a LEZ stablecoin",
+  "main": "liquidation_module_plugin",
+  "dependencies": [{ "name": "lez_core", "version": "0.8.1" }],
+  "nix": {
+    "packages": {
+      "build": [],
+      "runtime": []
+    },
+    "external_libraries": [
+      {
+        "name": "liquidation_ffi"
+      }
+    ],
+    "cmake": {
+      "find_packages": [],
+      "extra_sources": [],
+      "extra_include_dirs": [],
+      "extra_link_libraries": []
+    }
+  }
+}

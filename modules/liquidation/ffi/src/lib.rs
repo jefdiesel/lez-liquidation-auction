@@ -1,0 +1,42 @@
+//! Reads, previews and transaction plans for collateral auctions of the liquidation program.
+//!
+//! Every amount comes from `liquidation_core` and `stablecoin_core`, the crates the deployed
+//! programs are built from. What the programs keep private (which refusal comes first, how a feed's
+//! price is accepted) is composed here from their public parts, and
+//! `programs/integration_tests/tests/liquidation_ffi.rs` checks it against the real guests.
+
+#![deny(unsafe_op_in_unsafe_fn)]
+
+pub mod chain;
+mod deployment;
+mod ffi;
+pub mod ids;
+mod overview;
+mod plan;
+mod preview;
+mod scan;
+
+use std::fmt;
+
+pub use deployment::{deployment, DeploymentRequest};
+pub use overview::{overview, read_overview, OverviewRequest};
+pub use preview::{
+    bid, claim, liquidate, preview_bid, preview_claim, preview_liquidate, Bid, BidRequest,
+    ClaimRequest, LiquidateRequest,
+};
+pub use scan::{advance, sync, Cursor, SyncRequest};
+use serde_json::Value;
+
+pub type LiquidationResult<T = Value> = Result<T, LiquidationError>;
+
+/// A stable error code.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LiquidationError(pub &'static str);
+
+impl fmt::Display for LiquidationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for LiquidationError {}

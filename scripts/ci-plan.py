@@ -148,6 +148,13 @@ COMPONENTS = [
     module("amm", "programs/amm/core/", "programs/token/core/", "programs/twap_oracle/core/"),
     module("oracle", "programs/twap_oracle/core/"),
     module("stablecoin", "programs/stablecoin/core/", "programs/token/core/", "programs/twap_oracle/core/"),
+    module(
+        "liquidation",
+        "programs/liquidation/core/",
+        "programs/stablecoin/core/",
+        "programs/token/core/",
+        "programs/twap_oracle/core/",
+    ),
     module("token", "programs/token/core/"),
     module("nft", "programs/nft/core/"),
     # Its contract tests run WalletControl against each app's QtRO backend contract.
@@ -178,10 +185,11 @@ COMPONENTS = [
     e2e("nft-module"),
     e2e("token-module"),
     e2e("oracle-module"),
+    e2e("liquidation-module"),
     {
         "kind": "single",
         "name": "integration",
-        # token_ffi.rs, nft_ffi.rs, oracle_ffi.rs and the stablecoin tests run the modules' FFI
+        # token_ffi.rs, nft_ffi.rs, oracle_ffi.rs, liquidation_ffi.rs and the stablecoin tests run the modules' FFI
         # plans through the guests.
         "paths": [
             "programs/",
@@ -189,6 +197,7 @@ COMPONENTS = [
             "modules/nft/ffi/",
             "modules/oracle/ffi/",
             "modules/stablecoin/ffi/",
+            "modules/liquidation/ffi/",
         ],
     },
     {

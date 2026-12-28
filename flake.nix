@@ -145,12 +145,19 @@
           sourceDir = "modules/stablecoin/ffi";
           header = "stablecoin_ffi.h";
         };
+
+        liquidationFfi = mkHostFfi {
+          package = "liquidation_ffi";
+          sourceDir = "modules/liquidation/ffi";
+          header = "liquidation_ffi.h";
+        };
       in
       {
         packages.default = ammFfi;
         packages.amm_ffi = ammFfi;
         packages.oracle_ffi = oracleFfi;
         packages.stablecoin_ffi = stablecoinFfi;
+        packages.liquidation_ffi = liquidationFfi;
         packages.token_ffi = tokenFfi;
         packages.nft_ffi = nftFfi;
       }
@@ -411,6 +418,30 @@
         // (if attrs ? unit-tests then { stablecoin-module-tests = attrs.unit-tests; } else { })
       ) stablecoinModulePkgs;
 
+      # The stablecoin's collateral auctions.
+      liquidationModuleOutputs = logos-module-builder.lib.mkLogosModule {
+        src = ./modules/liquidation;
+        configFile = ./modules/liquidation/metadata.json;
+        flakeInputs = inputs;
+        externalLibInputs = {
+          liquidation_ffi = { input = self; packages.default = "liquidation_ffi"; };
+        };
+        tests = {
+          dir = ./modules/liquidation/tests;
+          mockCLibs = [ ];
+        };
+      };
+      liquidationModulePkgs = liquidationModuleOutputs.packages or { };
+
+      liquidationModuleAliases = builtins.mapAttrs (
+        system: attrs:
+        (if attrs ? lgx then { liquidation-module-lgx = attrs.lgx; } else { })
+        // (if attrs ? lgx-portable then { liquidation-module-lgx-portable = attrs.lgx-portable; } else { })
+        // (if attrs ? install then { liquidation-module-install = attrs.install; } else { })
+        // (if attrs ? install-portable then { liquidation-module-install-portable = attrs.install-portable; } else { })
+        // (if attrs ? unit-tests then { liquidation-module-tests = attrs.unit-tests; } else { })
+      ) liquidationModulePkgs;
+
       # TWAP oracle feeds: reads, planning and submission.
       oracleModuleOutputs = logos-module-builder.lib.mkLogosModule {
         src = ./modules/oracle;
@@ -517,6 +548,8 @@
           oracleModAliasPkgs = oracleModuleAliases.${system} or { };
           stablecoinModSysPkgs = stablecoinModulePkgs.${system} or { };
           stablecoinModAliasPkgs = stablecoinModuleAliases.${system} or { };
+          liquidationModSysPkgs = liquidationModulePkgs.${system} or { };
+          liquidationModAliasPkgs = liquidationModuleAliases.${system} or { };
         in
         (builtins.removeAttrs cratePkgs [ "default" ])
         // (builtins.removeAttrs appSysPkgs [ "default" ])
@@ -537,6 +570,9 @@
         // (builtins.removeAttrs stablecoinModSysPkgs [ "default" ])
         // (if stablecoinModSysPkgs ? default then { stablecoin-module = stablecoinModSysPkgs.default; } else { })
         // stablecoinModAliasPkgs
+        // (builtins.removeAttrs liquidationModSysPkgs [ "default" ])
+        // (if liquidationModSysPkgs ? default then { liquidation-module = liquidationModSysPkgs.default; } else { })
+        // liquidationModAliasPkgs
         // (builtins.removeAttrs oracleModSysPkgs [ "default" ])
         // (if oracleModSysPkgs ? default then { oracle-module = oracleModSysPkgs.default; } else { })
         // oracleModAliasPkgs
