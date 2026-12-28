@@ -454,7 +454,17 @@ mod tests {
                 assert!(fill.paid <= pay && fill.paid <= lot.debt);
                 assert!(fill.collateral <= lot.collateral);
                 // Never more collateral than the payment buys at the discounted price.
-                assert!(product(fill.collateral, ONE - discount) <= product(fill.paid, price));
+                let (cost, worth) = (
+                    product(fill.collateral, ONE - discount),
+                    product(fill.paid, price),
+                );
+                assert!(cost <= worth);
+                // Nor a whole unit less: one more unit of collateral would cost more than was paid,
+                // or, when the lot ran out, one unit less would not have paid for it.
+                let full_payment = fill.paid == pay.min(lot.debt);
+                let fair = full_payment && product(fill.collateral + 1, ONE - discount) > worth
+                    || fill.collateral == lot.collateral && product(fill.paid - 1, price) < cost;
+                assert!(fair, "{fill:?} for {pay} on {lot:?}");
                 lot.collateral -= fill.collateral;
                 lot.debt -= fill.paid;
                 sold += fill.collateral;

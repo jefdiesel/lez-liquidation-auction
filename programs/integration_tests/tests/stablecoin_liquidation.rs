@@ -280,8 +280,6 @@ fn the_configuration_cannot_be_replaced() {
     liquidate(&mut world, user.id(), 0).expect("the first configuration still liquidates");
 }
 
-/// Borrowing keeps to a higher ratio than liquidation, so a position borrowed to the limit has a
-/// margin: a second of fees takes it under the borrowing ratio, not under the liquidation ratio.
 fn set_oracle(oracle: Actor) -> Message {
     Message::SetMarketPriceOracle {
         oracle_account_id: oracle.account_id,
@@ -359,6 +357,8 @@ fn an_admin_can_still_stop_liquidations_by_taking_the_freeze_role() {
     liquidate(&mut world, user.id(), 0).expect("only the freeze was in the way");
 }
 
+/// Borrowing keeps to a higher ratio than liquidation, so a position borrowed to the limit has a
+/// margin: a second of fees takes it under the borrowing ratio, not under the liquidation ratio.
 #[test]
 fn a_position_borrowed_to_the_limit_is_not_liquidated_a_second_later() {
     let (mut world, user) = world_at_the_ratio();

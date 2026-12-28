@@ -7,7 +7,7 @@ RISC0_DEV_MODE=1 cargo test -p integration_tests --test stablecoin_auction \
   --test stablecoin_liquidation --test private_borrow -- --include-ignored
 ```
 
-Two tests are random, with a fixed seed that they print. `random_auctions_keep_their_books` runs six auctions through the guests. After every bid, the seized collateral is what was sold, rewarded, claimed and is still held, and the stablecoin burned is the debt cleared. A unit test in `liquidation_core` puts random bids on 2,000 lots and checks that none takes more than is left or beats the discounted price.
+Two tests are random, with a fixed seed that they print. `random_auctions_keep_their_books` runs six auctions through the guests. After every bid, the seized collateral is what was sold, rewarded, claimed and is still held, and the stablecoin burned is the debt cleared. A unit test in `liquidation_core` puts random bids on 2,000 lots and checks that none takes more than is left or beats the discounted price, and that none gets a whole unit less than it paid for.
 
 ## 1. Trigger price
 
@@ -23,6 +23,7 @@ The feed is read after the seizure, because the host's reply brings the time its
 - While the feed is down, unhealthy positions wait and may get worse.
 - A market price that moves away from the redemption price triggers nothing, so a position can be healthy here and worth less than its debt on the market.
 - The program checks that the feed answers the standard. Whether it is time-weighted depends on which feed is configured, and a feed's confidence interval is ignored.
+- Averaging helps only if somebody records often. `RecordTick` gives the live tick, at the moment of the call, the weight of all the time since the last record. An AMM pool updates the live tick with every swap, but it does not record. After a long gap, one swap and one `RecordTick` right after it can therefore decide most of the average. A record moves the tick by at most 9,116 ticks (about 2.5 times the price), and a publish needs a record from the last four sampling intervals (1/2048 of the window each), but whoever publishes can make that record too. With such a feed, a bot has to call `RecordTick` regularly; anybody may. Read in `twap_oracle/src/record_tick.rs`, not tested here.
 
 ## 2. Whole seizure
 
@@ -41,8 +42,11 @@ The claim is a message the owner signs, naming a holding. Collateral sent to the
 **Choice.** `ConfigureLiquidation` sets the actor and the liquidation ratio together, once. The ratio is above 1.0 and strictly below the borrowing ratio, and the borrowing ratio must stay above it on every later change. The house's terms are set once too.
 
 **Deploy both programs immutable, or this holds for nobody.** A LEZ program with a mutable header can be replaced by whoever has the header's key, at the same address (`UpdateHeader` in LEZ's program loader). The engine knows the liquidation program only by that address. With a mutable liquidation program, the key's holder can upload another one and take the collateral of every position under the ratio. With a mutable stablecoin, every rule here can go.
-- `scripts/configure-liquidation.sh` reads both headers from the chain and sends `ConfigureLiquidation` only if both are immutable. The `liquidation` suite tests that it refuses a mutable one of either.
-- The programs do not check it. An admin can send the message without the script, so borrowers should look at both headers themselves (`spel program-info <address>`).
+- `scripts/configure-liquidation.sh` reads both headers from the chain and sends `ConfigureLiquidation` only if both are immutable.
+- Immutable is not the same as right. Given the two binaries, the script also checks that the deployed code is theirs (`spel program-info --verify`). Without them it checks only immutability, and says so.
+- The script also refuses a liquidation program that is not initialized, or whose engine, stablecoin program, token program, collateral or stablecoin is not this engine's. Such a configuration would stop liquidations for good. It prints the feed, the discount and the reward for the admin to judge.
+- The `liquidation` suite tests these refusals.
+- The programs do not check any of it. An admin can send the message without the script, so borrowers should look at both headers themselves (`spel program-info <address>`).
 - The token program holds all the collateral and the feed's program sets the price. The same goes for them; the script does not look at them.
 
 **What it gives up.** With both programs immutable, nothing can be repaired in place. If the liquidation program has a bug, or its feed stops for good, this stablecoin can never liquidate again. A production version needs a way out, for example a change that takes effect after a delay long enough for owners to leave.
@@ -53,9 +57,10 @@ The claim is a message the owner signs, naming a holding. Collateral sent to the
 - Replace the stablecoin's own market oracle, which steers the redemption price by up to about 0.6 % in seven days, or +37 % / -27 % over a year.
 - Move the borrowing ratio down to just above the liquidation ratio, which removes the margin for new loans. Raising it liquidates nobody (tested).
 - Stop liquidations: name itself the freeze authority with `SetFreezeAuthority`, then `Freeze` (tested). Separate accounts for the two roles do not prevent it.
+- Lower the debt ceiling or raise the minimum debt with `SetDebtLimits`. That stops new loans, and with them the way out when an auction runs out of stablecoin (section 8).
 - Hand the role to another account.
 
-It cannot stop them through the stablecoin's market oracle. The engine reads every message from that oracle as a price, so with the house as the oracle no `Liquidate` would ever arrive. An earlier version allowed it. Now the engine refuses the liquidation actor as the oracle, whichever of the two is set first (tested).
+It cannot switch them off by naming the liquidation program as the stablecoin's market oracle. The engine reads every message from that oracle as a price, so with the house as the oracle no `Liquidate` would ever arrive. An earlier version allowed it. Now the engine refuses the liquidation actor as the oracle, whichever of the two is set first (tested). The oracle still gives the admin influence: one that steers the redemption price down, within the bounds above, makes every debt count for less and so delays liquidations.
 
 The freeze authority can stop liquidations by freezing. Bids and claims go on, because they do not reach the stablecoin's engine (tested).
 
@@ -84,7 +89,7 @@ The address has its own domain and is derived from the auction's id, which is it
 **Trade-off.**
 - Every auction leaves one more account behind.
 - Stablecoin a stranger sends to a proceeds holding stays there for good. It pays for no bid and is nobody's change (tested). In an earlier version, a bidder who named a fake token program could take it out as change. Now the auction refuses a bid paid through any token program but its own.
-- `Initialize` does not touch the stablecoin, so a wrong token id shows only at the first liquidation. The engine's reply names its token program and both tokens, and the liquidation program refuses it if one differs from its own (tested for the stablecoin's id with a feed that quotes the same wrong token, which an earlier version accepted).
+- `Initialize` does not touch the stablecoin, so a wrong token id shows only at the first liquidation. The engine's reply names its token program and both tokens, and the liquidation program refuses it if one differs from its own (tested for the stablecoin's id with a feed that quotes the same wrong token, which an earlier version accepted). By then it is too late to repair: the house and the engine's configuration are both set once, so that stablecoin can never liquidate. That is why the script of section 3 compares the ids before it configures.
 
 ## 5. Reward
 
@@ -147,7 +152,7 @@ Each proof peaked at about 9.4 GB of memory. These proofs, and the five of secti
 
 | Suite | Mode | Result |
 |---|---|---|
-| `liquidation` | dev mode, and `RISC0_DEV_MODE=0` | 76 of 76 checks each |
+| `liquidation` | dev mode, and `RISC0_DEV_MODE=0` | 88 of 88 checks each |
 | `liquidation-private` | dev mode | 43 of 43 checks |
 | `liquidation-private`, at commit `22c903c` | `RISC0_DEV_MODE=0`, five real proofs on the Mac mini | 43 of 43 checks; the bid's proof took 467 s, the others 287 to 434 s |
 

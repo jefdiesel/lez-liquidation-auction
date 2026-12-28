@@ -181,9 +181,11 @@ fn a_private_loan_goes_bad_and_only_its_owner_can_touch_it() {
     );
 }
 
-/// The engine's reply carries the loan's normalized debt, which falls as fees accrue. The loan
-/// settles while the fees of the wait are worth less than one unit of it, and LEZ refuses it as a
-/// mispredicted reply after that.
+/// The engine's reply carries the normalized debt that the loan adds: its amount divided by the fee
+/// accumulator, rounded up. The accumulator only grows, so the same loan adds less the later it
+/// settles; what is already recorded for a position does not change. For these loans the rounded
+/// number is still the predicted one while the fees of the wait are worth less than one unit. After
+/// that LEZ refuses the loan as a mispredicted reply.
 #[test]
 fn a_private_loan_when_time_passes_before_settlement() {
     let (w, funds, owner) = opened();

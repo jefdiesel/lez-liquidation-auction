@@ -2,8 +2,9 @@
 # One collateral auction through `spel` and the wallet only: borrow, go unhealthy, liquidate, two
 # partial bids by different bidders, a last bid cut at the debt, and the owner's claim. Every
 # balance is read back from the chain. Also a liquidation that the chain itself refuses, because
-# the owner repaid before it landed, and a configuration that is refused because a program in it can
-# be replaced.
+# the owner repaid before it landed, and configurations that scripts/configure-liquidation.sh
+# refuses: a program that can be replaced or runs other code, and a liquidation program that is not
+# initialized or is set up for another stablecoin.
 #
 # e2e/run.sh starts a local sequencer and runs every suite against it. To run this one against
 # a local sequencer of your own, with `spel`, the LEZ `wallet`, jq and cargo on PATH, at the
@@ -25,10 +26,11 @@ source "$(dirname "${BASH_SOURCE[0]}")/../lib/liquidation.sh"
 
 run_id="e2el$(date +%s)"
 
-# "Set once" is worth nothing if a program can be replaced: with one mutable header of the two, the
-# script refuses before it sends anything.
+# "Set once" can't be repaired either. The script refuses, before it sends anything, a program that
+# can be replaced, one that runs other code, and a liquidation program that is not initialized or
+# is set up for another stablecoin.
 before_configuring() {
-  local mutable
+  local mutable other other_house reason
   echo "  deploying the liquidation program again, mutable..."
   mutable="$(spel_ deploy "$(program_binary liquidation)" --fee-payer "$FEE_PAYER" --no-save \
     2>"$log")" || { cat "$log" >&2; exit 1; }
@@ -37,6 +39,33 @@ before_configuring() {
   because "LIQUIDATION_PROGRAM_ID $mutable is mutable"
   configure "REFUSED: configure a stablecoin that can be replaced" 1 "$mutable" "$liquidation"
   because "STABLECOIN_PROGRAM_ID $mutable is mutable"
+  configure "REFUSED: configure a program that runs other code" 1 "$stablecoin" "$liquidation" \
+    "$(program_binary stablecoin)" "$(program_binary token)"
+  because "LIQUIDATION_PROGRAM_ID $liquidation does not run the code of"
+
+  other="$(deploy liquidation "$(program_binary liquidation)")"
+  other_house="$(field house "$(example liquidation_pdas "$other")")"
+  configure "REFUSED: configure a liquidation program that is not initialized" 1 \
+    "$stablecoin" "$other"
+  because "the house $other_house is not initialized"
+  because "LIQUIDATION_PROGRAM_ID $other: only immutability was checked"
+  # Everything about the host is wrong, the two tokens only swapped. The program accepts it.
+  tx "initialize that one for another stablecoin" 0 \
+    --idl "$repo_root/artifacts/liquidation-idl.json" --program "$other" send --root "$other" \
+    --signer "$other" --no-auto-actors --actor "$other_house@$other" -- initialize \
+    --host-engine-id "$surplus" --host-program-id "$token" --token-program-id "$stablecoin" \
+    --collateral-definition-id "$definition" --stablecoin-definition-id "$usdc" \
+    --price-feed-id "$feed" --price-feed-program-id "$twap_oracle" \
+    --maximum-price-age-milliseconds "$MAXIMUM_PRICE_AGE_MS" \
+    --initial-discount "$INITIAL_DISCOUNT" --discount-per-millisecond "$DISCOUNT_PER_MS" \
+    --maximum-discount "$MAXIMUM_DISCOUNT" --reward-ratio "$REWARD_RATIO"
+  configure "REFUSED: configure a liquidation program for another stablecoin" 1 \
+    "$stablecoin" "$other"
+  for reason in "host_engine_id is $surplus" "host_program_id is $token" \
+    "token_program_id is $stablecoin" "collateral_definition_id is $definition" \
+    "stablecoin_definition_id is $usdc"; do
+    because "the house's $reason"
+  done
   expect "the engine is not configured" "$engine@stablecoin" 'keys[0]' Engine
 }
 liquidation_setup

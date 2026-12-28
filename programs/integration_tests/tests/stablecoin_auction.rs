@@ -202,6 +202,21 @@ fn bought(pay: u128, price: u128, per_mille: u128) -> u128 {
     mul_div(pay, price, FIXED_POINT_ONE / 1_000 * (1_000 - per_mille))
 }
 
+/// What `pay` stablecoin, no more than the debt left, costs and buys in `auction` at `time`: the
+/// test's discount grows by a line from 2 % to 10 %. Collateral rounds down and a cost rounds up.
+fn expected_fill(auction: &Auction, pay: u128, time: u64) -> (u128, u128) {
+    let age = u128::from(time - auction.opened_at);
+    let kept =
+        FIXED_POINT_ONE - (INITIAL_DISCOUNT + DISCOUNT_PER_MILLISECOND * age).min(MAXIMUM_DISCOUNT);
+    let left = auction.remaining_collateral();
+    let collateral = mul_div(pay, auction.starting_price, kept);
+    if collateral <= left {
+        (pay, collateral)
+    } else {
+        (mul_div_ceil(left, kept, auction.starting_price), left)
+    }
+}
+
 /// The collateral is all accounted for, in the record and in the holding, and no payment stays in
 /// the proceeds holding.
 #[track_caller]
@@ -869,8 +884,8 @@ fn accrued_fees_can_leave_too_little_stablecoin_to_finish_an_auction() {
 }
 
 /// Random prices, waits, bidders and amounts, with a fixed seed: the same auctions every run. After
-/// every step, the collateral is all accounted for, and the stablecoin burned is the debt cleared
-/// and what the bidders paid.
+/// every step, the collateral is all accounted for, the stablecoin burned is the debt cleared and
+/// what the bidders paid, and the bid got exactly the price of its moment.
 #[test]
 fn random_auctions_keep_their_books() {
     const SEED: u64 = 0x0014_2026_1227_0002;
@@ -891,7 +906,8 @@ fn random_auctions_keep_their_books() {
     for case in 0..6 {
         world.state = fresh.clone();
         // 0.80 to 1.80 collateral per stablecoin: some lots cover the debt and some do not.
-        let price = quote(&world, ORACLE_ONE / 100 * random(80, 180));
+        let quoted = ORACLE_ONE / 100 * random(80, 180);
+        let price = quote(&world, quoted);
         set_quote(&mut world, price);
         liquidate_at(&mut world, liquidation_id(), source_actor(), user.id(), 0)
             .expect("it is liquidated");
@@ -905,9 +921,19 @@ fn random_auctions_keep_their_books() {
             if pay == 0 {
                 continue;
             }
+            let before = auction_of(&world, &user);
             bid(&mut world, &user, bidder, pay, 0).expect("the bid passes");
             bids += 1;
             let auction = assert_accounted(&world, &user);
+            assert_eq!(before.starting_price, oracle_price_to_fixed_point(quoted));
+            let paid = pay.min(before.remaining_debt());
+            assert_eq!(
+                (
+                    auction.debt_covered - before.debt_covered,
+                    auction.collateral_sold - before.collateral_sold,
+                ),
+                expected_fill(&before, paid, now(&world))
+            );
             let sum = |balance: &dyn Fn(&Bidder) -> u128| bidders.iter().map(balance).sum::<u128>();
             let spent = 2 * FUNDS - sum(&|b| holding_balance(&world, b.stable_id()));
             assert_eq!(auction.debt_covered, spent);

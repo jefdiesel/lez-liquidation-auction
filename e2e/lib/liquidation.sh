@@ -62,10 +62,11 @@ transfer() {
     transfer --to "$2" --amount "$3"
 }
 
-# configure <description> <expected exit> <stablecoin> <liquidation program>: as an operator does,
-# with the script that checks that both programs are immutable.
+# configure <description> <expected exit> <stablecoin> <liquidation program> [<stablecoin's binary>
+# <liquidation program's binary>]: as an operator does, with the script that checks both programs.
 configure() {
   run "$1" "$2" env STABLECOIN_PROGRAM_ID="$3" LIQUIDATION_PROGRAM_ID="$4" \
+    STABLECOIN_PROGRAM_BIN="${5:-}" LIQUIDATION_PROGRAM_BIN="${6:-}" \
     STABLECOIN_ADMIN="$admin" LIQUIDATION_RATIO="$LIQUIDATION_RATIO" FEE_PAYER="$FEE_PAYER" \
     RISC0_SKIP_BUILD=1 "$repo_root/scripts/configure-liquidation.sh"
 }
@@ -153,7 +154,9 @@ liquidation_setup() {
     --maximum-discount "$MAXIMUM_DISCOUNT" --reward-ratio "$REWARD_RATIO"
   # A suite can define this to test what the configuration refuses.
   if declare -F before_configuring >/dev/null; then before_configuring; fi
-  configure "configure the liquidation, before the first loan" 0 "$stablecoin" "$liquidation"
+  configure "configure the liquidation, before the first loan" 0 "$stablecoin" "$liquidation" \
+    "$(program_binary stablecoin)" "$(program_binary liquidation)"
+  sed -nE -e 's/^(STABLECOIN|LIQUIDATION)_PROGRAM_ID/      &/p' -e '/^The house/,/^  reward/s/^/      /p' "$log"
   sed -n 's/^Fee charged: /      charged /p' "$log"
 
   local account
