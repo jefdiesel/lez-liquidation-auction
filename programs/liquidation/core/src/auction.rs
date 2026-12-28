@@ -417,6 +417,62 @@ mod tests {
         );
     }
 
+    /// Random bids on random lots until each is over. The seed is fixed: the same bids every run.
+    #[test]
+    fn random_bids_never_take_more_than_is_there_nor_beat_the_price() {
+        const SEED: u64 = 0x0014_2026_1227_0001;
+        println!("seed {SEED:#x}");
+        let mut state = SEED;
+        // SplitMix64.
+        let mut next = |below: u128| {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            u128::from(z ^ (z >> 31))
+                .checked_rem(below)
+                .expect("above zero")
+        };
+        let (mut fills, mut sold_out, mut covered) = (0_u32, 0_u32, 0_u32);
+        for _ in 0..2_000 {
+            let start = Lot {
+                collateral: 1 + next(1_000_000_000),
+                debt: 1 + next(1_000_000_000),
+            };
+            // 0.01 to 10 collateral per stablecoin.
+            let price = ONE / 100 * (1 + next(1_000));
+            let mut lot = start;
+            let (mut sold, mut burned) = (0_u128, 0_u128);
+            while lot.is_open() {
+                let discount = SCHEDULE.discount_at(u64::try_from(next(20_000)).unwrap());
+                let pay = 1 + next(lot.debt + lot.debt / 4 + 1);
+                let fill = match fill_bid(lot, offer(pay, 0), price, discount) {
+                    Ok(fill) => fill,
+                    Err(BidRefusal::BuysNothing) => continue,
+                    Err(other) => panic!("{other:?} for {pay} on {lot:?}"),
+                };
+                assert!(fill.paid <= pay && fill.paid <= lot.debt);
+                assert!(fill.collateral <= lot.collateral);
+                // Never more collateral than the payment buys at the discounted price.
+                assert!(product(fill.collateral, ONE - discount) <= product(fill.paid, price));
+                lot.collateral -= fill.collateral;
+                lot.debt -= fill.paid;
+                sold += fill.collateral;
+                burned += fill.paid;
+                fills += 1;
+            }
+            assert_eq!(sold + lot.collateral, start.collateral);
+            assert_eq!(burned + lot.debt, start.debt);
+            if lot.debt == 0 {
+                covered += 1;
+            } else {
+                sold_out += 1;
+            }
+        }
+        println!("{fills} bids, {covered} debts covered, {sold_out} lots sold out");
+        assert!(covered > 100 && sold_out > 100, "both endings are reached");
+    }
+
     #[test]
     fn the_largest_amounts_do_not_overflow() {
         let lot = Lot {

@@ -49,6 +49,7 @@ use crate::{
 /// - `"Liquidation program must be another program"` for the all-zero id or this program's own: a
 ///   message from this program is decoded as an [`Internal`].
 /// - `"liquidation_ratio must be above 1.0 and below the minimum collateralization ratio"`.
+/// - The refusal of [`assert_oracle_is_another_actor`].
 pub(crate) fn configure(
     input: &ReceiveInput,
     engine: Engine,
@@ -71,6 +72,13 @@ pub(crate) fn configure(
             && config.liquidation_ratio < engine.parameters.minimum_collateralization_ratio,
         "liquidation_ratio must be above 1.0 and below the minimum collateralization ratio"
     );
+    assert_oracle_is_another_actor(
+        &config,
+        Actor::new(
+            engine.parameters.market_price_oracle_id,
+            engine.parameters.market_price_oracle_program_id,
+        ),
+    );
     Response::set_state(
         StablecoinState::LiquidatableEngine(LiquidatableEngine { config, engine }).encode(),
     )
@@ -82,6 +90,20 @@ pub(crate) fn configure(
         }
         .to_program_event(),
     )
+}
+
+/// The router reads every message from the market price oracle as a price, before it looks for a
+/// public one, so an engine whose oracle is its liquidation actor could never be asked to
+/// liquidate. Checked wherever either of the two is set.
+///
+/// # Failures
+/// - `"the market price oracle cannot be the liquidation actor"`.
+pub(crate) fn assert_oracle_is_another_actor(config: &LiquidationConfig, oracle: Actor) {
+    require!(
+        INVALID_INPUT,
+        config.actor() != oracle,
+        "the market price oracle cannot be the liquidation actor"
+    );
 }
 
 /// At the engine, from the liquidation actor: ask the position what it holds and owes.
@@ -208,6 +230,9 @@ pub(crate) fn finish(
         .total_normalized_debt
         .checked_sub(normalized_debt_amount)
         .expect("Total normalized debt underflow");
+    let token_program_id = engine.parameters.token_program_id;
+    let collateral_definition_id = engine.parameters.collateral_definition_id;
+    let stablecoin_definition_id = engine.parameters.stablecoin_definition_id;
     accrued
         .attach(save_engine(input, engine))
         .send_sync(
@@ -228,6 +253,9 @@ pub(crate) fn finish(
                 normalized_debt_removed: normalized_debt_amount,
                 redemption_price: redemption_price.saturating_to(),
                 now,
+                token_program_id,
+                collateral_definition_id,
+                stablecoin_definition_id,
             },
         )
         .event(
@@ -435,6 +463,9 @@ mod tests {
                         normalized_debt_removed: 100,
                         redemption_price: FIXED_POINT_ONE,
                         now: 1_000,
+                        token_program_id: TOKEN,
+                        collateral_definition_id: COLLATERAL_DEFINITION,
+                        stablecoin_definition_id: parameters().stablecoin_definition_id,
                     }
                 ),
             ]
@@ -501,6 +532,43 @@ mod tests {
         LiquidationConfig {
             liquidation_ratio,
             ..CONFIG
+        }
+    }
+
+    fn set_oracle(state: &StablecoinState, oracle: Actor) -> Response {
+        run(
+            engine(),
+            Some(stablecoin(ADMIN)),
+            false,
+            Some(state),
+            &Internal::Admin(AdminAction::SetMarketPriceOracle {
+                oracle_account_id: oracle.account_id,
+                oracle_program_id: oracle.program_account_id,
+            }),
+        )
+    }
+
+    #[test]
+    #[should_panic(expected = "the market price oracle cannot be the liquidation actor")]
+    fn the_liquidation_actor_as_the_oracle_panics() {
+        let _ = set_oracle(&engine_state(None, 100), liquidation());
+    }
+
+    /// The other order: the oracle is named first, which `Initialize` allows too.
+    #[test]
+    #[should_panic(expected = "the market price oracle cannot be the liquidation actor")]
+    fn the_oracle_as_the_liquidation_actor_panics() {
+        let named = saved_engine(&set_oracle(&unconfigured(), liquidation()));
+        let _ = configure(&StablecoinState::Engine(named), CONFIG, ADMIN);
+    }
+
+    /// The same account under another program, or another account of the same program, is another
+    /// actor.
+    #[test]
+    fn an_oracle_next_to_the_liquidation_actor_is_accepted() {
+        for oracle in [token(LIQUIDATION), outsider(OWNER)] {
+            let after = saved_engine(&set_oracle(&engine_state(None, 100), oracle));
+            assert_eq!(after.parameters.market_price_oracle_id, oracle.account_id);
         }
     }
 

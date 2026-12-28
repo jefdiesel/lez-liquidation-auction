@@ -68,6 +68,18 @@ pub fn deploy_liquidation_for(
     host_engine: Actor,
     feed: Actor,
 ) {
+    let definition = definition_id(world);
+    deploy_liquidation_with(world, program, host_engine, feed, definition);
+}
+
+/// The same, told that the stablecoin is `stablecoin_definition`.
+pub fn deploy_liquidation_with(
+    world: &mut World,
+    program: &TestSigner,
+    host_engine: Actor,
+    feed: Actor,
+    stablecoin_definition: AccountId,
+) {
     initialize_holding(world, &key(80), world.collateral_definition);
     let id = account(program);
     let state = std::mem::replace(&mut world.state, V03State::new());
@@ -76,14 +88,39 @@ pub fn deploy_liquidation_for(
         Program::new(LIQUIDATION_ELF.into()).expect("the guest loads"),
         true,
     )]);
+    let message = initialize_message(world, host_engine, feed, stablecoin_definition);
+    initialize_liquidation(world, program, &message).expect("the house is initialized");
+}
+
+/// `Initialize` at `program`'s account, signed by it.
+pub fn initialize_liquidation(
+    world: &mut World,
+    program: &TestSigner,
+    message: &LiquidationMessage,
+) -> Result<Vec<TransactionEvent>, LeeError> {
+    let id = account(program);
     let root = Actor::new(id, id);
-    let declared = [root, house(id)];
-    let message = LiquidationMessage::Initialize {
+    submit(
+        &mut world.state,
+        root,
+        &[root, house(id)],
+        &[program],
+        message,
+    )
+}
+
+pub fn initialize_message(
+    world: &World,
+    host_engine: Actor,
+    feed: Actor,
+    stablecoin_definition_id: AccountId,
+) -> LiquidationMessage {
+    LiquidationMessage::Initialize {
         host_engine_id: host_engine.account_id,
         host_program_id: host_engine.program_account_id,
         token_program_id: world.token,
         collateral_definition_id: world.collateral_definition,
-        stablecoin_definition_id: definition_id(world),
+        stablecoin_definition_id,
         price_feed_id: feed.account_id,
         price_feed_program_id: feed.program_account_id,
         maximum_price_age_milliseconds: MAXIMUM_PRICE_AGE,
@@ -91,9 +128,7 @@ pub fn deploy_liquidation_for(
         discount_per_millisecond: DISCOUNT_PER_MILLISECOND,
         maximum_discount: MAXIMUM_DISCOUNT,
         reward_ratio: REWARD_RATIO,
-    };
-    submit(&mut world.state, root, &declared, &[program], &message)
-        .expect("the house is initialized");
+    }
 }
 
 pub fn configuration(program: AccountId) -> Message {

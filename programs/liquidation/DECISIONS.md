@@ -1,6 +1,13 @@
 # Decisions: liquidation demo (RFP-014)
 
-One collateral auction, from the liquidation to the owner's claim. Surplus and debt auctions, an app and a bot are not in the demo. "Tested" means through the real guests in dev mode, in `programs/integration_tests/tests/stablecoin_auction.rs` and `stablecoin_liquidation.rs`; anything else says so.
+One collateral auction, from the liquidation to the owner's claim. Surplus and debt auctions, an app and a bot are not in the demo. "Tested" means through the real guests in dev mode, in `programs/integration_tests/tests/stablecoin_auction.rs` and `stablecoin_liquidation.rs`; anything else says so. To run them all, with the checks of the compute limit:
+
+```sh
+RISC0_DEV_MODE=1 cargo test -p integration_tests --test stablecoin_auction \
+  --test stablecoin_liquidation --test private_borrow -- --include-ignored
+```
+
+Two tests run random auctions with a fixed seed, which they print. After every bid, the seized collateral is what was sold, rewarded, claimed and is still held, and the stablecoin burned is the debt cleared.
 
 ## 1. Trigger price
 
@@ -33,14 +40,22 @@ The claim is a message the owner signs, naming a holding. Collateral sent to the
 
 **Choice.** `ConfigureLiquidation` sets the actor and the liquidation ratio together, once. The ratio is above 1.0 and strictly below the borrowing ratio, and the borrowing ratio must stay above it on every later change. The house's terms are set once too.
 
-**What it gives up.** Nothing can be repaired in place. If the liquidation program has a bug, or its feed stops for good, this stablecoin can never liquidate again. A production version needs a way out, for example a change that takes effect after a delay long enough for owners to leave.
+**Deploy both programs immutable, or this holds for nobody.** A LEZ program with a mutable header can be replaced by whoever has the header's key, at the same address (`UpdateHeader` in LEZ's program loader). The engine knows the liquidation program only by that address. With a mutable liquidation program, the key's holder can upload another one and take the collateral of every position under the ratio. With a mutable stablecoin, every rule here can go.
+- `scripts/configure-liquidation.sh` reads both headers from the chain and sends `ConfigureLiquidation` only if both are immutable. The `liquidation` suite tests that it refuses a mutable one of either.
+- The programs do not check it. An admin can send the message without the script, so borrowers should look at both headers themselves (`spel program-info <address>`).
+- The token program holds all the collateral and the feed's program sets the price. The same goes for them; the script does not look at them.
+
+**What it gives up.** With both programs immutable, nothing can be repaired in place. If the liquidation program has a bug, or its feed stops for good, this stablecoin can never liquidate again. A production version needs a way out, for example a change that takes effect after a delay long enough for owners to leave.
 
 **What the admin can still do.**
 - Choose any program and ratio the first time, also when positions are already open. See the next paragraph.
 - Raise the stability fee to the program's maximum, about 100 % a year, which pushes every position towards the ratio.
 - Replace the stablecoin's own market oracle, which steers the redemption price by up to about 0.6 % in seven days, or +37 % / -27 % over a year.
 - Move the borrowing ratio down to just above the liquidation ratio, which removes the margin for new loans. Raising it liquidates nobody (tested).
+- Stop liquidations: name itself the freeze authority with `SetFreezeAuthority`, then `Freeze` (tested). Separate accounts for the two roles do not prevent it.
 - Hand the role to another account.
+
+It cannot stop them through the stablecoin's market oracle. The engine reads every message from that oracle as a price, so with the house as the oracle no `Liquidate` would ever arrive. An earlier version allowed it. Now the engine refuses the liquidation actor as the oracle, whichever of the two is set first (tested).
 
 The freeze authority can stop liquidations by freezing. Bids and claims go on, because they do not reach the stablecoin's engine (tested).
 
@@ -64,12 +79,12 @@ The freeze authority can stop liquidations by freezing. Bids and claims go on, b
 
 The address has its own domain and is derived from the auction's id, which is itself derived from the position and the nonce. A bidder's account can therefore find it from the auction it names.
 
-**Measured cost.** The holding is created with the auction. A liquidation at a TWAP price went from 520,541 to 567,068 cycles, 46,527 more. A bid costs about 1,000 more. A liquidation declares one more actor. Private bids work as before.
+**Measured cost.** The holding is created with the auction. A liquidation at a TWAP price went from 520,541 to 567,068 cycles, 46,527 more. A bid costs about 1,000 more. A liquidation declares one more actor. Private bids work as before. With the checks added since, that liquidation takes 571,549 cycles, a bid 170,964 and the last bid 201,403. The dearest liquidation measured takes 655,929 of the 2,000,000 a transaction may use.
 
 **Trade-off.**
 - Every auction leaves one more account behind.
-- Stablecoin a stranger sends to a proceeds holding stays there, or can pay for a bid on that auction sent through a fake token program. It is burned against that auction's debt.
-- `Initialize` no longer touches the stablecoin, so a wrong stablecoin id shows only at the first liquidation, which then fails.
+- Stablecoin a stranger sends to a proceeds holding stays there for good. It pays for no bid and is nobody's change (tested). In an earlier version, a bidder who named a fake token program could take it out as change. Now the auction refuses a bid paid through any token program but its own.
+- `Initialize` does not touch the stablecoin, so a wrong token id shows only at the first liquidation. The engine's reply names its token program and both tokens, and the liquidation program refuses it if one differs from its own (tested for the stablecoin's id with a feed that quotes the same wrong token, which an earlier version accepted).
 
 ## 5. Reward
 
@@ -94,7 +109,7 @@ With real proofs (`RISC0_DEV_MODE=0`, r0vm 3.1.0, Mac mini M4 with 16 GB, on a `
 | `a_private_bid_can_be_the_last_one` | 4, the bid last | 282, 230, 256 and 324 s |
 | `a_private_account_triggers_a_liquidation` | 1 | 288 s |
 
-Each proof peaked at about 9.4 GB of memory.
+Each proof peaked at about 9.4 GB of memory. These proofs, and those of section 9, were made with commit `22c903c` or earlier ones. The bid and both programs have changed since, so they do not cover this version.
 
 **Trade-off.**
 - The bid's amount, its minimum, the collateral bought and both destination ids are public.
@@ -118,6 +133,13 @@ Each proof peaked at about 9.4 GB of memory.
 - Every rounding goes against the bidder and the liquidator.
 - There is no minimum bid. A bidder can leave a few units unsold, and the shortfall is recorded only when somebody buys them.
 - The discount stops at its maximum and the auction does not restart. If the market falls further than that, it waits for a bidder.
+- The discount is taken from the price at the opening, never from the current market. If the collateral falls, nobody bids; if it then recovers, bidders buy at up to the maximum discount below the old opening price, whatever it is worth by then. That difference is the owner's loss.
+
+**An auction can run out of stablecoin.** The debt includes stability fees, and the stablecoin minted for those fees goes to the protocol's surplus holding, which nobody can spend. With few other borrowers, all the stablecoin people hold can be less than the debt. Then the auction cannot end, and `Claim` stays blocked for the owner although collateral is left (tested with a single borrower).
+- The way out: anybody, the owner included, opens or uses another position, borrows what is missing and bids it, or lends it to a bidder (tested). That needs collateral, room under the debt ceiling and a protocol that is not frozen, and at least the minimum debt has to be borrowed.
+- A surplus auction, which RFP-014 asks for and this demo leaves out, would put that stablecoin back in circulation.
+
+**The debt ceiling does not count debt in auctions.** A seizure takes the debt off `total_normalized_debt` at once, while its stablecoin circulates until bids burn it. New loans can fill that room, so the stablecoin in circulation can exceed the ceiling by the debt of the open auctions, and by every shortfall for good.
 
 ## 9. On a local sequencer
 

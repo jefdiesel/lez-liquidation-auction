@@ -257,8 +257,11 @@ pub enum Internal {
     },
     /// House to auction, last: the host and the price feed must both have answered.
     AssertOpened,
-    /// A bidder's seat to auction, after its payment.
-    Bid(Bid),
+    /// A bidder's seat to auction, after its payment through `token_program_id`.
+    Bid {
+        token_program_id: AccountId,
+        bid: Bid,
+    },
     /// An owner's seat to auction.
     Claim { to: AccountId },
 }

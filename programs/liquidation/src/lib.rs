@@ -49,7 +49,7 @@ pub fn handle_message(input: &ReceiveInput) -> Response {
     let state = LiquidationState::decode(&input.pre_state);
     match &state {
         Some(LiquidationState::House(house)) if input.from == Some(house.host_engine()) => {
-            return liquidate::on_host_reply(input);
+            return liquidate::on_host_reply(input, house);
         }
         Some(LiquidationState::Opening(opening))
             if input.from == Some(opening.house.price_feed()) =>
@@ -139,7 +139,10 @@ fn handle_internal(input: &ReceiveInput) -> Response {
         Internal::Prepare(opening) => liquidate::prepare(input, opening),
         Internal::Seized { position, seizure } => liquidate::seized(input, position, seizure),
         Internal::AssertOpened => liquidate::assert_opened(input),
-        Internal::Bid(bid) => bid::bid(input, bid),
+        Internal::Bid {
+            token_program_id,
+            bid,
+        } => bid::bid(input, token_program_id, bid),
         Internal::Claim { to } => claim::claimed(input, to),
     }
 }

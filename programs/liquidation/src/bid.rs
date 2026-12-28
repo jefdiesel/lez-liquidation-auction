@@ -6,10 +6,11 @@
 //! 3. On the reply it settles the bid at the discount of that moment: it burns what it takes from
 //!    the proceeds holding, sends the change back and the collateral out.
 //!
-//! Paying first keeps the bidder's authority at its own account, and proves the payment: the
-//! proceeds holding accepts only the stablecoin and is empty between transactions, so the burn
-//! passes only if the money came in. Stablecoin a stranger left there could pay for a bid; it is
-//! burned all the same, so the debt is covered either way.
+//! Paying first keeps the bidder's authority at its own account. The seat is this program's code, so
+//! the auction believes it about the token program it paid through and refuses any but its own.
+//! With that one, the whole payment is in the proceeds holding or the transaction has failed, and
+//! what is burned plus the change is exactly the payment. Stablecoin a stranger sends to the
+//! proceeds holding pays for nothing and never leaves it.
 //!
 //! Nothing answers the seat, so a private account bids with the same message.
 
@@ -32,8 +33,8 @@ const GRANULARITY: u64 = 1;
 
 /// At the bidder's stablecoin holding's account, authorized by it: pay, then bid.
 ///
-/// `token_program_id` is the bidder's word. Another token program's coins would land in another
-/// holding, and the burn would find nothing.
+/// `token_program_id` is the bidder's word, which the auction checks: the seat has no state to
+/// compare it with.
 ///
 /// # Failures
 /// - `"the bidder must authorize the bid"`.
@@ -60,7 +61,13 @@ pub(crate) fn pay_and_bid(
             )
             .with_grants([holding]),
         )
-        .send_sync(own_actor(input, auction), &Internal::Bid(bid))
+        .send_sync(
+            own_actor(input, auction),
+            &Internal::Bid {
+                token_program_id,
+                bid,
+            },
+        )
 }
 
 /// At the auction, from a bidder's seat: park the bid and ask for the time.
@@ -68,10 +75,13 @@ pub(crate) fn pay_and_bid(
 /// # Failures
 /// - `"this account has no auction"`.
 /// - `"this auction is over"`.
+/// - `"the bid must be paid through the auction's token program"`: another program may have moved
+///   nothing.
 /// - `"the collateral cannot go to the auction itself"`: it would leave and come back, and the
 ///   auction would count it as sold.
+/// - `"the change cannot go to the proceeds holding"`: it would stay there for good.
 /// - `"another bid is waiting for the clock"`.
-pub(crate) fn bid(input: &ReceiveInput, bid: Bid) -> Response {
+pub(crate) fn bid(input: &ReceiveInput, token_program_id: AccountId, bid: Bid) -> Response {
     let mut auction = auction_state(input);
     require!(
         INVALID_INPUT,
@@ -80,8 +90,19 @@ pub(crate) fn bid(input: &ReceiveInput, bid: Bid) -> Response {
     );
     require!(
         INVALID_INPUT,
-        bid.collateral_to != input.receiver.account_id,
+        token_program_id == auction.token_program_id,
+        "the bid must be paid through the auction's token program"
+    );
+    let id = input.receiver.account_id;
+    require!(
+        INVALID_INPUT,
+        bid.collateral_to != id,
         "the collateral cannot go to the auction itself"
+    );
+    require!(
+        INVALID_INPUT,
+        bid.change_to != compute_proceeds_pda(program_id(input), id),
+        "the change cannot go to the proceeds holding"
     );
     require!(
         INVALID_INPUT,
@@ -200,6 +221,13 @@ mod tests {
         })
     }
 
+    fn internal(bid: Bid) -> Internal {
+        Internal::Bid {
+            token_program_id: TOKEN,
+            bid,
+        }
+    }
+
     fn settle(state: &LiquidationState, now: u64) -> Response {
         run(
             auction_actor(),
@@ -264,7 +292,7 @@ mod tests {
                     )
                     .with_grants([token(BIDDER)])
                 )
-                .send_sync(auction_actor(), &Internal::Bid(BID))
+                .send_sync(auction_actor(), &internal(BID))
         );
     }
 
@@ -281,7 +309,7 @@ mod tests {
             Some(own(BIDDER)),
             false,
             Some(&LiquidationState::Auction(auction())),
-            &Internal::Bid(BID),
+            &internal(BID),
         );
         assert_eq!(
             response,
@@ -355,7 +383,7 @@ mod tests {
             Some(own(BIDDER)),
             false,
             Some(&LiquidationState::Auction(ended())),
-            &Internal::Bid(BID),
+            &internal(BID),
         );
     }
 
@@ -367,7 +395,7 @@ mod tests {
             Some(own(BIDDER)),
             false,
             Some(&waiting(BID)),
-            &Internal::Bid(BID),
+            &internal(BID),
         );
     }
 
@@ -379,7 +407,7 @@ mod tests {
             Some(own(BIDDER)),
             false,
             Some(&LiquidationState::Opening(opening(None))),
-            &Internal::Bid(BID),
+            &internal(BID),
         );
     }
 
@@ -391,10 +419,40 @@ mod tests {
             Some(own(BIDDER)),
             false,
             Some(&LiquidationState::Auction(auction())),
-            &Internal::Bid(Bid {
+            &internal(Bid {
                 collateral_to: auction_id(),
                 ..BID
             }),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the change cannot go to the proceeds holding")]
+    fn a_bid_leaving_its_change_panics() {
+        let _ = run(
+            auction_actor(),
+            Some(own(BIDDER)),
+            false,
+            Some(&LiquidationState::Auction(auction())),
+            &internal(Bid {
+                change_to: proceeds().account_id,
+                ..BID
+            }),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the bid must be paid through the auction's token program")]
+    fn a_bid_paid_through_another_token_program_panics() {
+        let _ = run(
+            auction_actor(),
+            Some(own(BIDDER)),
+            false,
+            Some(&LiquidationState::Auction(auction())),
+            &Internal::Bid {
+                token_program_id: HOST,
+                bid: BID,
+            },
         );
     }
 

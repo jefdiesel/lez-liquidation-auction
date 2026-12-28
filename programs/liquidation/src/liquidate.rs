@@ -102,9 +102,21 @@ pub(crate) fn prepare(input: &ReceiveInput, opening: Opening) -> Response {
 }
 
 /// At the house, from the host's engine: the collateral is in the auction's holding.
-pub(crate) fn on_host_reply(input: &ReceiveInput) -> Response {
+///
+/// # Failures
+/// - `"the host's reply must decode"`.
+/// - `"the host uses other tokens than this program was initialized with"`: the auction would raise
+///   and burn a token that is not the debt's.
+pub(crate) fn on_host_reply(input: &ReceiveInput, house: &House) -> Response {
     let reply: LiquidationReply = borsh::from_slice(&input.message)
         .unwrap_or_revert(INVALID_INPUT, "the host's reply must decode");
+    require!(
+        INVALID_INPUT,
+        reply.token_program_id == house.token_program_id
+            && reply.collateral_definition_id == house.collateral_definition_id
+            && reply.stablecoin_definition_id == house.stablecoin_definition_id,
+        "the host uses other tokens than this program was initialized with"
+    );
     Response::keep_state().send_sync(
         own_actor(input, reply.collateral_to),
         &Internal::Seized {
@@ -356,6 +368,76 @@ mod tests {
         );
     }
 
+    fn host_reply() -> LiquidationReply {
+        LiquidationReply {
+            position: OWNER,
+            collateral_to: auction_id(),
+            collateral_seized: 1_000,
+            debt_to_cover: 600,
+            normalized_debt_removed: 600,
+            redemption_price: ONE,
+            now: NOW,
+            token_program_id: TOKEN,
+            collateral_definition_id: COLLATERAL_DEFINITION,
+            stablecoin_definition_id: STABLECOIN_DEFINITION,
+        }
+    }
+
+    fn on_host_reply(reply: &LiquidationReply) -> Response {
+        run(
+            house_actor(),
+            Some(host()),
+            false,
+            Some(&LiquidationState::House(house())),
+            reply,
+        )
+    }
+
+    #[test]
+    fn the_house_passes_the_hosts_report_on() {
+        assert_eq!(
+            on_host_reply(&host_reply()),
+            Response::keep_state().send_sync(
+                auction_actor(),
+                &Internal::Seized {
+                    position: OWNER,
+                    seizure: Seizure {
+                        collateral: 1_000,
+                        debt: 600,
+                        at: NOW,
+                    },
+                }
+            )
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the host uses other tokens")]
+    fn a_host_with_another_token_program_panics() {
+        let _ = on_host_reply(&LiquidationReply {
+            token_program_id: HOST,
+            ..host_reply()
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "the host uses other tokens")]
+    fn a_host_with_another_collateral_panics() {
+        let _ = on_host_reply(&LiquidationReply {
+            collateral_definition_id: STABLECOIN_DEFINITION,
+            ..host_reply()
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "the host uses other tokens")]
+    fn a_host_with_another_stablecoin_panics() {
+        let _ = on_host_reply(&LiquidationReply {
+            stablecoin_definition_id: OWNER,
+            ..host_reply()
+        });
+    }
+
     #[test]
     fn the_seizure_is_noted_and_the_price_is_asked_for() {
         let seizure = Seizure {
@@ -519,5 +601,6 @@ mod tests {
         auction::{ONE, QUOTE_ONE},
         compute_auction_pda_seed, compute_proceeds_pda_seed, Seizure,
     };
+    use stablecoin_core::LiquidationReply;
     use twap_oracle_core::{OraclePrice, PriceReply, ReadPrice};
 }

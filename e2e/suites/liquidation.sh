@@ -2,7 +2,8 @@
 # One collateral auction through `spel` and the wallet only: borrow, go unhealthy, liquidate, two
 # partial bids by different bidders, a last bid cut at the debt, and the owner's claim. Every
 # balance is read back from the chain. Also a liquidation that the chain itself refuses, because
-# the owner repaid before it landed.
+# the owner repaid before it landed, and a configuration that is refused because a program in it can
+# be replaced.
 #
 # e2e/run.sh starts a local sequencer and runs every suite against it. To run this one against
 # a local sequencer of your own, with `spel`, the LEZ `wallet`, jq and cargo on PATH, at the
@@ -23,7 +24,23 @@ e2e_init cargo
 source "$(dirname "${BASH_SOURCE[0]}")/../lib/liquidation.sh"
 
 run_id="e2el$(date +%s)"
+
+# "Set once" is worth nothing if a program can be replaced: with one mutable header of the two, the
+# script refuses before it sends anything.
+before_configuring() {
+  local mutable
+  echo "  deploying the liquidation program again, mutable..."
+  mutable="$(spel_ deploy "$(program_binary liquidation)" --fee-payer "$FEE_PAYER" --no-save \
+    2>"$log")" || { cat "$log" >&2; exit 1; }
+  configure "REFUSED: configure a liquidation program that can be replaced" 1 \
+    "$stablecoin" "$mutable"
+  because "LIQUIDATION_PROGRAM_ID $mutable is mutable"
+  configure "REFUSED: configure a stablecoin that can be replaced" 1 "$mutable" "$liquidation"
+  because "STABLECOIN_PROGRAM_ID $mutable is mutable"
+  expect "the engine is not configured" "$engine@stablecoin" 'keys[0]' Engine
+}
 liquidation_setup
+expect "the engine is configured" "$engine@stablecoin" 'keys[0]' LiquidatableEngine
 
 echo "# Two loans at the borrowing limit"
 borrow "$carol" "$carol_vault"

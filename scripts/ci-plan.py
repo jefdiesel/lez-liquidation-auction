@@ -91,7 +91,7 @@ def e2e_suite(name):
     return found[0]
 
 
-def e2e(name):
+def e2e(name, *paths):
     """A suite in e2e/suites, named after the program it tests, with -private for its private
     calls; or a module suite in modules/<module>/tests/e2e, named <program>-module. Its
     `# Programs:` header line names the programs it deploys, whose guests the job builds."""
@@ -131,7 +131,7 @@ def e2e(name):
         "cargo": "cargo" in tools,
         "nix": "nix" in tools,
         "paths": ["e2e/run.sh", "e2e/lib/", "e2e/build-tools.sh", str(suite.relative_to(REPO)), *PROGRAM_SHARED]
-        + module_paths
+        + [*paths, *module_paths]
         + [path for p in programs for path in (f"programs/{p}/", f"artifacts/{p}-idl.json")],
     }
 
@@ -173,8 +173,8 @@ COMPONENTS = [
     e2e("nft-private"),
     e2e("token_mint_authority"),
     e2e("token_mint_authority-private"),
-    e2e("liquidation"),
-    e2e("liquidation-private"),
+    e2e("liquidation", "scripts/configure-liquidation.sh"),
+    e2e("liquidation-private", "scripts/configure-liquidation.sh"),
     e2e("nft-module"),
     e2e("token-module"),
     e2e("oracle-module"),

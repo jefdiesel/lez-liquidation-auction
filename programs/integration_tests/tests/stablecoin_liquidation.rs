@@ -5,10 +5,10 @@
 //! paired with the same transaction succeeding once the one thing under test changes, and the
 //! handlers' unit tests pin the messages.
 //!
-//! The cycle measurement is ignored by default:
+//! With the check of the compute limit, which is ignored by default:
 //!
 //! ```sh
-//! RISC0_DEV_MODE=1 cargo test -p integration_tests --test stablecoin_liquidation -- --ignored --nocapture
+//! RISC0_DEV_MODE=1 cargo test -p integration_tests --test stablecoin_liquidation -- --include-ignored
 //! ```
 
 #[expect(
@@ -282,6 +282,76 @@ fn the_configuration_cannot_be_replaced() {
 
 /// Borrowing keeps to a higher ratio than liquidation, so a position borrowed to the limit has a
 /// margin: a second of fees takes it under the borrowing ratio, not under the liquidation ratio.
+fn set_oracle(oracle: Actor) -> Message {
+    Message::SetMarketPriceOracle {
+        oracle_account_id: oracle.account_id,
+        oracle_program_id: oracle.program_account_id,
+    }
+}
+
+/// The engine reads every message from its price oracle as a price. With the house as the oracle,
+/// the house's `Liquidate` would be one, and the admin could switch liquidations off. Refused in
+/// either order.
+#[test]
+fn the_liquidation_actor_cannot_be_the_price_oracle() {
+    let refused = "the market price oracle cannot be the liquidation actor";
+    let house = house(liquidation_id());
+    let (mut world, user) = world_with_an_unhealthy_position();
+    let before = engine_bytes(&world);
+    assert_refused(
+        &admin(&mut world, &set_oracle(house)),
+        INVALID_INPUT,
+        refused,
+    );
+    assert_eq!(engine_bytes(&world), before);
+    // Any other actor is the admin's choice, and does not stop a liquidation.
+    let silent = Actor::new(house.account_id, SOURCE);
+    admin(&mut world, &set_oracle(silent)).expect("another program's actor is accepted");
+    liquidate(&mut world, user.id(), 0).expect("the position is liquidated");
+
+    let mut world = world_before_the_configuration();
+    admin(&mut world, &set_oracle(house)).expect("no liquidation actor is set yet");
+    assert_refused(
+        &admin(&mut world, &configuration(liquidation_id())),
+        INVALID_INPUT,
+        refused,
+    );
+    let feed = price_actor(&world);
+    admin(&mut world, &set_oracle(feed)).expect("the admin names a feed");
+    configure(&mut world, liquidation_id());
+}
+
+fn world_before_the_configuration() -> World {
+    let mut world = world();
+    initialize(&mut world);
+    deploy_liquidation(&mut world, &liquidation_key(), source_actor());
+    world
+}
+
+/// What stays open to the admin (`DECISIONS.md`, section 3): it can name itself the freeze
+/// authority, and then freeze.
+#[test]
+fn an_admin_can_still_stop_liquidations_by_taking_the_freeze_role() {
+    let (mut world, user) = world_with_an_unhealthy_position();
+    let new_freeze_authority_account_id = account(&world.admin);
+    admin(
+        &mut world,
+        &Message::SetFreezeAuthority {
+            new_freeze_authority_account_id,
+        },
+    )
+    .expect("the admin takes the role");
+    world.freeze_authority = world.admin.clone();
+    freeze(&mut world);
+    assert_refused(
+        &liquidate(&mut world, user.id(), 0),
+        INVALID_INPUT,
+        "Protocol is frozen",
+    );
+    unfreeze(&mut world);
+    liquidate(&mut world, user.id(), 0).expect("only the freeze was in the way");
+}
+
 #[test]
 fn a_position_borrowed_to_the_limit_is_not_liquidated_a_second_later() {
     let (mut world, user) = world_at_the_ratio();

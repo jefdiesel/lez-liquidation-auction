@@ -2,7 +2,7 @@
 //!
 //! First run on the unmodified stablecoin, at lez-programs `22305f1`: the loan goes bad and only
 //! its owner can touch it, and a private transaction settles only while the public reply it
-//! predicted still holds. The liquidation branches keep the test unchanged.
+//! predicted still holds.
 #[expect(dead_code, reason = "shared harness")]
 #[path = "stablecoin/harness.rs"]
 mod harness;
@@ -181,13 +181,14 @@ fn a_private_loan_goes_bad_and_only_its_owner_can_touch_it() {
     );
 }
 
+/// The engine's reply carries the loan's normalized debt, which falls as fees accrue. The loan
+/// settles while the fees of the wait are worth less than one unit of it, and LEZ refuses it as a
+/// mispredicted reply after that.
 #[test]
 fn a_private_loan_when_time_passes_before_settlement() {
     let (w, funds, owner) = opened();
-    println!(
-        "RESULT fee per ms: {}",
-        engine(&w).parameters.stability_fee_per_millisecond
-    );
+    let fee = engine(&w).parameters.stability_fee_per_millisecond - FIXED_POINT_ONE;
+    println!("RESULT fee per ms: {fee} above 1.0");
     for (base, label) in [
         (T0, "proved right after the last accrual"),
         (T0 + 6 * DAY, "proved 6 days after it"),
@@ -212,6 +213,12 @@ fn a_private_loan_when_time_passes_before_settlement() {
                     wait / 1000,
                     short(&r)
                 );
+                if amount * u128::from(wait) * fee < FIXED_POINT_ONE {
+                    r.expect("the reply is still the predicted one");
+                } else {
+                    let refusal = format!("{:?}", r.expect_err("the reply has changed"));
+                    assert!(refusal.contains("CrossMessageMismatch"), "{refusal}");
+                }
             }
         }
     }

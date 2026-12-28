@@ -244,6 +244,11 @@ pub struct LiquidationReply {
     pub redemption_price: u128,
     /// The clock's time the position was judged at.
     pub now: u64,
+    /// The token program of both tokens, and their definitions, so that a liquidation program set
+    /// up for others can refuse.
+    pub token_program_id: AccountId,
+    pub collateral_definition_id: AccountId,
+    pub stablecoin_definition_id: AccountId,
 }
 
 /// Everything `Initialize` sets up: the fields of `Message::Initialize`.

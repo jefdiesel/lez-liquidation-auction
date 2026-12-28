@@ -615,7 +615,7 @@ pub fn source_actor() -> Actor {
     Actor::new(account(&source_key()), SOURCE)
 }
 
-fn current_tick_id() -> AccountId {
+pub fn current_tick_id() -> AccountId {
     PriceSource::program(source_actor()).current_tick_account_id()
 }
 
@@ -628,12 +628,12 @@ pub fn price_actor(world: &World) -> Actor {
     Actor::new(price_account_id(world), world.oracle)
 }
 
-fn oracle_actor(world: &World, account_id: AccountId) -> Actor {
+pub fn oracle_actor(world: &World, account_id: AccountId) -> Actor {
     Actor::new(account_id, world.oracle)
 }
 
 /// The price source's actor sends `message` to `to`, granting `seeds`.
-fn forward(
+pub fn forward(
     world: &mut World,
     to: Actor,
     message: &impl BorshSerialize,

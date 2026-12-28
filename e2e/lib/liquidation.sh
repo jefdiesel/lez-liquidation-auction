@@ -62,6 +62,14 @@ transfer() {
     transfer --to "$2" --amount "$3"
 }
 
+# configure <description> <expected exit> <stablecoin> <liquidation program>: as an operator does,
+# with the script that checks that both programs are immutable.
+configure() {
+  run "$1" "$2" env STABLECOIN_PROGRAM_ID="$3" LIQUIDATION_PROGRAM_ID="$4" \
+    STABLECOIN_ADMIN="$admin" LIQUIDATION_RATIO="$LIQUIDATION_RATIO" FEE_PAYER="$FEE_PAYER" \
+    RISC0_SKIP_BUILD=1 "$repo_root/scripts/configure-liquidation.sh"
+}
+
 # Deploys everything, creates the accounts and initializes the three programs.
 liquidation_setup() {
   # From the repo, whose rust-toolchain.toml picks the compiler.
@@ -143,10 +151,10 @@ liquidation_setup() {
     --maximum-price-age-milliseconds "$MAXIMUM_PRICE_AGE_MS" \
     --initial-discount "$INITIAL_DISCOUNT" --discount-per-millisecond "$DISCOUNT_PER_MS" \
     --maximum-discount "$MAXIMUM_DISCOUNT" --reward-ratio "$REWARD_RATIO"
-  tx "configure the liquidation, before the first loan" 0 --program stablecoin send \
-    --root "$admin" --signer "$admin" --no-auto-actors --actor "$engine@stablecoin" -- \
-    configure-liquidation --liquidation-account-id "$house" \
-    --liquidation-program-id "$liquidation" --liquidation-ratio "$LIQUIDATION_RATIO"
+  # A suite can define this to test what the configuration refuses.
+  if declare -F before_configuring >/dev/null; then before_configuring; fi
+  configure "configure the liquidation, before the first loan" 0 "$stablecoin" "$liquidation"
+  sed -n 's/^Fee charged: /      charged /p' "$log"
 
   local account
   for account in "$dan" "$alice" "$bob" "$reward"; do holding "$account" collateral "$usdc"; done

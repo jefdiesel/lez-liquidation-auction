@@ -89,6 +89,12 @@ pub(crate) fn apply(input: &ReceiveInput, from: Actor, action: AdminAction) -> R
             oracle_program_id,
         } => change(input, engine, signer, |parameters| {
             checks::assert_oracle_program_is_set(oracle_program_id);
+            if let Some(config) = StablecoinState::liquidation_config(&input.pre_state) {
+                liquidate::assert_oracle_is_another_actor(
+                    &config,
+                    Actor::new(oracle_account_id, oracle_program_id),
+                );
+            }
             parameters.market_price_oracle_id = oracle_account_id;
             parameters.market_price_oracle_program_id = oracle_program_id;
         }),
