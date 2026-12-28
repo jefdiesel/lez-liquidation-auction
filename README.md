@@ -4,7 +4,7 @@
 
 This is independent work on Logos's `lez-programs`, starting from their commit `22305f1`, for [RFP-014](https://github.com/logos-co/rfp). It is not a Logos release. Everything below this section is their README.
 
-**Status: a first version. Not audited, not for real funds. Tested on local chains only.**
+**Status: a first version. Not audited, not for real funds. Tested on local chains, and in [one auction on the public testnet](programs/liquidation/TESTNET.md).**
 
 What was added:
 

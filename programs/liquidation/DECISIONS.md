@@ -167,6 +167,8 @@ The official build is the reproducible one of `scripts/build-guests.sh`, in Dock
 | stablecoin | `db21e00ff84a25854a5ae0827199c9d9b78e0e4e1835eeca858ece6babd526d6` |
 | liquidation | `da09dbc93408bf54994ea2af9b6be47be3c96f8fd0682af6ff3ad74857973677` |
 
+The same official files ran one public auction on the Logos testnet: see [TESTNET.md](TESTNET.md).
+
 Public transactions carry no proof, so the `liquidation` suite makes none in either mode. The guest tests behind sections 1 to 8 ran in dev mode on local builds.
 
 Fees the sequencer charged in the `RISC0_DEV_MODE=0` run of the official files, at 8 units per gas. They change a little from run to run, with the time that has passed:
