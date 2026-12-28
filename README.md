@@ -1,5 +1,25 @@
 # lez-programs
 
+## About this copy: liquidations for the stablecoin (RFP-014)
+
+This is independent work on Logos's `lez-programs`, starting from their commit `22305f1`, for [RFP-014](https://github.com/logos-co/rfp). It is not a Logos release. Everything below this section is their README.
+
+**Status: a first version. Not audited, not for real funds. Tested on local chains only.**
+
+What was added:
+
+- `programs/liquidation`: a program that liquidates an unhealthy stablecoin position and sells its collateral in one auction, with a growing discount, partial bids, a reward for the liquidator and the rest back to the owner.
+- `programs/stablecoin`: the messages that let one liquidation program, set once, seize an unhealthy position. Logos's version has no way to do that.
+- `programs/integration_tests/tests`: `stablecoin_auction.rs`, `stablecoin_liquidation.rs` and `private_borrow.rs`.
+- `e2e/suites/liquidation.sh` and `liquidation-private.sh`: a whole auction through `spel` on a local sequencer.
+- `scripts/configure-liquidation.sh`: checks both programs before they are tied together for good.
+
+Not built: surplus and debt auctions, a core module, an app, a command line tool and a bot.
+
+AI agents wrote most of the added code, and a separate AI agent reviewed it.
+
+[DECISIONS.md](programs/liquidation/DECISIONS.md) has the choices, their costs, the known limits and what each test result covers.
+
 Essential programs for the **Logos Execution Zone (LEZ)** — a zkVM-based execution environment built on [RISC Zero](https://risczero.com/). Programs run inside the RISC Zero zkVM (`riscv32im-risc0-zkvm-elf` target) and interact with the LEZ runtime via the `lee_core` library.
 
 ## Programs

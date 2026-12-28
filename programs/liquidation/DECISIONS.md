@@ -1,6 +1,6 @@
-# Decisions: liquidation demo (RFP-014)
+# Decisions: liquidation, first version (RFP-014)
 
-One collateral auction, from the liquidation to the owner's claim. Surplus and debt auctions, an app and a bot are not in the demo. "Tested" means through the real guests in dev mode, in `programs/integration_tests/tests/stablecoin_auction.rs` and `stablecoin_liquidation.rs`; anything else says so. To run them all, with the checks of the compute limit:
+One collateral auction, from the liquidation to the owner's claim. This is a first version. It is not audited and not for real funds. Surplus and debt auctions, a core module, an app, a command line tool and a bot are not built. "Tested" means through the real guests in dev mode, in `programs/integration_tests/tests/stablecoin_auction.rs` and `stablecoin_liquidation.rs`; anything else says so. To run them all, with the checks of the compute limit:
 
 ```sh
 RISC0_DEV_MODE=1 cargo test -p integration_tests --test stablecoin_auction \
@@ -77,7 +77,7 @@ The freeze authority can stop liquidations by freezing. Bids and claims go on, b
 
 **Options.** (a) Burn from the bidder's holding under its signature. (b) A second PDA per auction. (c) One PDA for the whole house.
 
-**Choice: (b).** The bidder pays into the auction's own proceeds holding, and the auction burns from it in the same transaction. The first version of the demo used (c).
+**Choice: (b).** The bidder pays into the auction's own proceeds holding, and the auction burns from it in the same transaction. An earlier design used (c).
 - RFP-014 item 05 asks for isolated state in each auction. With (c) this holding was the only thing auctions shared. Now they share nothing (tested with two auctions at once).
 - (a) would burn whatever token the bidder's holding has. The transfer into the proceeds holding is refused for any other token (tested).
 - (a) would also hand the bidder's authority to the auction, and could not work for a private holding.
@@ -97,7 +97,7 @@ The address has its own domain and is derived from the auction's id, which is it
 
 **Trade-off.** The liquidator is paid in full even when the auction ends in a shortfall, which makes the shortfall larger by the reward. An owner can also liquidate their own position and keep the reward.
 
-**For whoever picks the numbers.** At the redemption price, an auction covers the debt when `liquidation ratio × (1 − reward) × (1 − maximum discount) ≥ 1`. The program does not check it. The demo's 1.49, 5 % and 10 % give 1.27. A market price away from the redemption price changes the result, as the shortfall test shows.
+**For whoever picks the numbers.** At the redemption price, an auction covers the debt when `liquidation ratio × (1 − reward) × (1 − maximum discount) ≥ 1`. The program does not check it. The tests' 1.49, 5 % and 10 % give 1.27. A market price away from the redemption price changes the result, as the shortfall test shows.
 
 ## 6. Private bids
 
@@ -107,26 +107,28 @@ The address has its own domain and is derived from the auction's id, which is it
 
 **Result.** Private bids proven once and settled 0, 12 and 60 seconds later all pass, each at the discount of the moment it settles, also under a blinded sender. The collateral goes to a private holding through the mailbox, which its owner then receives (tested).
 
-With real proofs (`RISC0_DEV_MODE=0`, r0vm 3.1.0, Mac mini M4 with 16 GB, on a `V03State`):
+With real proofs (`RISC0_DEV_MODE=0`, r0vm 3.1.0, Mac mini M4 with 16 GB):
 
-| Test | Proofs | Time per proof |
+| What | Program files | Result |
 |---|---|---|
-| `a_private_bid_can_be_the_last_one` | 4, the bid last | 282, 230, 256 and 324 s |
-| `a_private_account_triggers_a_liquidation` | 1 | 288 s |
+| A private bid that wins the last of an auction, on a local sequencer (`liquidation-private`, section 9) | the official build of `0d62d80` | passed; the bid's proof took 436 s |
+| `a_private_account_triggers_a_liquidation`, on a `V03State` | a local build of `2682396` | passed; the whole test, with one proof, took 353 s |
 
-Each proof peaked at about 9.4 GB of memory. These proofs, and the five of section 9, were made with commit `22c903c` or earlier ones. The bid and both programs have changed since, so they do not cover this version.
+- The two commits have the same program sources, but the files differ: the second result was not made with the official ones.
+- `a_private_bid_can_be_the_last_one` last ran with real proofs before commit `09370f4`. The programs have changed since, so that run does not cover this version. The first row does cover the same case.
+- Each of those earlier proofs peaked at about 9.4 GB of memory.
 
 **Trade-off.**
 - The bid's amount, its minimum, the collateral bought and both destination ids are public.
 - The bidder does not know the exact fill in advance. The minimum protects them.
 - A private bid takes 5 to 8 minutes to prove on that machine. A public bid can land first and take the rest of the lot; the private one may then fail.
-- Bid fees paid privately were not tested.
+- The private bidder of the sequencer suite pays its fee privately too. The tests on a `V03State` do not cover that.
 
 ## 7. Loan accounts are public
 
 **Context.** Nobody but the owner can bring a private account into a transaction, so a position on one cannot be liquidated (tested). RFP-013 asks for one public owner account per position on the private path.
 
-**Choice.** The demo relies on public owner accounts. It does not enforce them: the engine sees only an account id and cannot tell that it is private.
+**Choice.** This version relies on public owner accounts. It does not enforce them: the engine sees only an account id and cannot tell that it is private.
 
 **Trade-off.** Until the stablecoin moves positions to accounts it can always reach, for example a PDA derived from the owner, a private position can borrow and never be liquidated.
 
@@ -142,7 +144,7 @@ Each proof peaked at about 9.4 GB of memory. These proofs, and the five of secti
 
 **An auction can run out of stablecoin.** The debt includes stability fees, and the stablecoin minted for those fees goes to the protocol's surplus holding, which nobody can spend. With few other borrowers, all the stablecoin people hold can be less than the debt. Then the auction cannot end, and `Claim` stays blocked for the owner although collateral is left (tested with a single borrower).
 - The way out: anybody, the owner included, opens or uses another position, borrows what is missing and bids it, or lends it to a bidder (tested). That needs collateral, room under the debt ceiling and a protocol that is not frozen, and at least the minimum debt has to be borrowed.
-- A surplus auction, which RFP-014 asks for and this demo leaves out, would put that stablecoin back in circulation.
+- A surplus auction, which RFP-014 asks for and this version leaves out, would put that stablecoin back in circulation.
 
 **The debt ceiling does not count debt in auctions.** A seizure takes the debt off `total_normalized_debt` at once, while its stablecoin circulates until bids burn it. New loans can fill that room, so the stablecoin in circulation can exceed the ceiling by the debt of the open auctions, and by every shortfall for good.
 
@@ -150,21 +152,32 @@ Each proof peaked at about 9.4 GB of memory. These proofs, and the five of secti
 
 `e2e/suites/liquidation.sh` and `liquidation-private.sh` run the programs through `spel` against a LEZ v0.4.1 sequencer.
 
-| Suite | Mode | Result |
-|---|---|---|
-| `liquidation` | dev mode, and `RISC0_DEV_MODE=0` | 88 of 88 checks each |
-| `liquidation-private` | dev mode | 43 of 43 checks |
-| `liquidation-private`, at commit `22c903c` | `RISC0_DEV_MODE=0`, five real proofs on the Mac mini | 43 of 43 checks; the bid's proof took 467 s, the others 287 to 434 s |
+| Suite | Program files | Mode | Result |
+|---|---|---|---|
+| `liquidation` | the official build of `0d62d80` | dev mode, and `RISC0_DEV_MODE=0` | 88 of 88 checks each |
+| `liquidation-private` | the official build of `0d62d80` | `RISC0_DEV_MODE=0`, five real proofs on the Mac mini | 43 of 43 checks; the bid's proof took 436 s, the others 283 to 406 s |
+| `liquidation-private` | a local build of `2682396`, with the same program sources | dev mode | 43 of 43 checks |
 
-Fees the sequencer charged in one dev-mode run, at 8 units per gas. They change a little from run to run, with the time that has passed:
+The official build is the reproducible one of `scripts/build-guests.sh`, in Docker. Its ImageIDs:
+
+| Program | ImageID |
+|---|---|
+| token | `9949397c3574d6324573a325d88109d1381812af4d99a83fbb53bf69104ec3f5` |
+| twap_oracle | `3b5f98c9d79d2e98bbc932a523860ed84b5957809759c7acd0f45d4fcc06fc6f` |
+| stablecoin | `db21e00ff84a25854a5ae0827199c9d9b78e0e4e1835eeca858ece6babd526d6` |
+| liquidation | `da09dbc93408bf54994ea2af9b6be47be3c96f8fd0682af6ff3ad74857973677` |
+
+Public transactions carry no proof, so the `liquidation` suite makes none in either mode. The guest tests behind sections 1 to 8 ran in dev mode on local builds.
+
+Fees the sequencer charged in the `RISC0_DEV_MODE=0` run of the official files, at 8 units per gas. They change a little from run to run, with the time that has passed:
 
 | Call | Execution gas | Storage gas | Fee |
 |---|---|---|---|
-| Liquidate | 546,331 | 1,293 | 4,380,992 |
-| Bid | 171,347 | 1,269 | 1,380,928 |
-| Last bid | 201,342 | 1,269 | 1,620,888 |
-| Claim | 69,071 | 913 | 559,872 |
-| Liquidate, reverted | 305,230 | 1,326 | 2,452,448 |
+| Liquidate | 555,132 | 1,293 | 4,451,400 |
+| Bid | 173,983 | 1,269 | 1,402,016 |
+| Last bid | 204,704 | 1,269 | 1,647,784 |
+| Claim | 70,192 | 913 | 568,840 |
+| Liquidate, reverted | 310,720 | 1,326 | 2,496,368 |
 
 - `spel` refuses a healthy position in simulation, for free. A liquidation signed while the position is unhealthy and sent after the owner repaid reverts on chain: nothing moves, but the keeper pays the fee.
 - The suites set the liquidation ratio just under the borrowing ratio and the highest stability fee, so a loan turns unhealthy in about three minutes. These are test values.
