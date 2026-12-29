@@ -67,7 +67,8 @@ impl Snapshot {
     }
 
     /// `ids`, and as many of `rows` as can be read while `more` allows, the first ones first. Any
-    /// number of rows gives a result: if blocks keep coming, one that is from several of them.
+    /// number of rows gives a result: if blocks keep coming, one that is from several of them, and
+    /// of all tries the one that read the most.
     pub fn read_rows(
         chain: &dyn Chain,
         ids: &[AccountId],
@@ -75,6 +76,7 @@ impl Snapshot {
         mut more: impl FnMut() -> bool,
     ) -> LiquidationResult<Self> {
         let mut tries = 1;
+        let mut best: Option<Self> = None;
         loop {
             let block = chain.last_block()?;
             let known = chain.accounts(ids)?;
@@ -101,14 +103,20 @@ impl Snapshot {
             }
             accounts.extend(ids.iter().copied().zip(known));
             let ended = chain.last_block()?;
+            let read = Self {
+                block,
+                ended,
+                device_time: chain.device_time(),
+                accounts,
+            };
+            let fullest = match best.take() {
+                Some(best) if best.accounts.len() > read.accounts.len() => best,
+                _ => read,
+            };
             if ended == block || tries == TRIES || !in_time || !more() {
-                return Ok(Self {
-                    block,
-                    ended,
-                    device_time: chain.device_time(),
-                    accounts,
-                });
+                return Ok(fullest);
             }
+            best = Some(fullest);
             tries += 1;
         }
     }
@@ -416,4 +424,68 @@ pub fn deployment(request: DeploymentRequest) -> LiquidationResult {
         "chainTime": deployment.now.to_string(),
         "deployment": deployment.json(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    /// Every answer takes `latency`, and a block comes every `block`, both in milliseconds.
+    struct Slow {
+        now: Cell<u64>,
+        latency: u64,
+        block: u64,
+    }
+
+    impl Slow {
+        fn answer<T>(&self, value: impl FnOnce() -> T) -> LiquidationResult<T> {
+            self.now.set(self.now.get() + self.latency);
+            Ok(value())
+        }
+    }
+
+    impl Chain for Slow {
+        fn last_block(&self) -> LiquidationResult<u64> {
+            self.answer(|| 1 + self.now.get() / self.block)
+        }
+
+        fn blocks(&self, _: u64, _: u64) -> LiquidationResult<Vec<Vec<u8>>> {
+            unreachable!("it reads accounts only")
+        }
+
+        fn accounts(&self, ids: &[AccountId]) -> LiquidationResult<Vec<Account>> {
+            self.answer(|| vec![Account::default(); ids.len()])
+        }
+    }
+
+    /// The time runs out in a try that began because of a new block. What the one before it read
+    /// is not lost, and is not called the state of one block.
+    #[test]
+    fn a_try_that_time_cuts_short_does_not_replace_a_fuller_one() {
+        for (rows, latency, block) in [(3_u32, 1_200, 4_000), (2_000, 700, 5_000), (900, 10, 25)] {
+            let ids: Vec<AccountId> = (1..=rows)
+                .map(|n| {
+                    let mut bytes = [0x77; 32];
+                    bytes[..4].copy_from_slice(&n.to_le_bytes());
+                    AccountId::new(bytes)
+                })
+                .collect();
+            // Wherever in it the time runs out, once all were read.
+            for budget in (15_000..45_000).step_by(100) {
+                let chain = Slow {
+                    now: Cell::new(0),
+                    latency,
+                    block,
+                };
+                let read = Snapshot::read_rows(&chain, &[], &ids, || chain.now.get() < budget)
+                    .expect("it reads");
+                assert!(ids.iter().all(|id| read.has(*id)), "{rows} rows, {budget}");
+                let whole = read.is_whole();
+                assert_eq!(whole, read.block == read.ended);
+                assert!(!whole || latency * 2 < block);
+            }
+        }
+    }
 }

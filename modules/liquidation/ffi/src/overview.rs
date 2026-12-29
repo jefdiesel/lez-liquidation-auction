@@ -235,12 +235,20 @@ pub struct OverviewRequest {
     pub sequencer: String,
     /// From `sync`.
     pub cursor: Value,
+    /// Whose loans and auctions are listed however many there are.
+    #[serde(default)]
+    pub own: Vec<String>,
 }
 
 pub fn overview(request: OverviewRequest) -> LiquidationResult {
     let cursor =
         serde_json::from_value(request.cursor).map_err(|_| LiquidationError("not_scanned_yet"))?;
-    read_overview(&Rpc::new(&request.sequencer)?, cursor)
+    let own = request
+        .own
+        .iter()
+        .map(|id| parse_id(id))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    read_overview(&Rpc::new(&request.sequencer)?, cursor, &own)
 }
 
 /// One row of a list. A state the programs' own functions choke on costs that row and no other.
@@ -262,7 +270,12 @@ fn choose(ranked: &[AccountId], sized: &[AccountId], count: usize) -> BTreeSet<A
 }
 
 /// The overview of any chain; [`overview`] is this one on the sequencer's endpoint.
-pub fn read_overview(chain: &dyn Chain, mut cursor: Cursor) -> LiquidationResult {
+/// Loans of `own` and auctions of their collateral are always on the list.
+pub fn read_overview(
+    chain: &dyn Chain,
+    mut cursor: Cursor,
+    own: &BTreeSet<AccountId>,
+) -> LiquidationResult {
     let program = parse_id(&cursor.liquidation_program)?;
     let house = read_house(chain, program)?;
     let started = Instant::now();
@@ -321,11 +334,12 @@ pub fn read_overview(chain: &dyn Chain, mut cursor: Cursor) -> LiquidationResult
         sized.sort_by_key(|loan| Reverse(loan.debt));
         let sized: Vec<AccountId> = sized.into_iter().map(|loan| loan.owner).collect();
         let chosen = choose(&ranked, &sized, MAXIMUM_ROWS);
-        loans.retain(|loan| chosen.contains(&loan.owner));
+        loans.retain(|loan| chosen.contains(&loan.owner) || own.contains(&loan.owner));
     }
     let loans_left_out = found.saturating_sub(loans.len());
 
     let mut auctions: Vec<(AccountId, bool, u64, u128, Value)> = Vec::new();
+    let mut own_lots = BTreeSet::new();
     let show = |id: AccountId, auction: &Auction| {
         row(|| {
             (
@@ -341,8 +355,13 @@ pub fn read_overview(chain: &dyn Chain, mut cursor: Cursor) -> LiquidationResult
         let Ok(LiquidationState::Auction(auction)) =
             borsh::from_slice(snapshot.state(deployment.own(*id)))
         else {
+            // An auction stays for good, so it was read where it isn't known yet.
+            unread = unread.saturating_add(usize::from(snapshot.has(*id)));
             continue;
         };
+        if own.contains(&auction.position) {
+            own_lots.insert(*id);
+        }
         match show(*id, &auction) {
             Some(shown) => auctions.push(shown),
             None => unread = unread.saturating_add(1),
@@ -362,7 +381,7 @@ pub fn read_overview(chain: &dyn Chain, mut cursor: Cursor) -> LiquidationResult
         sized.sort_unstable_by_key(|(debt, id)| (Reverse(*debt), *id));
         let sized: Vec<AccountId> = sized.into_iter().map(|(_, id)| id).collect();
         let chosen = choose(&ranked, &sized, MAXIMUM_ROWS);
-        auctions.retain(|(id, ..)| chosen.contains(id));
+        auctions.retain(|(id, ..)| chosen.contains(id) || own_lots.contains(id));
     }
     let auctions_left_out = found.saturating_sub(auctions.len());
     auctions.extend(
@@ -396,6 +415,8 @@ pub fn read_overview(chain: &dyn Chain, mut cursor: Cursor) -> LiquidationResult
     let behind = snapshot.block < cursor.scanned_to();
     let coverage = if cursor.next_block <= snapshot.block {
         "scanning"
+    } else if behind {
+        "node_behind"
     } else if unread > 0 {
         "accounts_unread"
     } else if cursor.waiting() > 0 {

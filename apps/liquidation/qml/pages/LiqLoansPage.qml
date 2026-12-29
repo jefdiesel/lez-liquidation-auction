@@ -163,6 +163,7 @@ ColumnLayout {
             : root.loaded && root.error !== "" ? qsTr("The network doesn't answer.")
             : root.loaded && root.overview.coverage === "debt_unlisted" ? ""
             : root.loaded && root.overview.coverage === "accounts_unread" ? qsTr("The app keeps asking for the accounts it couldn't read.")
+            : root.loaded && root.overview.coverage === "node_behind" ? qsTr("The network's node is behind. The app goes on when it has caught up.")
             : root.loaded && root.overview.coverage !== "scanning" ? qsTr("The app is still reading what the newest blocks name.")
             : qsTr("The first time, the app reads every block to find them.")
     }

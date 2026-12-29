@@ -449,6 +449,57 @@ LOGOS_TEST(many_accounts_are_read_in_parts_and_none_is_mixed_up) {
     LOGOS_ASSERT(read.at("unreadAccounts").empty());
 }
 
+std::string base64(const std::vector<unsigned char>& bytes) {
+    constexpr char letters[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string text;
+    for (std::size_t i = 0; i < bytes.size(); i += 3) {
+        unsigned group = 0;
+        for (std::size_t j = 0; j < 3; ++j) group = group << 8 | (i + j < bytes.size() ? bytes[i + j] : 0);
+        for (std::size_t j = 0; j < 4; ++j)
+            text += i + j > bytes.size() ? '=' : letters[group >> (18 - 6 * j) & 63];
+    }
+    return text;
+}
+
+// More auctions than the list has room for, all of a position of this wallet.
+LOGOS_TEST(the_wallets_own_auctions_are_never_left_out) {
+    Fixture f;
+    // The position it was opened for.
+    f.wallet().inventory.push_back(
+        {{"account_id", "6cf5a38f3a7b27c1d559f121a9cf3590393af9e49456f35685cf1b779779f82d"}, {"is_public", true}});
+    // Another block, with the actors of 205 more auctions like the first one.
+    std::vector<unsigned char> block(8 + 32 + 32 + 8, 0);
+    block[0] = 3;
+    std::fill(block.begin() + 8, block.begin() + 40, 2);
+    std::fill(block.begin() + 40, block.begin() + 72, 3);
+    const std::string program = fixture::PROGRAM_HEX;
+    // In base58 32 bytes of which only the last ones differ from 0 are 1s and a short number.
+    constexpr char digits[] = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    for (unsigned n = 1; n <= 205; ++n) {
+        std::vector<unsigned char> actor(32, 0);
+        actor[31] = static_cast<unsigned char>(n);
+        block.insert(block.end(), actor.begin(), actor.end());
+        for (std::size_t i = 0; i < 64; i += 2)
+            block.push_back(static_cast<unsigned char>(std::stoul(program.substr(i, 2), nullptr, 16)));
+        std::string id(31, '1');
+        if (n >= 58) id += digits[n / 58];
+        id += digits[n % 58];
+        f.sequencer.accounts[id] = f.sequencer.accounts.at(fixture::AUCTION);
+    }
+    f.sequencer.blocks.push_back(base64(block));
+    LOGOS_ASSERT_EQ(f.module.sync(LogosMap::object()).at("scannedTo"), json(3));
+    for (int again = 0; again < 2; ++again) {
+        const auto view = f.module.overview();
+        LOGOS_ASSERT_EQ(view.at("auctions").size(), std::size_t{206});
+        LOGOS_ASSERT_EQ(view.at("auctionsLeftOut"), json(0));
+    }
+    // Without the wallet the list has its limit.
+    f.wallet().inventory = json::array();
+    const auto view = f.module.overview();
+    LOGOS_ASSERT_EQ(view.at("auctions").size(), std::size_t{200});
+    LOGOS_ASSERT_EQ(view.at("auctionsLeftOut"), json(6));
+}
+
 LOGOS_TEST(nothing_is_sent_for_an_account_the_wallet_does_not_hold) {
     Fixture f;
     f.wallet().inventory = json::array({{{"account_id", fixture::PAYER_HEX}, {"is_public", true}}});

@@ -23,6 +23,12 @@ use crate::{
 const MAXIMUM_SETTLED: usize = 2_000;
 /// Finished auctions that stay on the list. They never change, so none is read again.
 const MAXIMUM_FINISHED: usize = 50;
+/// An account that looks empty, or without debt, is believed this many blocks after the last one
+/// that named it. The last block's number and the account can be from two nodes, and the second
+/// one can be behind the first.
+pub const SURE_AFTER: u64 = 10;
+/// So many wait for that at most; the ones named first are believed earlier.
+const MAXIMUM_DOUBTFUL: usize = 10_000;
 
 /// Which program's states an account was named for.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -49,6 +55,8 @@ enum Fate {
     Empty,
     /// Nothing is left to do with it, unless a later block names it again.
     Settled,
+    /// The same, and no block can change that.
+    Final,
     /// To be read for every overview. The larger ones are read first.
     Listed(u32),
 }
@@ -71,7 +79,7 @@ fn judge(kind: Kind, state: &[u8]) -> Fate {
         },
         Kind::Auction => match borsh::from_slice(state) {
             Ok(LiquidationState::Auction(auction)) => match auction_status(&auction) {
-                "finished" => Fate::Settled,
+                "finished" => Fate::Final,
                 _ => Fate::Listed(size(
                     auction.remaining_debt().max(auction.remaining_collateral()),
                 )),
@@ -122,6 +130,7 @@ impl Cursor {
         }
         let at = kind.index();
         self.settled[at].remove(&id);
+        self.doubtful[at].remove(&id);
         if kind == Kind::Auction {
             self.finished.remove(&id);
         }
@@ -155,7 +164,8 @@ impl Cursor {
         let at = kind.index();
         let listed = self.listed(kind).get(id).copied();
         let waiting = self.unchecked[at].get(id).map(|(_, last, _)| *last);
-        let Some(last) = listed.or(waiting) else {
+        let doubtful = self.doubtful[at].get(id).copied();
+        let Some(last) = listed.or(waiting).or(doubtful) else {
             return;
         };
         let Some(state) = read.state else {
@@ -166,11 +176,19 @@ impl Cursor {
         };
         let fate = fate(kind, state);
         // A state can only come with a block that names the account. If the read was from before
-        // that block, as from a node that is behind, it says nothing about it.
-        if last > read.began && !matches!(fate, Fate::Listed(_)) {
+        // that block, as from a node that is behind, it says nothing about it. Which node gave the
+        // number of the block is not known either, so soon after it there is a second read.
+        let read_at = read.began.min(read.ended);
+        if matches!(fate, Fate::Empty | Fate::Settled) && read_at < last.saturating_add(SURE_AFTER)
+        {
+            if listed.is_none() && read_at >= last {
+                self.unchecked[at].remove(id);
+                self.doubtful[at].insert(id.to_owned(), last);
+            }
             return;
         }
         self.unchecked[at].remove(id);
+        self.doubtful[at].remove(id);
         self.listed(kind).remove(id);
         self.sizes.remove(id);
         match fate {
@@ -179,9 +197,9 @@ impl Cursor {
                 self.sizes.insert(id.to_owned(), size);
             }
             Fate::Empty if listed.is_none() => {}
-            Fate::Empty | Fate::Settled => {
-                self.settled[at].insert(id.to_owned(), read.ended);
-                if kind == Kind::Auction && matches!(fate, Fate::Settled) {
+            Fate::Empty | Fate::Settled | Fate::Final => {
+                self.settled[at].insert(id.to_owned(), read_at);
+                if matches!(fate, Fate::Final) {
                     self.finished.insert(id.to_owned(), hex::encode(state));
                 }
             }
@@ -191,6 +209,9 @@ impl Cursor {
     pub(crate) fn trim(&mut self) {
         for settled in &mut self.settled {
             keep_newest(settled, MAXIMUM_SETTLED);
+        }
+        for doubtful in &mut self.doubtful {
+            keep_newest(doubtful, MAXIMUM_DOUBTFUL);
         }
         let settled = &self.settled[Kind::Auction.index()];
         let mut kept: Seen = self
@@ -218,6 +239,9 @@ impl Cursor {
                 *first = block.min(*first);
                 *last = block.min(*last);
             }
+            for last in self.doubtful[at].values_mut() {
+                *last = block.min(*last);
+            }
             for last in self.listed(kind).values_mut() {
                 *last = block.min(*last);
             }
@@ -229,6 +253,7 @@ impl Cursor {
         self.auctions.clear();
         self.unchecked = Default::default();
         self.settled = Default::default();
+        self.doubtful = Default::default();
         self.finished.clear();
         self.sizes.clear();
     }
@@ -252,8 +277,9 @@ impl Cursor {
     }
 }
 
-/// Reads accounts the blocks name, the ones named first before the others, while `more` allows,
-/// and at least one round of them. What was found is in the cursor, also when this fails.
+/// Reads accounts the blocks name, the ones named first before the others, and then again the ones
+/// that seemed to have nothing, while `more` allows, and at least one round of them. What was found
+/// is in the cursor, also when this fails.
 pub fn check(
     chain: &dyn Chain,
     cursor: &mut Cursor,
@@ -270,6 +296,29 @@ pub fn check(
         ));
     }
     queue.sort_unstable();
+    if cursor.doubtful.iter().any(|doubtful| !doubtful.is_empty()) {
+        let head = chain.last_block()?;
+        let mut again: Vec<(u64, Kind, String, AccountId)> = Vec::new();
+        for kind in [Kind::Position, Kind::Auction] {
+            again.extend(
+                cursor.doubtful[kind.index()]
+                    .iter()
+                    .filter_map(|(id, last)| Some((*last, kind, id.clone(), parse_id(id).ok()?))),
+            );
+        }
+        again.sort_unstable();
+        // The ones it is time for, and the newest of the others where there is room: they may
+        // have something after all.
+        let (due, early): (Vec<_>, Vec<_>) = again
+            .into_iter()
+            .partition(|(last, ..)| head >= last.saturating_add(SURE_AFTER));
+        let room = ACCOUNTS_PER_ROUND.saturating_sub(queue.len().saturating_add(due.len()));
+        queue.extend(
+            due.into_iter()
+                .chain(early.into_iter().rev().take(room))
+                .map(|(last, kind, id, account)| (0, last, kind, id, account)),
+        );
+    }
     for round in queue.chunks(ACCOUNTS_PER_ROUND) {
         let ids: Vec<AccountId> = round.iter().map(|(.., id)| *id).collect();
         let began = chain.last_block()?;

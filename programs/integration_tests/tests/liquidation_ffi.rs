@@ -24,7 +24,10 @@ mod harness;
 #[path = "stablecoin/liquidation_harness.rs"]
 mod liquidation_harness;
 
-use std::cell::RefCell;
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet},
+};
 
 use harness::*;
 use integration_tests::{account, assert_refused, key, tick, TestSigner};
@@ -35,8 +38,8 @@ use lee_core::{
 };
 use liquidation_core::{LiquidationState, Message as LiquidationMessage};
 use liquidation_ffi::{
-    advance, bid, chain::Chain, claim, ids::parse_id, liquidate, read_holdings, read_overview, Bid,
-    Cursor, LiquidationResult,
+    advance, bid, chain::Chain, check, claim, ids::parse_id, liquidate, read_holdings, Bid, Cursor,
+    LiquidationResult, SURE_AFTER,
 };
 use liquidation_harness::{
     auction, auction_id, configure, deploy_liquidation, house, keeper_id, liquidation_id,
@@ -98,6 +101,10 @@ impl Chain for Shown<'_> {
 /// The accounts alone, for the previews.
 fn shown(world: &World) -> Shown<'_> {
     Shown::new(world, &[&[]])
+}
+
+fn read_overview(chain: &dyn Chain, cursor: Cursor) -> LiquidationResult {
+    liquidation_ffi::read_overview(chain, cursor, &BTreeSet::new())
 }
 
 fn overview(world: &World, declared: &[&[Actor]]) -> Value {
@@ -1223,4 +1230,123 @@ fn an_account_that_a_node_behind_has_not_seen_is_asked_for_again() {
     let view = read_overview(&chain, cursor_of(&view)).expect("the overview reads");
     assert_eq!(view["behind"], false);
     assert_eq!(owners(&view).len(), 2);
+}
+
+/// The number of the last block comes from one node and the accounts from another that is behind
+/// it. A loan that this one has not seen yet, or knows only without its debt, stays known.
+#[test]
+fn a_loan_is_not_forgotten_when_only_the_accounts_are_old() {
+    struct TwoNodes<'a> {
+        shown: Shown<'a>,
+        head: Cell<u64>,
+        old: RefCell<BTreeMap<AccountId, Account>>,
+        asked: RefCell<Vec<AccountId>>,
+    }
+    impl Chain for TwoNodes<'_> {
+        fn last_block(&self) -> LiquidationResult<u64> {
+            Ok(self.head.get())
+        }
+
+        fn blocks(&self, first: u64, last: u64) -> LiquidationResult<Vec<Vec<u8>>> {
+            self.shown.blocks(first, last)
+        }
+
+        fn accounts(&self, ids: &[AccountId]) -> LiquidationResult<Vec<Account>> {
+            self.asked.borrow_mut().extend(ids);
+            let mut accounts = self.shown.accounts(ids)?;
+            for (id, account) in ids.iter().zip(&mut accounts) {
+                if let Some(old) = self.old.borrow().get(id) {
+                    *account = old.clone();
+                }
+            }
+            Ok(accounts)
+        }
+    }
+    let (mut world, user, lender, _) = scene();
+    let now = world.state.get_account_by_id(user.id());
+    let mut saved = position(&world, user.id()).expect("a loan");
+    saved.normalized_debt_amount = 0;
+    set_stablecoin_state(&mut world, user.id(), &StablecoinState::Position(saved));
+    let without_debt = world.state.get_account_by_id(user.id());
+    world.state = std::mem::take(&mut world.state).with_public_accounts([(user.id(), now)]);
+
+    let nobody = AccountId::new([0x55; 32]);
+    let named = [
+        stablecoin(&world, user.id()),
+        stablecoin(&world, lender.id()),
+        stablecoin(&world, nobody),
+    ];
+    let mut cursor = scanned(&world, &[&named]);
+    let chain = TwoNodes {
+        shown: Shown::new(&world, &[&named]),
+        head: Cell::new(1),
+        old: RefCell::new(BTreeMap::from([
+            (user.id(), without_debt),
+            (lender.id(), Account::default()),
+        ])),
+        asked: RefCell::default(),
+    };
+    // It is behind for as long as it may be.
+    for head in [1, 2, SURE_AFTER] {
+        chain.head.set(head);
+        check(&chain, &mut cursor, || true).expect("it checks");
+    }
+    let view = read_overview(&chain, cursor.clone()).expect("the overview reads");
+    assert!(owners(&view).is_empty());
+    assert_ne!(view["unlistedDebt"], "0");
+    chain.old.borrow_mut().clear();
+    check(&chain, &mut cursor, || true).expect("it checks");
+    let view = read_overview(&chain, cursor.clone()).expect("the overview reads");
+    assert_eq!(
+        owners(&view),
+        [user.id(), lender.id()].map(|id| id.to_string())
+    );
+
+    // The one that has nothing is asked for once more, and then never.
+    chain.head.set(1 + SURE_AFTER);
+    check(&chain, &mut cursor, || true).expect("it checks");
+    chain.asked.borrow_mut().clear();
+    for head in 12..20 {
+        chain.head.set(head);
+        check(&chain, &mut cursor, || true).expect("it checks");
+        read_overview(&chain, cursor.clone()).expect("the overview reads");
+    }
+    assert!(!chain.asked.borrow().contains(&nobody));
+}
+
+/// Hundreds of auctions of others, newer and larger, don't take the place of one's own.
+#[test]
+fn ones_own_auction_is_listed_however_many_there_are() {
+    let (mut world, user, lender, _) = open_auction();
+    let own = auction_id(liquidation_id(), user.id(), 0);
+    let mut named = vec![Actor::new(own, liquidation_id())];
+    let mut other = auction(&world, liquidation_id(), user.id(), 0).expect("it is there");
+    other.position = lender.id();
+    other.opened_at += 1_000;
+    other.debt_to_cover *= 2;
+    for n in 0..250_u32 {
+        let mut bytes = [0x66; 32];
+        bytes[..4].copy_from_slice(&n.to_le_bytes());
+        let actor = Actor::new(AccountId::new(bytes), liquidation_id());
+        set_state(
+            &mut world,
+            actor,
+            LiquidationState::Auction(other.clone()).encode(),
+        );
+        named.push(actor);
+    }
+    let chain = Shown::new(&world, &[&named]);
+    let listed = |own_accounts: &[AccountId]| {
+        let own_accounts = own_accounts.iter().copied().collect();
+        let view =
+            liquidation_ffi::read_overview(&chain, scanned(&world, &[&named]), &own_accounts)
+                .expect("the overview reads");
+        let auctions = view["auctions"].as_array().expect("auctions").clone();
+        let there = auctions
+            .iter()
+            .any(|one| one["auctionId"] == own.to_string());
+        (auctions.len(), view["auctionsLeftOut"].clone(), there)
+    };
+    assert_eq!(listed(&[]), (200, 51.into(), false));
+    assert_eq!(listed(&[user.id()]), (201, 50.into(), true));
 }

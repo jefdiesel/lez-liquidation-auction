@@ -82,8 +82,8 @@ ColumnLayout {
         Layout.fillWidth: true
         shown: root.loaded && root.error === "" && root.scanError !== ""
         severity: LogosNotice.Warning
-        title: qsTr("The blocks after %1 can't be read").arg(T.group(root.scan.scannedTo))
-        message: qsTr("The loans and auctions listed here are up to date. New ones are missing until the blocks can be read.") + " " + T.explain(root.scanError)
+        title: qsTr("The app can't look for new loans and auctions")
+        message: qsTr("The blocks after %1, or the accounts they name, can't be read. What is listed here is up to date. New loans and auctions are missing until then.").arg(T.group(root.scan.scannedTo)) + " " + T.explain(root.scanError)
     }
     LogosNotice {
         objectName: "liqNodeBehind"
@@ -107,7 +107,7 @@ ColumnLayout {
         shown: root.loaded && root.overview.coverage === "several_blocks"
         severity: LogosNotice.Info
         title: qsTr("These numbers are from more than one block")
-        message: qsTr("There are too many loans and auctions to read them all between two blocks. Each is right for its own block, but the app can't check that they add up to all the debt.")
+        message: qsTr("There are too many loans and auctions to read them all between two blocks. They can be a few blocks apart, and the app can't check that they add up to all the debt. Before anything is sent, the app reads its numbers again from one block.")
     }
     LogosNotice {
         objectName: "liqScanNotice"

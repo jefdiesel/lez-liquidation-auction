@@ -24,7 +24,7 @@ ColumnLayout {
     readonly property var overview: backend ? backend.overview : ({})
     readonly property bool loaded: overview.block !== undefined
     readonly property string error: backend ? T.clean(backend.overviewError) : ""
-    readonly property bool scanned: loaded && ["scanning", "accounts_unread", "accounts_unchecked"].indexOf(overview.coverage) < 0
+    readonly property bool scanned: loaded && ["scanning", "node_behind", "accounts_unread", "accounts_unchecked"].indexOf(overview.coverage) < 0
         && T.clean(backend.scan.scanError) === ""
         && T.clean(backend.behindId) === ""
     readonly property var own: backend ? Array.from(backend.ownAccounts) : []
@@ -137,6 +137,7 @@ ColumnLayout {
         message: root.loaded && root.error !== "" ? qsTr("The network doesn't answer.")
             : root.scanned ? qsTr("Every liquidation starts one.")
             : !root.loaded && root.error !== "" ? qsTr("The wallet knows which network to read. Use the wallet button at the top.")
+            : root.loaded && root.overview.coverage === "node_behind" ? qsTr("The network's node is behind. The app goes on when it has caught up.")
             : root.loaded && root.overview.coverage !== "scanning" ? qsTr("The app is reading the network again.")
             : qsTr("The first time, the app reads every block to find them.")
     }

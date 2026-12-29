@@ -56,6 +56,10 @@ pub struct Cursor {
     /// Accounts named for a position or an auction that were not read yet.
     #[serde(default)]
     pub(crate) unchecked: [Unchecked; 2],
+    /// Accounts that seemed to have nothing when they were read, soon after the block here, the
+    /// last one that named them.
+    #[serde(default)]
+    pub(crate) doubtful: [Seen; 2],
     /// Positions without debt, finished auctions and closed accounts, each with the block it was
     /// seen in. Only a block that names one again makes it worth another read.
     #[serde(default)]

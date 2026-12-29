@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -60,6 +61,8 @@ private:
 
     LogosMap settings(bool with_program);
     std::string normalizeAccountId(const std::string& id);
+    // The wallet's public accounts in hex. Throws when it doesn't say.
+    std::vector<std::string> walletAccounts();
     bool walletHolds(const std::vector<std::string>& account_ids);
     LogosMap preview(Operation operation, const LogosMap& request);
     LogosMap submit(Operation operation, const LogosMap& request);
@@ -75,4 +78,6 @@ private:
 
     std::mutex cursorMutex_;
     std::string cursorJson_;
+    // Whether the last overview had more to list than it lists.
+    std::atomic<bool> leavesOut_{false};
 };

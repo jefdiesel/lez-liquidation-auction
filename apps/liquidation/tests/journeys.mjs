@@ -262,14 +262,21 @@ class App {
     await this.click("liqLoansTab");
     if ((await this.find("liqLoanBack")) !== null) await this.click("liqLoanBack");
     await this.type("liqFilter", "");
-    await this.shown("liqLoanRow");
-    equal(await this.find("liqNoLoans"), null, "no loans");
+    await this.neverNone("liqLoanRow", "liqNoLoans");
   }
   async auctionsList() {
     await this.click("liqAuctionsTab");
     if ((await this.find("liqAuctionBack")) !== null) await this.click("liqAuctionBack");
-    await this.shown("liqAuctionRow");
-    equal(await this.find("liqNoAuctions"), null, "no auctions");
+    await this.neverNone("liqAuctionRow", "liqNoAuctions");
+  }
+  // Waits for a list's rows, and fails if it says anything in their place meanwhile.
+  async neverNone(row, none) {
+    // Not `until`, which tries again after an error.
+    for (const start = Date.now(); Date.now() - start < 60000; await sleep(30)) {
+      equal(await this.find(none), null, none);
+      if ((await this.find(row)) !== null) return;
+    }
+    throw new Error(`waited 60 s for ${row} to show`);
   }
   async auctionPage(loan) {
     const auction = await this.until("the auction to be listed", async () =>

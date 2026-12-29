@@ -240,6 +240,7 @@ Item {
                 { tag: "proven", coverage: "complete", error: "", loans: "Nobody owes anything", auctions: "No auctions yet" },
                 { tag: "still reading", coverage: "scanning", error: "", loans: "No loans found so far", auctions: "No auctions found so far" },
                 { tag: "looking at accounts", coverage: "accounts_unchecked", error: "", loans: "No loans found so far", auctions: "No auctions found so far" },
+                { tag: "a node that is behind", coverage: "node_behind", error: "", loans: "No loans found so far", auctions: "No auctions found so far" },
                 { tag: "an outage", coverage: "complete", error: "sequencer_unreachable", loans: "The app can't tell whether there are loans", auctions: "The app can't tell whether there are auctions" },
                 { tag: "debt elsewhere", coverage: "debt_unlisted", error: "", loans: "No loan this app can list", auctions: "No auctions yet" },
             ]
@@ -416,7 +417,7 @@ Item {
         function test_blocks_that_cannot_be_read_leave_the_list_as_it_is() {
             fake.scan = { scannedTo: 90, lastBlock: 90, upToDate: false, scanError: "block_unavailable" }
             open()
-            verify(shown("liqScanError").title.indexOf("90") > 0)
+            verify(shown("liqScanError").message.indexOf("The blocks after 90, or the accounts they name,") === 0)
             verify(!shown("liqReadError") && !shown("liqScanNotice"))
             compare(find("liqLoanRow", true).length, 2)
             fake.overview = Object.assign(fake.view(101), { auctions: [] })
@@ -426,7 +427,8 @@ Item {
         }
 
         function test_a_loan_that_is_left_out_is_not_called_repaid_data() {
-            return [{ tag: "left out", left: { loansLeftOut: 3 } }, { tag: "unread", left: { unread: 1, coverage: "accounts_unread" } }]
+            return [{ tag: "left out", left: { loansLeftOut: 3 } }, { tag: "unread", left: { unread: 1, coverage: "accounts_unread" } },
+                { tag: "its auction left out", left: { auctionsLeftOut: 1 } }, { tag: "node behind", left: { behind: true, coverage: "node_behind" } }]
         }
         function test_a_loan_that_is_left_out_is_not_called_repaid(data) {
             open()
@@ -439,7 +441,8 @@ Item {
             compare(shown("liqLoanGone").title, "This loan isn't on the list now")
             app.showLoan("")
             wait(30)
-            compare(shown("liqAllListed"), null)
+            // The sum of the debt is about loans, not auctions.
+            compare(shown("liqAllListed") !== null, data.tag === "its auction left out")
             compare(shown("liqLoansLeftOut") !== null, data.tag === "left out")
         }
 
@@ -563,20 +566,20 @@ Item {
         function test_no_price_is_promised_that_the_next_block_does_not_give() {
             // The last block is ten minutes old, and the app has just asked for it.
             const view = fake.view(100)
-            view.chainTime = String(Date.now() - 600000)
+            const asked = Date.now()
+            view.chainTime = String(asked - 600000)
             fake.overview = view
-            fake.readAt = String(Date.now())
+            fake.readAt = String(asked)
             bidPage()
-            app.now = Number(fake.readAt) + 1000
-            wait(20)
+            // Looked at before the app's own clock can tick.
+            app.now = asked
             compare(shown("liqDiscount").value, "3%")
             compare(shown("liqPrice").value, "0.776")
             // 3 % and ten minutes more; the maximum is 1,400 seconds after the last block.
             verify(shown("liqEstimate").text.indexOf("about 6%") > 0, shown("liqEstimate").text)
             verify(shown("liqEstimate").text.indexOf("in about 13 minutes") > 0, shown("liqEstimate").text)
             compare(shown("liqNoBlocks").title, "No new block for 10 minutes")
-            app.now = Number(fake.readAt) + 9000000
-            wait(20)
+            app.now = asked + 9000000
             compare(shown("liqDiscount").value, "3%")
             verify(shown("liqEstimate").text.indexOf("about 10%") > 0, shown("liqEstimate").text)
         }

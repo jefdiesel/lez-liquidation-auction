@@ -221,7 +221,27 @@ LogosMap LiquidationModuleImpl::overview() {
         if (program.empty()) throw Failure("config_missing");
         if (normalizeAccountId(program) != jsonString(input["cursor"], "liquidationProgram"))
             throw Failure("not_scanned_yet");
+        // The wallet's own are always on the list. It is only asked when some are left out: it can
+        // be busy, or not there.
+        const auto own = [&] {
+            try {
+                return walletAccounts();
+            } catch (const std::exception&) {
+                return std::vector<std::string>{};
+            }
+        };
+        if (leavesOut_) input["own"] = own();
         json reply = callFfi(liquidation_overview, input);
+        const bool leaves_out = reply.at("loansLeftOut").get<std::size_t>() > 0
+            || reply.at("auctionsLeftOut").get<std::size_t>() > 0;
+        if (leaves_out && !leavesOut_) {
+            input["own"] = own();
+            if (!input["own"].empty()) {
+                input["cursor"] = reply.at("cursor");
+                reply = callFfi(liquidation_overview, input);
+            }
+        }
+        leavesOut_ = leaves_out;
         keepCursor(reply.at("cursor"));
         reply.erase("cursor");
         return publicOk(std::move(reply));
@@ -481,15 +501,23 @@ std::string LiquidationModuleImpl::normalizeAccountId(const std::string& id) {
     return isHex64(text) && text.find_first_not_of('0') != std::string::npos ? text : std::string();
 }
 
-bool LiquidationModuleImpl::walletHolds(const std::vector<std::string>& account_ids) {
+std::vector<std::string> LiquidationModuleImpl::walletAccounts() {
     logos::CallError call_error;
     const json accounts = modules().lez_core.list_accounts(&call_error);
     if (!call_error.ok() || !accounts.is_array()) throw Failure("wallet_unavailable");
+    std::vector<std::string> ids;
+    for (const auto& account : accounts) {
+        if (!account.is_object() || !account.value("is_public", false)) continue;
+        if (auto id = normalizeAccountId(jsonString(account, "account_id")); !id.empty())
+            ids.push_back(std::move(id));
+    }
+    return ids;
+}
+
+bool LiquidationModuleImpl::walletHolds(const std::vector<std::string>& account_ids) {
+    const auto held = walletAccounts();
     return std::all_of(account_ids.begin(), account_ids.end(), [&](const std::string& id) {
-        return std::any_of(accounts.begin(), accounts.end(), [&](const json& account) {
-            return account.is_object() && account.value("is_public", false)
-                && normalizeAccountId(jsonString(account, "account_id")) == id;
-        });
+        return std::find(held.begin(), held.end(), id) != held.end();
     });
 }
 
