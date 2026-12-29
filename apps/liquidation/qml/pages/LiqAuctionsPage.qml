@@ -25,7 +25,7 @@ ColumnLayout {
     readonly property bool loaded: overview.block !== undefined
     readonly property string error: backend ? T.clean(backend.overviewError) : ""
     readonly property bool scanned: loaded && ["scanning", "node_behind", "accounts_unread", "accounts_unchecked"].indexOf(overview.coverage) < 0
-        && T.clean(backend.scan.scanError) === ""
+        && Number(overview.doubtful || 0) === 0 && T.clean(backend.scan.scanError) === ""
         && T.clean(backend.behindId) === ""
     readonly property var own: backend ? Array.from(backend.ownAccounts) : []
     readonly property var rows: {

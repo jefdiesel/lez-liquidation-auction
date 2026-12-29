@@ -52,6 +52,7 @@ ColumnLayout {
         kind: LogosStateView.Loading
         title: qsTr("Reading this auction")
         message: root.old || root.overview.coverage === "scanning" ? qsTr("The network doesn't show it yet. The app keeps trying.")
+            : root.overview.coverage === "node_behind" ? qsTr("The network's node is behind and may not have it yet. The app keeps trying.")
             : Number(root.overview.auctionsLeftOut || 0) > 0 ? qsTr("It may be among the auctions that aren't listed.") : ""
     }
 

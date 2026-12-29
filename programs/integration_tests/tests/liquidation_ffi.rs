@@ -1225,6 +1225,7 @@ fn an_account_that_a_node_behind_has_not_seen_is_asked_for_again() {
     let behind = Behind(Shown::new(&world, &blocks), lender.id());
     let view = read_overview(&behind, scanned(&world, &blocks)).expect("the overview reads");
     assert_eq!(view["behind"], true);
+    assert_eq!(view["coverage"], "node_behind");
     assert_eq!(owners(&view), [user.id().to_string()]);
     let chain = Shown::new(&world, &blocks);
     let view = read_overview(&chain, cursor_of(&view)).expect("the overview reads");
@@ -1275,6 +1276,8 @@ fn a_loan_is_not_forgotten_when_only_the_accounts_are_old() {
         stablecoin(&world, user.id()),
         stablecoin(&world, lender.id()),
         stablecoin(&world, nobody),
+        // Named by every transaction, and never a loan.
+        stablecoin(&world, engine_id(&world)),
     ];
     let mut cursor = scanned(&world, &[&named]);
     let chain = TwoNodes {
@@ -1294,6 +1297,8 @@ fn a_loan_is_not_forgotten_when_only_the_accounts_are_old() {
     let view = read_overview(&chain, cursor.clone()).expect("the overview reads");
     assert!(owners(&view).is_empty());
     assert_ne!(view["unlistedDebt"], "0");
+    // Nobody can say yet that there is nothing more, and the engine is no reason for that.
+    assert_eq!(view["doubtful"], 3);
     chain.old.borrow_mut().clear();
     check(&chain, &mut cursor, || true).expect("it checks");
     let view = read_overview(&chain, cursor.clone()).expect("the overview reads");
@@ -1303,8 +1308,11 @@ fn a_loan_is_not_forgotten_when_only_the_accounts_are_old() {
     );
 
     // The one that has nothing is asked for once more, and then never.
+    assert_eq!(view["doubtful"], 1);
     chain.head.set(1 + SURE_AFTER);
     check(&chain, &mut cursor, || true).expect("it checks");
+    let view = read_overview(&chain, cursor.clone()).expect("the overview reads");
+    assert_eq!(view["doubtful"], 0);
     chain.asked.borrow_mut().clear();
     for head in 12..20 {
         chain.head.set(head);
@@ -1346,6 +1354,36 @@ fn ones_own_auction_is_listed_however_many_there_are() {
             .iter()
             .any(|one| one["auctionId"] == own.to_string());
         (auctions.len(), view["auctionsLeftOut"].clone(), there)
+    };
+    assert_eq!(listed(&[]), (200, 51.into(), false));
+    assert_eq!(listed(&[user.id()]), (201, 50.into(), true));
+}
+
+/// The same for a small and safe loan of one's own.
+#[test]
+fn ones_own_loan_is_listed_however_many_there_are() {
+    let (mut world, user, ..) = scene();
+    let mut own = position(&world, user.id()).expect("a loan");
+    let other = own.clone();
+    own.normalized_debt_amount /= 10;
+    set_stablecoin_state(&mut world, user.id(), &StablecoinState::Position(own));
+    let mut named = vec![stablecoin(&world, user.id())];
+    for n in 0..250_u32 {
+        let mut bytes = [0x66; 32];
+        bytes[..4].copy_from_slice(&n.to_le_bytes());
+        let actor = stablecoin(&world, AccountId::new(bytes));
+        let state = StablecoinState::Position(other.clone()).encode();
+        set_state(&mut world, actor, state);
+        named.push(actor);
+    }
+    let chain = Shown::new(&world, &[&named]);
+    let listed = |own_accounts: &[AccountId]| {
+        let own_accounts = own_accounts.iter().copied().collect();
+        let view =
+            liquidation_ffi::read_overview(&chain, scanned(&world, &[&named]), &own_accounts)
+                .expect("the overview reads");
+        let there = owners(&view).contains(&user.id().to_string().as_str());
+        (owners(&view).len(), view["loansLeftOut"].clone(), there)
     };
     assert_eq!(listed(&[]), (200, 51.into(), false));
     assert_eq!(listed(&[user.id()]), (201, 50.into(), true));

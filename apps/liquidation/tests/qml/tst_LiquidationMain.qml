@@ -241,12 +241,13 @@ Item {
                 { tag: "still reading", coverage: "scanning", error: "", loans: "No loans found so far", auctions: "No auctions found so far" },
                 { tag: "looking at accounts", coverage: "accounts_unchecked", error: "", loans: "No loans found so far", auctions: "No auctions found so far" },
                 { tag: "a node that is behind", coverage: "node_behind", error: "", loans: "No loans found so far", auctions: "No auctions found so far" },
+                { tag: "accounts to look at again", coverage: "complete", doubtful: 3, error: "", loans: "No loans found so far", auctions: "No auctions found so far" },
                 { tag: "an outage", coverage: "complete", error: "sequencer_unreachable", loans: "The app can't tell whether there are loans", auctions: "The app can't tell whether there are auctions" },
                 { tag: "debt elsewhere", coverage: "debt_unlisted", error: "", loans: "No loan this app can list", auctions: "No auctions yet" },
             ]
         }
         function test_none_is_said_only_with_proof(data) {
-            fake.overview = Object.assign(fake.view(100), { loans: [], auctions: [], coverage: data.coverage })
+            fake.overview = Object.assign(fake.view(100), { loans: [], auctions: [], coverage: data.coverage, doubtful: data.doubtful || 0 })
             fake.overviewError = data.error
             fake.scan = { scannedTo: 50, lastBlock: 100, upToDate: data.coverage !== "scanning" }
             open()
@@ -444,6 +445,27 @@ Item {
             // The sum of the debt is about loans, not auctions.
             compare(shown("liqAllListed") !== null, data.tag === "its auction left out")
             compare(shown("liqLoansLeftOut") !== null, data.tag === "left out")
+        }
+
+        function test_a_loan_that_is_gone_was_repaid_only_when_nothing_is_left_to_look_at() {
+            open()
+            press("liqLoanOpen")
+            const view = fake.view(101)
+            view.loans = [view.loans[1]]
+            fake.overview = Object.assign({}, view, { doubtful: 2 })
+            wait(30)
+            compare(shown("liqLoanGone").message.indexOf("It was repaid or liquidated."), 0)
+            fake.overview = Object.assign({}, view, { doubtful: 0 })
+            wait(30)
+            compare(shown("liqLoanGone").message, "It was repaid.")
+        }
+
+        function test_an_auction_a_node_behind_has_not_seen_is_said_to_be_that() {
+            open()
+            app.showAuction("notHereAccount0001")
+            fake.overview = Object.assign(fake.view(101), { coverage: "node_behind", behind: true })
+            wait(30)
+            verify(shown("liqAuctionMissing").message.indexOf("node is behind") > 0)
         }
 
         function test_what_happens_if_someone_bids_first() {

@@ -374,8 +374,8 @@ const journeys = {
     await app.look("01-no-wallet");
     await app.unlock();
     await app.caughtUp();
-    const { loans, coverage } = await app.state("({ loans: root.loans.length, coverage: root.overview.coverage })");
-    app.say(`${loans} loans, coverage ${coverage}`);
+    const { loans, coverage, doubtful } = await app.state("({ loans: root.loans.length, coverage: root.overview.coverage, doubtful: Number(root.overview.doubtful) })");
+    app.say(`${loans} loans, coverage ${coverage}, ${doubtful} accounts to look at once more`);
     equal(coverage, "complete", "coverage");
     await app.look("02-loans");
     await app.click("liqAuctionsTab");

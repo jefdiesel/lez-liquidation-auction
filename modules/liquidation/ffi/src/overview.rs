@@ -436,6 +436,7 @@ pub fn read_overview(
         "coverage": coverage,
         "unread": unread,
         "unchecked": cursor.waiting(),
+        "doubtful": cursor.unsure(),
         "totalDebt": nominal(total, accumulator).to_string(),
         "unlistedDebt": nominal(unlisted, accumulator).to_string(),
         "loansLeftOut": loans_left_out,

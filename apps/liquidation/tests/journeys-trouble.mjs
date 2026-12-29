@@ -135,6 +135,13 @@ export default ({ act, blocks, run, together, sleep, equal, ensure, nonce, nextB
       ensure(oldest < 60000, `the list was ${oldest} ms old`);
       ensure(most > 1000, "no flood");
       await app.look("91-after-the-flood");
+      // Ten blocks later they have been read once more, and nothing is in doubt because of them.
+      const left = () => app.state("Number(root.overview.doubtful)");
+      const doubted = await left();
+      let doubtful = doubted;
+      for (const from = Date.now(); doubtful > 0 && Date.now() - from < 600000; doubtful = await left()) await sleep(1000);
+      app.say(`${doubted} accounts in doubt after the flood, ${doubtful} after ${Math.round((Date.now() - started) / 1000)} s`);
+      equal(doubtful, 0, "accounts in doubt");
       await together(() => act("far", "0", "0"));
     },
 

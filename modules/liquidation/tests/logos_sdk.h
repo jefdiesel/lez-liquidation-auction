@@ -3,6 +3,7 @@
 #include <logos_call_error.h>
 #include <nlohmann/json.hpp>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -39,7 +40,11 @@ struct TestLezCore {
         return local_sequencer ? "[]" : "";
     }
     std::string get_sequencer_addr(logos::CallError*) { return sequencer; }
-    nlohmann::json list_accounts(logos::CallError*) { return inventory; }
+    std::function<void()> on_list;
+    nlohmann::json list_accounts(logos::CallError*) {
+        if (on_list) on_list();
+        return inventory;
+    }
     std::string send_generic_public_transaction(const std::vector<std::string>& ids, std::uint64_t root,
                                                 const std::vector<bool>& grants,
                                                 const std::vector<std::uint8_t>& message,

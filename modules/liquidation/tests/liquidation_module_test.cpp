@@ -64,6 +64,9 @@ public:
     json blocks;
     json receipt;
     std::atomic<int> blocks_served{0};
+    std::atomic<int> accounts_served{0};
+    // Every request fails.
+    std::atomic<bool> down{false};
 
 private:
     json answer(const json& call) {
@@ -79,6 +82,7 @@ private:
                 ++blocks_served;
             }
         } else if (method == "getAccount") {
+            ++accounts_served;
             result = accounts.value(params.at(0).get<std::string>(), json());
         } else if (method == "getTransactionReceipt") {
             result = receipt;
@@ -116,6 +120,7 @@ private:
             for (auto& character : head) character = static_cast<char>(std::tolower(character));
             length = std::stoul(head.substr(head.find("content-length:") + 15));
         }
+        if (down) return;
         const json calls = json::parse(request.substr(body, length));
         json answers;
         if (calls.is_array()) {
@@ -488,10 +493,29 @@ LOGOS_TEST(the_wallets_own_auctions_are_never_left_out) {
     }
     f.sequencer.blocks.push_back(base64(block));
     LOGOS_ASSERT_EQ(f.module.sync(LogosMap::object()).at("scannedTo"), json(3));
-    for (int again = 0; again < 2; ++again) {
+    // The first answer is kept when the network goes away before the one with the wallet's own.
+    f.module.overview();
+    {
+        Fixture gone;
+        gone.wallet().inventory = f.wallet().inventory;
+        gone.sequencer.accounts = f.sequencer.accounts;
+        gone.sequencer.blocks = f.sequencer.blocks;
+        gone.module.sync(LogosMap::object());
+        gone.wallet().on_list = [&] { gone.sequencer.down = true; };
+        const auto view = gone.module.overview();
+        LOGOS_ASSERT_EQ(view.at("status"), json("ok"));
+        LOGOS_ASSERT_EQ(view.at("auctions").size(), std::size_t{200});
+        LOGOS_ASSERT_EQ(view.at("auctionsLeftOut"), json(6));
+        LOGOS_ASSERT(gone.sequencer.down);
+    }
+    // Once the list is known to be long, each overview reads it once.
+    int served = f.sequencer.accounts_served;
+    for (int again = 0; again < 4; ++again) {
         const auto view = f.module.overview();
         LOGOS_ASSERT_EQ(view.at("auctions").size(), std::size_t{206});
         LOGOS_ASSERT_EQ(view.at("auctionsLeftOut"), json(0));
+        LOGOS_ASSERT(f.sequencer.accounts_served - served < 2 * 206);
+        served = f.sequencer.accounts_served;
     }
     // Without the wallet the list has its limit.
     f.wallet().inventory = json::array();

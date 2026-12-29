@@ -78,6 +78,6 @@ private:
 
     std::mutex cursorMutex_;
     std::string cursorJson_;
-    // Whether the last overview had more to list than it lists.
-    std::atomic<bool> leavesOut_{false};
+    // Whether the last overview listed as many as it can, so that the wallet's own may be missing.
+    std::atomic<bool> longList_{false};
 };

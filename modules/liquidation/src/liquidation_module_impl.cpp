@@ -28,6 +28,8 @@ using json = nlohmann::json;
 
 constexpr char PROGRAM_ID_ENV[] = "LIQUIDATION_PROGRAM_ID";
 constexpr char START_BLOCK_ENV[] = "LIQUIDATION_START_BLOCK";
+// The most rows of a kind that the library lists besides the wallet's own.
+constexpr std::size_t LONG_LIST = 200;
 constexpr char SEQUENCER_ENV[] = "LIQUIDATION_SEQUENCER_RPC_URL";
 
 // A failure with its public code.
@@ -230,18 +232,22 @@ LogosMap LiquidationModuleImpl::overview() {
                 return std::vector<std::string>{};
             }
         };
-        if (leavesOut_) input["own"] = own();
+        const bool asked = longList_;
+        if (asked) input["own"] = own();
         json reply = callFfi(liquidation_overview, input);
-        const bool leaves_out = reply.at("loansLeftOut").get<std::size_t>() > 0
-            || reply.at("auctionsLeftOut").get<std::size_t>() > 0;
-        if (leaves_out && !leavesOut_) {
+        // Not by what is left out: with the wallet's own on the list that can be nothing.
+        longList_ = reply.at("loans").size() >= LONG_LIST || reply.at("auctions").size() >= LONG_LIST;
+        if (longList_ && !asked) {
             input["own"] = own();
             if (!input["own"].empty()) {
                 input["cursor"] = reply.at("cursor");
-                reply = callFfi(liquidation_overview, input);
+                try {
+                    reply = callFfi(liquidation_overview, input);
+                } catch (const std::exception&) {
+                    // The first answer is good, but for the wallet's own.
+                }
             }
         }
-        leavesOut_ = leaves_out;
         keepCursor(reply.at("cursor"));
         reply.erase("cursor");
         return publicOk(std::move(reply));

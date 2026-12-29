@@ -53,6 +53,8 @@ pub type Unchecked = BTreeMap<String, (u64, u64, u32)>;
 enum Fate {
     /// Nothing of the program is in it.
     Empty,
+    /// Something else of the program is, such as the engine, and always will be.
+    Other,
     /// Nothing is left to do with it, unless a later block names it again.
     Settled,
     /// The same, and no block can change that.
@@ -75,7 +77,8 @@ fn judge(kind: Kind, state: &[u8]) -> Fate {
                 Fate::Listed(size(position.normalized_debt_amount))
             }
             Ok(StablecoinState::Position(_)) => Fate::Settled,
-            _ => Fate::Empty,
+            Ok(_) => Fate::Other,
+            Err(_) => Fate::Empty,
         },
         Kind::Auction => match borsh::from_slice(state) {
             Ok(LiquidationState::Auction(auction)) => match auction_status(&auction) {
@@ -84,6 +87,7 @@ fn judge(kind: Kind, state: &[u8]) -> Fate {
                     auction.remaining_debt().max(auction.remaining_collateral()),
                 )),
             },
+            Ok(LiquidationState::House(_)) => Fate::Other,
             _ => Fate::Empty,
         },
     }
@@ -151,6 +155,12 @@ impl Cursor {
         self.count_unchecked(|tries| tries > 0)
     }
 
+    /// How many seemed to have nothing and are to be read once more. While there are any, one of
+    /// them can be a loan or an auction after all.
+    pub(crate) fn unsure(&self) -> usize {
+        self.doubtful.iter().map(BTreeMap::len).sum()
+    }
+
     fn count_unchecked(&self, which: impl Fn(u32) -> bool) -> usize {
         self.unchecked
             .iter()
@@ -196,8 +206,8 @@ impl Cursor {
                 self.listed(kind).insert(id.to_owned(), last);
                 self.sizes.insert(id.to_owned(), size);
             }
-            Fate::Empty if listed.is_none() => {}
-            Fate::Empty | Fate::Settled | Fate::Final => {
+            Fate::Empty | Fate::Other if listed.is_none() => {}
+            Fate::Empty | Fate::Other | Fate::Settled | Fate::Final => {
                 self.settled[at].insert(id.to_owned(), read_at);
                 if matches!(fate, Fate::Final) {
                     self.finished.insert(id.to_owned(), hex::encode(state));

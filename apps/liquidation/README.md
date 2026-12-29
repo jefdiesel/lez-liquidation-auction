@@ -26,7 +26,7 @@ Not in it: debt and surplus auctions, private bids, a bot, a command line tool, 
 - If some of the wallet's accounts can't be read, the others can be used, and the app says that the list may be incomplete. It then never says that an account is missing.
 - After an action the app shows how the balances of its accounts changed since the button was pressed. Anything else that went in or out of them meanwhile is counted too, and the page says so.
 - If the next blocks can't be read, the loans and auctions already found are still kept up to date, and the page says that new ones are missing. If the node is behind, newer numbers are not replaced by older ones as long as the app is open. After a restart it has only the older ones to show. It says so, and doesn't say that there are no loans or auctions.
-- With very many loans or auctions the list is a part of them, and the page says how many are missing from it. The wallet's own are always there.
+- With very many loans or auctions the list is a part of them, and the page says how many are missing from it. The wallet's own are always there while the wallet is open and answers.
 - While no blocks come, the chain's clock stands still. The app says when the last block is ten minutes old, and measures the age of the collateral's price and the hour a slow block may take by this device's clock.
 
 ## Settings

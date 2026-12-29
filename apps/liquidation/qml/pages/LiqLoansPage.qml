@@ -147,7 +147,7 @@ ColumnLayout {
         Layout.preferredHeight: 240
         visible: root.rows.length === 0 && (root.loaded || root.error === "" || root.error === "sequencer_unknown" || root.error === "wallet_unavailable")
         // Only a finished read of all blocks that worked says that there are none.
-        readonly property bool proven: root.loaded && root.error === "" && root.overview.coverage === "complete"
+        readonly property bool proven: root.loaded && root.error === "" && root.overview.coverage === "complete" && Number(root.overview.doubtful || 0) === 0
         kind: root.loaded && root.loans.length > 0 || proven || !root.loaded && root.error !== "" ? LogosStateView.Empty
             : root.loaded && root.error !== "" ? LogosStateView.Error
             : root.loaded && root.overview.coverage === "debt_unlisted" ? LogosStateView.Empty : LogosStateView.Loading

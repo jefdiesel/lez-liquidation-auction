@@ -62,7 +62,7 @@ ColumnLayout {
         readonly property bool leftOut: !root.old && root.auction === null
             && (Number(root.overview.loansLeftOut || 0) > 0 || Number(root.overview.auctionsLeftOut || 0) > 0
                 || Number(root.overview.unread || 0) > 0 || root.overview.coverage === "node_behind")
-        readonly property bool unsure: root.auction === null && root.overview.coverage !== "complete"
+        readonly property bool unsure: root.auction === null && (root.overview.coverage !== "complete" || Number(root.overview.doubtful || 0) > 0)
         kind: root.old ? LogosStateView.Error : LogosStateView.Empty
         title: root.old ? qsTr("This loan couldn't be read") : leftOut ? qsTr("This loan isn't on the list now") : root.auction !== null ? qsTr("This loan was liquidated") : qsTr("There is no debt on this account any more")
         message: root.old ? qsTr("The app keeps trying.")
@@ -70,6 +70,7 @@ ColumnLayout {
             : root.auction !== null ? qsTr("Its collateral went to auction. Only one liquidation of a loan can go through.")
             : !unsure ? qsTr("It was repaid.")
             : root.overview.coverage === "scanning" || root.overview.coverage === "accounts_unchecked" ? qsTr("It was repaid or liquidated. The app is still reading blocks, and shows the auction here if there is one.")
+            : Number(root.overview.doubtful || 0) > 0 ? qsTr("It was repaid or liquidated. The app looks at the newest accounts once more, and shows the auction here if there is one.")
             : qsTr("It was repaid, or liquidated in an auction this app can't show.")
         rightActions: [
             LogosButton {
