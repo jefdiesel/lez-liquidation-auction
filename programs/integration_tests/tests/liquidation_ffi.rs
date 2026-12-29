@@ -340,6 +340,30 @@ fn a_liquidation_seizes_and_pays_what_its_preview_says() {
     assert_eq!(auctions[0]["auctionId"], preview["auctionId"]);
 }
 
+/// The feed may price the collateral in stablecoins instead.
+#[test]
+fn an_auction_opens_at_the_previews_price_when_the_feed_is_the_other_way_round() {
+    let (mut world, user, ..) = scene();
+    tick(&mut world.state, T0 + SIX_DAYS);
+    let price = quote(&world, ORACLE_ONE / 5 * 4);
+    set_price(
+        &mut world,
+        OraclePrice {
+            base_asset: price.quote_asset,
+            quote_asset: price.base_asset,
+            ..price
+        },
+    );
+    let preview = preview_liquidate(&world, user.id(), keeper_id());
+    assert_eq!(preview["accepted"], true, "{preview}");
+    send_plan(&mut world, &preview, &[]).expect("it is liquidated");
+    let opened = auction(&world, liquidation_id(), user.id(), 0).expect("the auction is open");
+    assert_eq!(amount(&preview["startingPrice"]), opened.starting_price);
+    // 1.25 collateral per stablecoin either way round, but for the rounding of the quote.
+    let expected = stablecoin_core::FIXED_POINT_ONE / 4 * 5;
+    assert!(opened.starting_price.abs_diff(expected) < expected / 1_000_000);
+}
+
 #[test]
 fn every_reason_a_liquidation_is_refused_for_is_the_chains() {
     let (mut world, user, lender, bidder) = scene();

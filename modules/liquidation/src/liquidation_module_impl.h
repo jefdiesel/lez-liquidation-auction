@@ -51,6 +51,7 @@ private:
     LogosMap preview(Operation operation, const LogosMap& request);
     LogosMap submit(Operation operation, const LogosMap& request);
     LogosMap sendPlan(const LogosMap& plan, const std::string& payer, bool dry_run);
+    bool payerIsShort(const std::string& payer, const std::string& held);
     void addDryRun(LogosMap& preview, const LogosMap& plan, const std::string& payer);
 
     LogosMap cursor();

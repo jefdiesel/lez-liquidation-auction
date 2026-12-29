@@ -219,7 +219,11 @@ LogosMap LiquidationModuleImpl::submit(Operation operation, const LogosMap& requ
 
         // The programs run in the wallet first: a transaction they refuse costs its fee.
         addDryRun(checked, plan, payer);
-        if (!jsonString(checked, "feeError").empty()) throw Failure(jsonString(checked, "feeError"));
+        if (!jsonString(checked, "feeError").empty()) {
+            checked["status"] = "error";
+            checked["error"] = checked["feeError"];
+            return checked;
+        }
         if (!checked.at("accepted").get<bool>()) {
             checked["status"] = "error";
             checked["error"] = "refused";
@@ -259,15 +263,25 @@ void LiquidationModuleImpl::addDryRun(LogosMap& preview, const LogosMap& plan,
     const json reply = sendPlan(plan, payer, true);
     const json report = reply.value("dry_run", json());
     preview["fee"] = nullptr;
-    if (!reply.value("is_dry_run", false) || !report.is_object()) {
+    const auto reason = jsonString(report, "revert_reason");
+    // Only a run that finished says anything about the programs: not one that failed for the
+    // payer's balance, a key or the network.
+    if (!reply.value("is_dry_run", false) || !report.is_object()
+        || (!reply.value("success", false) && reason.empty())) {
         preview["feeError"] = "dry_run_failed";
+        preview["feeErrorMessage"] = jsonString(reply, "error");
         return;
     }
     preview["feeError"] = "";
     preview["fee"] = {{"expected", jsonString(report, "fee_at_head")},
                       {"held", jsonString(report, "reserve_at_head")},
                       {"maximum", jsonString(reply.value("fee", json()), "max_fee")}};
-    const auto reason = jsonString(report, "revert_reason");
+    if (reason.empty() && payerIsShort(payer, jsonString(report, "reserve_at_head"))) {
+        preview["accepted"] = false;
+        preview["refusals"] = json::array(
+            {{{"code", "fee_payer_short"}, {"message", "the fee payer has less than the fee that is held"}}});
+        return;
+    }
     if (reason.empty()) {
         preview["accepted"] = true;
         preview["refusals"] = json::array();
@@ -276,6 +290,18 @@ void LiquidationModuleImpl::addDryRun(LogosMap& preview, const LogosMap& plan,
     if (preview.at("accepted").get<bool>())
         preview["refusals"] = json::array({{{"code", "refused_by_program"}, {"message", reason}}});
     preview["accepted"] = false;
+}
+
+// The wallet's run passes with a payer that can't cover what is held for the fee, and the sequencer
+// then drops the transaction without a trace.
+bool LiquidationModuleImpl::payerIsShort(const std::string& payer, const std::string& held) {
+    logos::CallError call_error;
+    const auto balance = modules().lez_core.get_balance(payer, true, &call_error);
+    if (!call_error.ok() || balance.empty()
+        || balance.find_first_not_of("0123456789") != std::string::npos)
+        return false;
+    // Decimal strings without leading zeros: the longer one is the larger.
+    return balance.size() != held.size() ? balance.size() < held.size() : balance < held;
 }
 
 std::string LiquidationModuleImpl::normalizeAccountId(const std::string& id) {

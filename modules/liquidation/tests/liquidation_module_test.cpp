@@ -295,6 +295,17 @@ LOGOS_TEST(a_preview_never_sends_and_asks_the_programs_only_with_a_payer) {
     LOGOS_ASSERT_EQ(preview.at("status"), json("ok"));
     LOGOS_ASSERT_EQ(preview.at("feeError"), json("dry_run_failed"));
     LOGOS_ASSERT_EQ(preview.at("paid"), json("400000000"));
+
+    // A run that failed for another reason than the programs' doesn't clear the module's refusals.
+    auto failed = dryRun(nullptr);
+    failed["success"] = false;
+    failed["error"] = "the payer is short";
+    f.wallet().dry_run_reply = failed.dump();
+    preview = f.module.previewLiquidate(f.liquidation());
+    LOGOS_ASSERT_EQ(preview.at("accepted"), json(false));
+    LOGOS_ASSERT_EQ(preview.at("refusals").at(0).at("code"), json("position_healthy"));
+    LOGOS_ASSERT_EQ(preview.at("feeErrorMessage"), json("the payer is short"));
+    LOGOS_ASSERT_EQ(f.module.liquidate(f.liquidation()).at("error"), json("dry_run_failed"));
     LOGOS_ASSERT(f.wallet().submissions.empty());
 }
 
@@ -308,6 +319,21 @@ LOGOS_TEST(what_the_programs_refuse_is_never_sent) {
     f.wallet().dry_run_reply = "";
     LOGOS_ASSERT_EQ(f.module.placeBid(f.bid()).at("error"), json("dry_run_failed"));
     LOGOS_ASSERT(f.wallet().submissions.empty());
+}
+
+LOGOS_TEST(a_payer_that_cannot_cover_the_fee_is_told_before_sending) {
+    Fixture f;
+    f.wallet().balance = "1999999";
+    auto refused = f.module.placeBid(f.bid());
+    LOGOS_ASSERT_EQ(refused.at("error"), json("refused"));
+    LOGOS_ASSERT_EQ(refused.at("refusals").at(0).at("code"), json("fee_payer_short"));
+    f.wallet().balance = "900000";
+    LOGOS_ASSERT_EQ(f.module.previewBid(f.bid()).at("accepted"), json(false));
+    LOGOS_ASSERT(f.wallet().submissions.empty());
+    for (const auto* enough : {"2000000", "10000000"}) {
+        f.wallet().balance = enough;
+        LOGOS_ASSERT_EQ(f.module.previewBid(f.bid()).at("accepted"), json(true));
+    }
 }
 
 LOGOS_TEST(a_bid_is_signed_by_its_holding_and_needs_a_minimum) {

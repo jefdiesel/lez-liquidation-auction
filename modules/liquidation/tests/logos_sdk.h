@@ -24,11 +24,15 @@ struct TestLezCore {
     std::string dry_run_reply;
     std::string reply;
     std::string sequencer;
+    std::string balance = "2000000";
     bool local_sequencer = false;
 
     std::string account_id_from_base58(const std::string& id) {
         const auto entry = base58_ids.find(id);
         return entry == base58_ids.end() ? std::string() : entry->second;
+    }
+    std::string get_balance(const std::string&, bool is_public, logos::CallError*) {
+        return is_public ? balance : "";
     }
     std::string getBlocks(const std::string&, const std::string&, logos::CallError*) {
         return local_sequencer ? "[]" : "";

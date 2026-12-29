@@ -35,7 +35,7 @@ A public account's state changes only in a transaction that declares the account
 
 What it can't see:
 
-- **Positions of private accounts.** Their debt is in the engine's sum, so it shows as `unlistedDebt`. The chain holds no owner or collateral for them, so there is nothing else to show.
+- **Positions of private accounts.** Their debt is in the engine's sum, so it shows as `unlistedDebt`. The module lists public accounts only.
 - **Positions last touched before the start block**, if it is set too late. Their debt shows as `unlistedDebt` too. The two can't be told apart, except by reading from an earlier block.
 - **Collateral without debt** that it did not find. It is not in the sum, and can't be liquidated.
 - **Auctions that it did not find** are not in any sum. An auction is declared by the liquidation that opens it, so a start block at or before the liquidation program's own deployment finds all of them.
@@ -64,7 +64,7 @@ An auction has `status` (`open`, `claimable`, `finished`), `collateralLeft`, `de
 
 ### Previews and refusals
 
-A preview has `accepted` and `refusals`, each a `code` and the program's own message. Without `feePayerId` it is the module's computation. With one, the wallet also runs the transaction on the deployed programs without sending it, and that result decides `accepted`. It adds `fee`: `expected`, `held` while the transaction runs, and the `maximum` it can cost. The module reads only prices stored by this repository's TWAP oracle program. With any other feed its own answer is `price_unavailable`, and only the wallet's run can tell. If the wallet can't run it, `feeError` is `dry_run_failed` and the module's own answer stands.
+A preview has `accepted` and `refusals`, each a `code` and the program's own message. Without `feePayerId` it is the module's computation. With one, the wallet also runs the transaction on the deployed programs without sending it, and that result decides `accepted`. It adds `fee`: `expected`, `held` while the transaction runs, and the `maximum` it can cost. The module reads only prices stored by this repository's TWAP oracle program. With any other feed its own answer is `price_unavailable`, and only the wallet's run can tell. If the wallet can't run it, `feeError` is `dry_run_failed`, `feeErrorMessage` has the wallet's words, and the module's own answer stands.
 
 | About | Codes |
 | --- | --- |
@@ -72,6 +72,7 @@ A preview has `accepted` and `refusals`, each a `code` and the program's own mes
 | This position | `position_not_found`, `position_healthy`, `invalid_reward_holding` |
 | A bid | `auction_over`, `nothing_offered`, `buys_nothing`, `below_minimum`, `insufficient_balance`, `invalid_bidder_holding`, `invalid_collateral_holding`, `invalid_change_holding` |
 | A claim | `auction_running`, `nothing_to_claim`, `invalid_collateral_holding` |
+| The fee | `fee_payer_short`: the payer has less than what is held |
 | Anything the module does not know | `refused_by_program`, with the program's message |
 
 ### Bids
@@ -90,7 +91,7 @@ Other errors: `config_missing`, `invalid_start_block`, `sequencer_unknown`, `seq
 
 ## Where the arithmetic comes from
 
-Fees, redemption price, collateral ratios, the discount, a bid's result and the opening price are the programs' own functions. Three things are private to the program binaries, so the module repeats them: the checks on the feed's price before it becomes an opening price, the order and conditions of the refusals, and the engine's last step that takes the collateral and clears the debt. `programs/integration_tests/tests/liquidation_ffi.rs` runs the module's plans on the real guests. It compares every amount with the state afterwards, and submits each refused transaction to see it refused, so a change on either side fails there.
+Fees, redemption price, collateral ratios, the discount, a bid's result and the opening price are the programs' own functions. Three things are private to the program binaries, so the module repeats them: the checks on the feed's price before it becomes an opening price, the order and conditions of the refusals, and the engine's last step that takes the collateral and clears the debt. `programs/integration_tests/tests/liquidation_ffi.rs` runs the module's plans on the real guests. It compares the amounts with the state afterwards, and submits the refused transactions to see them refused. The guests give those tests an exit code and not the reason, so a wrong reason for a right refusal would not show there.
 
 ## Test
 
