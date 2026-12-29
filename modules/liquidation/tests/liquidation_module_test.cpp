@@ -383,8 +383,48 @@ LOGOS_TEST(a_running_auction_has_nothing_to_claim) {
 
 LOGOS_TEST(an_answer_that_never_came_is_not_a_failure) {
     Fixture f;
-    f.wallet().reply = R"({"success":false,"error":"rejected"})";
-    LOGOS_ASSERT_EQ(f.module.placeBid(f.bid()).at("error"), json("wallet_submission_failed"));
-    f.wallet().reply = "";
-    LOGOS_ASSERT_EQ(f.module.placeBid(f.bid()).at("error"), json("submission_unknown"));
+    const auto answered = [&](const std::string& error) {
+        f.wallet().reply = json{{"success", false}, {"error", error}}.dump();
+        return f.module.placeBid(f.bid());
+    };
+    // Known to come before it was sent.
+    for (const auto* before : {"send_generic_public_transaction: invalid payer_account_id_hex",
+                               "wallet_ffi_resolve_public_account: invalid account_id_hex",
+                               "send_generic_public_transaction: wallet FFI error 11"}) {
+        const auto failed = answered(before);
+        LOGOS_ASSERT_EQ(failed.at("error"), json("wallet_submission_failed"));
+        LOGOS_ASSERT_EQ(failed.at("reason"), json(before));
+    }
+    // Network and others, or words nobody can place: the sequencer may have taken it.
+    for (const auto* after : {"wallet FFI error 8", "wallet FFI error 7", "wallet FFI error 99", "wallet FFI error 1234",
+                              "wallet FFI error ", "timed out", ""})
+        LOGOS_ASSERT_EQ(answered(after).at("error"), json("submission_unknown"));
+    for (const auto* garbled : {"", "{}", "[]", R"({"success":true})", R"({"success":"no"})"}) {
+        f.wallet().reply = garbled;
+        LOGOS_ASSERT_EQ(f.module.placeBid(f.bid()).at("error"), json("submission_unknown"));
+    }
+}
+
+LOGOS_TEST(a_refusal_at_submission_names_its_reason) {
+    Fixture f;
+    // The sequencer's own check of the payer, after the module's found enough.
+    f.wallet().reply = R"({"success":false,"error":"wallet FFI error 21"})";
+    auto refused = f.module.placeBid(f.bid());
+    LOGOS_ASSERT_EQ(refused.at("error"), json("refused"));
+    LOGOS_ASSERT_EQ(refused.at("refusals").at(0).at("code"), json("fee_payer_short"));
+    // The wallet's own last run fails: something changed since the first.
+    f.wallet().reply = R"({"success":false,"error":"wallet FFI error 26"})";
+    refused = f.module.placeBid(f.bid());
+    LOGOS_ASSERT_EQ(refused.at("error"), json("refused"));
+    LOGOS_ASSERT_EQ(refused.at("accepted"), json(false));
+    LOGOS_ASSERT_EQ(refused.at("refusals").at(0).at("code"), json("refused_by_program"));
+    LOGOS_ASSERT(!refused.contains("transactionId"));
+}
+
+LOGOS_TEST(a_payer_whose_balance_is_unread_sends_nothing) {
+    Fixture f;
+    f.wallet().balance = "";
+    LOGOS_ASSERT_EQ(f.module.previewBid(f.bid()).at("feeError"), json("fee_payer_unread"));
+    LOGOS_ASSERT_EQ(f.module.placeBid(f.bid()).at("error"), json("fee_payer_unread"));
+    LOGOS_ASSERT(f.wallet().submissions.empty());
 }

@@ -78,6 +78,39 @@ LogosMap guarded(Operation&& operation) noexcept {
     return publicError("backend_error");
 }
 
+json payerShort() {
+    return json::array(
+        {{{"code", "fee_payer_short"}, {"message", "the fee payer has less than the fee that is held, or the fee price rose"}}});
+}
+
+// What a submission came to that has no transaction id. Only an error known to come before the
+// transaction was sent says that it was not: a wallet can fail after the sequencer took it.
+std::string submissionError(const json& reply) {
+    const auto success = reply.find("success");
+    if (success == reply.end() || !success->is_boolean() || success->get<bool>())
+        return "submission_unknown";
+    static const std::string prefix = "wallet FFI error ";
+    const auto reason = jsonString(reply, "error");
+    const auto at = reason.find(prefix);
+    if (at == std::string::npos) {
+        // lez_core's own refusals come before it calls the wallet, and start with these. Any other
+        // words are nobody's proof.
+        const bool refused = reason.rfind("send_generic_public_transaction: ", 0) == 0
+            || reason.rfind("wallet_ffi_resolve_public_account: ", 0) == 0;
+        return refused ? "wallet_submission_failed" : "submission_unknown";
+    }
+    // FfiOperationError in LEZ v0.4.1. The sequencer's "Incorrect fee" arrives as 21. Storage,
+    // network, query, runtime, sync, serialization, response size and internal errors can come
+    // after it was accepted.
+    switch (std::atoi(reason.c_str() + at + prefix.size())) {
+    case 26: return "would_revert";
+    case 12: case 21: return "fee_payer_short";
+    case 1: case 2: case 3: case 4: case 5: case 6: case 10: case 11: case 13: case 15:
+    case 18: case 19: case 20: case 22: case 25: return "wallet_submission_failed";
+    default: return "submission_unknown";
+    }
+}
+
 json callFfi(char* (*operation)(const char*), const json& request) {
     const std::string payload = request.dump();
     const std::unique_ptr<char, decltype(&liquidation_free)> reply(operation(payload.c_str()),
@@ -231,11 +264,31 @@ LogosMap LiquidationModuleImpl::submit(Operation operation, const LogosMap& requ
         }
         const json reply = sendPlan(plan, payer, false);
         const auto hash = jsonString(reply, "tx_hash");
-        if (!reply.value("success", false) || !isHex64(hash)) {
-            // A wallet that answered did not send it. One that did not answer may have.
-            return publicError(reply.is_object() && reply.contains("success")
-                                   ? "wallet_submission_failed"
-                                   : "submission_unknown");
+        const auto success = reply.find("success");
+        if (success == reply.end() || !success->is_boolean() || !success->get<bool>() || !isHex64(hash)) {
+            const std::string error = submissionError(reply);
+            if (error == "would_revert") {
+                // The wallet ran it once more, saw it fail and didn't send it, but gives only a
+                // number. Another run names the reason.
+                addDryRun(checked, plan, payer);
+                if (checked.at("accepted").get<bool>())
+                    checked["refusals"] = json::array(
+                        {{{"code", "refused_by_program"}, {"message", "it failed when the wallet ran it"}}});
+                checked["accepted"] = false;
+                checked["status"] = "error";
+                checked["error"] = "refused";
+                return checked;
+            }
+            if (error == "fee_payer_short") {
+                checked["accepted"] = false;
+                checked["refusals"] = payerShort();
+                checked["status"] = "error";
+                checked["error"] = "refused";
+                return checked;
+            }
+            auto failure = publicError(error);
+            failure["reason"] = jsonString(reply, "error");
+            return failure;
         }
         checked["transactionId"] = hash;
         return publicOk(std::move(checked));
@@ -276,11 +329,17 @@ void LiquidationModuleImpl::addDryRun(LogosMap& preview, const LogosMap& plan,
     preview["fee"] = {{"expected", jsonString(report, "fee_at_head")},
                       {"held", jsonString(report, "reserve_at_head")},
                       {"maximum", jsonString(reply.value("fee", json()), "max_fee")}};
-    if (reason.empty() && payerIsShort(payer, jsonString(report, "reserve_at_head"))) {
-        preview["accepted"] = false;
-        preview["refusals"] = json::array(
-            {{{"code", "fee_payer_short"}, {"message", "the fee payer has less than the fee that is held"}}});
-        return;
+    if (reason.empty()) {
+        try {
+            if (payerIsShort(payer, jsonString(report, "reserve_at_head"))) {
+                preview["accepted"] = false;
+                preview["refusals"] = payerShort();
+                return;
+            }
+        } catch (const Failure& unread) {
+            preview["feeError"] = unread.what();
+            return;
+        }
     }
     if (reason.empty()) {
         preview["accepted"] = true;
@@ -292,14 +351,16 @@ void LiquidationModuleImpl::addDryRun(LogosMap& preview, const LogosMap& plan,
     preview["accepted"] = false;
 }
 
-// The wallet's run passes with a payer that can't cover what is held for the fee, and the sequencer
-// then drops the transaction without a trace.
+// An empty balance is lez_core's answer for an account it couldn't read; one without any has "0".
+// The wallet's run passes with a payer that can't cover what is held for the fee. The sequencer
+// refuses that transaction when it is submitted, but only the click would tell; this tells before.
+// If the fee rises after it was accepted, a block can still drop it without a trace.
 bool LiquidationModuleImpl::payerIsShort(const std::string& payer, const std::string& held) {
     logos::CallError call_error;
     const auto balance = modules().lez_core.get_balance(payer, true, &call_error);
     if (!call_error.ok() || balance.empty()
         || balance.find_first_not_of("0123456789") != std::string::npos)
-        return false;
+        throw Failure("fee_payer_unread");
     // Decimal strings without leading zeros: the longer one is the larger.
     return balance.size() != held.size() ? balance.size() < held.size() : balance < held;
 }
