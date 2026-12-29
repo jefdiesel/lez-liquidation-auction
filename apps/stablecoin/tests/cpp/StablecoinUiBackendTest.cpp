@@ -23,6 +23,9 @@
 extern QString walletSequencerAddress;
 extern int walletAccountsCreated;
 extern bool walletBalancesUnread;
+extern bool walletPayerUnread;
+extern bool walletMeFunded;
+extern bool walletMeRich;
 
 namespace {
 
@@ -136,7 +139,7 @@ private slots:
         logos = std::make_unique<LogosModules>();
         walletSequencerAddress = QStringLiteral("http://127.0.0.1:1");
         walletAccountsCreated = 0;
-        walletBalancesUnread = false;
+        walletBalancesUnread = walletPayerUnread = walletMeFunded = walletMeRich = false;
         chain().positions[ME] = { 300, 100 };
         chain().nonces = { { ME, 7 }, { QStringLiteral("payer"), 3 } };
     }
@@ -758,7 +761,7 @@ private slots:
     void aMintAfterItsAccountIsCheckedAgain()
     {
         chain().includeAtOnce = false;
-        logos->token_module.hasStablecoin = false;
+        chain().hasStablecoin = false;
         App app(*logos);
         QVariantMap request = app.question("mint", 0, 50);
         request.remove(QStringLiteral("userStablecoinHoldingId"));
@@ -783,7 +786,7 @@ private slots:
     void withUnreadTokenAccountsAMintMakesNoSecondOne()
     {
         QFETCH(QString, operation);
-        logos->token_module.readable = false;
+        chain().holdingsUnread = true;
         App app(*logos);
         const auto start = [&] {
             const bool opening = operation == QStringLiteral("open");
@@ -799,12 +802,12 @@ private slots:
         QTest::qWait(50);
         QCOMPARE(chain().accepted.size(), 0);
         // It looks again by itself, and finds the account.
-        logos->token_module.readable = true;
+        chain().holdingsUnread = false;
         QCOMPARE(start(), QStringLiteral("holding_found"));
         QCOMPARE(app.backend->stablecoinHoldings().size(), 1);
         QCOMPARE(chain().accepted.size(), 0);
         // Really none: then one is made.
-        logos->token_module.hasStablecoin = false;
+        chain().hasStablecoin = false;
         QCOMPARE(start(), QString());
         QTRY_COMPARE_WITH_TIMEOUT(app.state(), QStringLiteral("done"), 9000);
         QCOMPARE(chain().accepted.at(chain().accepted.size() - 2).step, QStringLiteral("holding"));
@@ -953,15 +956,15 @@ private slots:
     // Finding 8.
     void holdingsThatCannotBeReadAreNotAnEmptyWallet()
     {
-        logos->token_module.readable = false;
+        chain().holdingsUnread = true;
         App app(*logos);
         QVERIFY(!app.backend->property("holdingsError").toString().isEmpty());
-        logos->token_module.readable = true;
+        chain().holdingsUnread = false;
         app.backend->refreshProtocol();
         QCOMPARE(app.backend->property("holdingsError").toString(), QString());
         QCOMPARE(app.backend->stablecoinHoldings().size(), 1);
         // One bad read later keeps what is known.
-        logos->token_module.readable = false;
+        chain().holdingsUnread = true;
         app.backend->refreshProtocol();
         QCOMPARE(app.backend->stablecoinHoldings().size(), 1);
         QVERIFY(!app.backend->property("holdingsError").toString().isEmpty());
@@ -978,27 +981,27 @@ private slots:
         QCOMPARE(app.backend->stablecoinHoldings().size(), 1);
     }
 
-    // Seen live after an outage: the token module lists no accounts and calls that fine.
+    // Seen live after an outage: the list was empty and called complete.
     void anOutageIsNotAnEmptyWallet()
     {
         App app(*logos);
         chain().sequencerDown = true;
-        logos->token_module.emptyLists = 99;
+        chain().unreadHoldings = 99;
         app.backend->refreshProtocol();
         QCOMPARE(app.backend->stablecoinHoldings().size(), 1);
         QCOMPARE(app.backend->collateralHoldings().size(), 1);
         QVERIFY(!app.backend->property("holdingsError").toString().isEmpty());
         chain().sequencerDown = false;
-        logos->token_module.emptyLists = 0;
+        chain().unreadHoldings = 0;
         app.backend->refreshProtocol();
         QCOMPARE(app.backend->property("holdingsError").toString(), QString());
-        // Down for that one list only: it asks once more.
-        logos->token_module.emptyLists = 1;
+        // Down for that one list only.
+        chain().unreadHoldings = 1;
         app.backend->refreshProtocol();
         QCOMPARE(app.backend->stablecoinHoldings().size(), 1);
-        QCOMPARE(app.backend->property("holdingsError").toString(), QString());
+        QVERIFY(!app.backend->property("holdingsError").toString().isEmpty());
         // Really gone, as on a network that was reset.
-        logos->token_module.hasStablecoin = false;
+        chain().hasStablecoin = false;
         app.backend->refreshProtocol();
         QCOMPARE(app.backend->stablecoinHoldings().size(), 0);
         QCOMPARE(app.backend->property("holdingsError").toString(), QString());
@@ -1009,10 +1012,10 @@ private slots:
     {
         App app(*logos);
         chain().protocolDown = true;
-        logos->token_module.emptyLists = 99;
-        const int before = chain().nonceQuestions;
+        chain().unreadHoldings = 99;
+        const int before = chain().holdingQuestions;
         app.backend->refreshProtocol();
-        QCOMPARE(chain().nonceQuestions, before);
+        QCOMPARE(chain().holdingQuestions, before);
         QCOMPARE(app.backend->stablecoinHoldings().size(), 1);
         QVERIFY(!app.backend->property("holdingsError").toString().isEmpty());
     }
@@ -1020,16 +1023,201 @@ private slots:
     // The same when the app starts during it: no second account for the stablecoin.
     void aMintAfterAnOutageMakesNoSecondAccount()
     {
-        logos->token_module.emptyLists = 1;
+        chain().unreadHoldings = 1;
         App app(*logos);
         QVariantMap request = app.question("mint", 0, 50);
         request.remove(QStringLiteral("userStablecoinHoldingId"));
         request[QStringLiteral("shown")]
             = app.backend->previewOperation(request).value(QStringLiteral("preview")).toMap();
-        logos->token_module.emptyLists = 1;
         QCOMPARE(app.start(request), QStringLiteral("holding_found"));
         QTest::qWait(50);
         QCOMPARE(chain().accepted.size(), 0);
+    }
+
+    // Fifth review, 3: the connection comes and goes, so the reads of the token accounts fail
+    // and everything around them works.
+    void aFlappingConnectionMakesNoSecondAccount()
+    {
+        chain().unreadHoldings = 99;
+        App app(*logos);
+        QVariantMap request = app.question("mint", 0, 50);
+        request.remove(QStringLiteral("userStablecoinHoldingId"));
+        request[QStringLiteral("shown")]
+            = app.backend->previewOperation(request).value(QStringLiteral("preview")).toMap();
+        for (int press = 0; press < 3; ++press)
+            QCOMPARE(app.start(request), QStringLiteral("holdings_unread"));
+        QTest::qWait(300);
+        QCOMPARE(chain().accepted.size(), 0);
+        chain().unreadHoldings = 0;
+        QCOMPARE(app.start(request), QStringLiteral("holding_found"));
+    }
+
+    // Fifth review, 4: the timer's refresh is on its way when the transaction lands, and comes
+    // back after the one that follows it.
+    void anOlderRefreshDoesNotReplaceANewerOne()
+    {
+        chain().includeAtOnce = false;
+        App app(*logos);
+        QCOMPARE(app.start(app.agreed("mint", 0, 50)), QString());
+        QTRY_VERIFY(app.backend->flow().value(QStringLiteral("canStopWaiting")).toBool());
+        chain().duringPositions = [&] {
+            chain().includePending();
+            QTRY_COMPARE(app.state(), QStringLiteral("done"));
+        };
+        app.backend->refreshProtocol();
+        QCOMPARE(app.state(), QStringLiteral("done"));
+        const QVariantMap standing = app.backend->property("positions").toList().value(0).toMap()
+                                         .value(QStringLiteral("standing")).toMap();
+        QCOMPARE(standing.value(QStringLiteral("normalizedDebtAmount")).toString(), QStringLiteral("150"));
+        QCOMPARE(app.backend->behindOwnerId(), QString());
+        QVERIFY(app.backend->positionsLoaded());
+        // The same for the token accounts.
+        chain().duringHoldings = [&] {
+            chain().hasStablecoin = false;
+            app.backend->refreshProtocol();
+        };
+        app.backend->refreshProtocol();
+        QCOMPARE(app.backend->stablecoinHoldings().size(), 0);
+    }
+
+    // Fifth review, 8: the shared wallet picks another payer when a balance wasn't read.
+    void anUnreadPayerIsNotReplaced_data()
+    {
+        QTest::addColumn<bool>("chosen");
+        QTest::newRow("chosen by the user") << true;
+        QTest::newRow("shown so far") << false;
+    }
+    void anUnreadPayerIsNotReplaced()
+    {
+        QFETCH(bool, chosen);
+        walletMeFunded = true;
+        App app(*logos);
+        QCOMPARE(app.backend->feePayerId(), QStringLiteral("payer"));
+        if (chosen)
+            QVERIFY(app.backend->setFeePayer(QStringLiteral("payer")));
+        walletPayerUnread = true;
+        app.backend->refreshBalances();
+        QCOMPARE(app.backend->feePayerId(), QStringLiteral("payer"));
+        QCOMPARE(app.start(app.agreed("deposit", 10, 0)), QStringLiteral("fee_payer_unread"));
+        QCOMPARE(app.backend->estimateFee(app.question("deposit", 10, 0)).value(QStringLiteral("error")).toString(),
+                 QStringLiteral("fee_payer_unread"));
+        // Read again: it pays as before.
+        walletPayerUnread = false;
+        app.backend->refreshBalances();
+        QCOMPARE(app.start(app.agreed("deposit", 10, 0)), QString());
+        QTRY_COMPARE(app.state(), QStringLiteral("done"));
+        QCOMPARE(chain().nonces.value(QStringLiteral("payer")), 4);
+        // The user can still say that another one pays.
+        walletPayerUnread = true;
+        app.backend->refreshBalances();
+        QVERIFY(app.backend->setFeePayer(ME));
+        QCOMPARE(app.backend->feePayerId(), ME);
+        QCOMPARE(app.start(app.agreed("deposit", 10, 0)), QString());
+        QTRY_COMPARE(app.state(), QStringLiteral("done"));
+    }
+
+    // Sixth review, 3: the balances are read while the app checks what the user pressed.
+    void thePayerIsTheOneShownAtTheClick_data()
+    {
+        QTest::addColumn<bool>("unread");
+        QTest::addColumn<QString>("says");
+        QTest::newRow("its balance can't be read any more") << true << QStringLiteral("fee_payer_unread");
+        QTest::newRow("another account has more now") << false << QStringLiteral("fee_payer_changed");
+    }
+    void thePayerIsTheOneShownAtTheClick()
+    {
+        QFETCH(bool, unread);
+        QFETCH(QString, says);
+        App app(*logos);
+        QCOMPARE(app.backend->feePayerId(), QStringLiteral("payer"));
+        const QVariantMap request = app.agreed("deposit", 10, 0);
+        chain().onPreview = [&] {
+            (unread ? walletPayerUnread : walletMeRich) = true;
+            app.backend->refreshBalances();
+            chain().onPreview = nullptr;
+            return logos->stablecoin_module.previewOperation(request);
+        };
+        QCOMPARE(app.start(request), says);
+        QTest::qWait(50);
+        QCOMPARE(chain().accepted.size(), 0);
+        QVERIFY(notes().isEmpty());
+        // Shown and agreed to.
+        walletPayerUnread = false;
+        app.backend->refreshBalances();
+        QCOMPARE(app.backend->feePayerId(), unread ? QStringLiteral("payer") : ME);
+        QCOMPARE(app.start(app.agreed("deposit", 10, 0)), QString());
+        QTRY_COMPARE(app.state(), QStringLiteral("done"));
+    }
+
+    // Sixth review, 4: an account that can never be read, beside those the app needs.
+    void anUnreadAccountDoesNotBlockTheOthers_data()
+    {
+        QTest::addColumn<QString>("operation");
+        for (const char* operation : { "deposit", "withdraw", "repay", "mint", "close" })
+            QTest::newRow(operation) << QString::fromLatin1(operation);
+    }
+    void anUnreadAccountDoesNotBlockTheOthers()
+    {
+        QFETCH(QString, operation);
+        chain().unreadTokenAccounts = { QStringLiteral("broken") };
+        App app(*logos);
+        QCOMPARE(app.backend->property("holdingsError").toString(), QStringLiteral("holdings_incomplete"));
+        QCOMPARE(app.backend->collateralHoldings().size(), 1);
+        QCOMPARE(app.backend->stablecoinHoldings().size(), 1);
+        const bool collateral = operation == QStringLiteral("deposit") || operation == QStringLiteral("withdraw");
+        QCOMPARE(app.start(operation == QStringLiteral("close") ? app.agreedClose(100)
+                     : app.agreed(operation.toLatin1().constData(), collateral ? 10 : 0, collateral ? 0 : 10)), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(app.state(), QStringLiteral("done"), 9000);
+        for (const FakeChain::Sent& sent : chain().accepted)
+            QVERIFY(sent.step != QStringLiteral("holding"));
+    }
+
+    // The same account can be the one for the stablecoin: then none is made.
+    void anIncompleteListMakesNoSecondAccount()
+    {
+        chain().hasStablecoin = false;
+        chain().unreadTokenAccounts = { QStringLiteral("broken") };
+        App app(*logos);
+        QVariantMap request = app.question("mint", 0, 50);
+        request.remove(QStringLiteral("userStablecoinHoldingId"));
+        request[QStringLiteral("shown")]
+            = app.backend->previewOperation(request).value(QStringLiteral("preview")).toMap();
+        QCOMPARE(app.start(request), QStringLiteral("holdings_unread"));
+        QTest::qWait(50);
+        QCOMPARE(chain().accepted.size(), 0);
+        // One that was read is used, whatever else is missing.
+        chain().hasStablecoin = true;
+        QCOMPARE(app.start(request), QStringLiteral("holding_found"));
+        // It can't be read now, and is still there. An account that can be read goes first.
+        chain().unreadTokenAccounts = { QStringLiteral("stableHolding"), QStringLiteral("collateralHolding") };
+        app.backend->refreshProtocol();
+        QCOMPARE(app.backend->stablecoinHoldings().size(), 1);
+        QCOMPARE(app.backend->collateralHoldings().size(), 1);
+        // Complete, and without it: it is gone.
+        chain().hasStablecoin = false;
+        chain().unreadTokenAccounts.clear();
+        app.backend->refreshProtocol();
+        QCOMPARE(app.backend->stablecoinHoldings().size(), 0);
+        QCOMPARE(app.backend->property("holdingsError").toString(), QString());
+    }
+
+    // Sixth review, 5: the receipt is there, and the reads are still from before the opening.
+    void aPositionThatIsNotShownYetIsNotCalledGone()
+    {
+        chain().positions.remove(ME);
+        App app(*logos);
+        const QVariantMap request = app.agreed("open", 300, 100);
+        chain().freezeReads();
+        QCOMPARE(app.start(request), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(app.state(), QStringLiteral("failed"), 9000);
+        QCOMPARE(app.error(), QStringLiteral("position_unseen"));
+        QCOMPARE(chain().accepted.size(), 1);
+        QVERIFY(notes().isEmpty());
+        chain().readsAreOld = false;
+        app.backend->refreshProtocol();
+        QCOMPARE(app.start(app.agreed("mint", 0, 100)), QString());
+        QTRY_COMPARE(app.state(), QStringLiteral("done"));
+        QCOMPARE(chain().positions[ME].debt, 100);
     }
 
     // Finding 14.

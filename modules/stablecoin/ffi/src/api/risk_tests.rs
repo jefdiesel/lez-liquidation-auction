@@ -2,10 +2,15 @@
 //! own answer at the value and one past it.
 
 use alloy_primitives::U512;
+use lee_core::account::Actor;
 use serde_json::{json, Value};
 use stablecoin_core::{
-    math::MAXIMUM_COMPOUNDING_WINDOW_MILLISECONDS as WINDOW, Engine, Position, StablecoinState,
-    FIXED_POINT_ONE as ONE,
+    bound_redemption_price,
+    math::{
+        compute_current_accumulated_rate, compute_current_redemption_price_wide,
+        MAXIMUM_COMPOUNDING_WINDOW_MILLISECONDS as WINDOW,
+    },
+    Engine, Position, StablecoinState, FIXED_POINT_ONE as ONE,
 };
 use twap_oracle_core::{OraclePrice, OracleState};
 
@@ -16,7 +21,6 @@ use super::{
     *,
 };
 use crate::{account::account_id_hex, AccountRead};
-use lee_core::account::Actor;
 
 const NOW: u64 = 1_000;
 const DAY: u64 = 86_400_000;
@@ -491,6 +495,7 @@ fn preview_request(
         },
         engine: engine_read(e),
         clock: clock(NOW),
+        device_time: None,
         warning_margin: None,
         allowance_milliseconds: None,
         shown: None,
@@ -664,6 +669,7 @@ fn overview(e: Engine, h: Holdings) -> Value {
         position: position(h),
         engine: engine_read(e),
         clock: clock(NOW),
+        device_time: None,
         warning_margin: None,
         allowance_milliseconds: None,
     })
@@ -823,6 +829,7 @@ fn closing_stops_when_it_is_not_what_the_user_agreed_to() {
             position: position(h),
             engine: engine_read(e.clone()),
             clock: clock(NOW),
+            device_time: None,
             allowance_milliseconds: None,
             expected_step: Some(step.into()),
             maximum_burn: burn.map(|burn| json!(burn.to_string())),
@@ -953,6 +960,7 @@ fn a_closing_authorises_what_lasts_until_its_block() {
                 position: position(h),
                 engine: engine_read(e.clone()),
                 clock: clock(NOW + later),
+                device_time: None,
                 allowance_milliseconds: None,
                 expected_step: Some("repay".into()),
                 maximum_burn: Some(json!(agreed.to_string())),
@@ -1186,7 +1194,15 @@ fn an_offer_holds_when_the_fee_or_the_price_stops_meanwhile() {
                     assert!(mint > 0 && withdraw > 0);
                     let most = |at| maximum_withdrawal(&e, h, at).unwrap().amount;
                     inside += u32::from(withdraw < most(AT).min(most(UNTIL)));
+                    // Tight: some state and moment allows just that much. Somebody else can
+                    // start again what stopped.
                     let mut tight = false;
+                    let states = [
+                        e.clone(),
+                        updated(&e, AT, true, false),
+                        updated(&e, AT, false, true),
+                        updated(&e, AT, true, true),
+                    ];
                     let moments = (AT..=UNTIL)
                         .step_by(10_000)
                         .chain([AT + fee_left, AT + price_left]);
@@ -1202,7 +1218,9 @@ fn an_offer_holds_when_the_fee_or_the_price_stops_meanwhile() {
                                 at - AT
                             );
                         }
-                        tight |= most(at) == withdraw;
+                        tight |= states
+                            .iter()
+                            .any(|e| maximum_withdrawal(e, h, at).unwrap().amount == withdraw);
                     }
                     assert!(tight, "{withdraw} is lower than it must be");
                 }
@@ -1228,4 +1246,295 @@ fn a_preview_sees_a_stop_inside_its_look_ahead() {
     let p = operation_preview(request).unwrap();
     assert_eq!(p["allowed"], true);
     assert_eq!(p["violationLater"], "position_undercollateralized");
+}
+
+/// The engine after somebody else's transaction at `at`, by the program's own arithmetic.
+fn updated(e: &Engine, at: u64, fee: bool, price: bool) -> Engine {
+    let mut after = e.clone();
+    if fee {
+        after.fee.accumulated_rate_at_last_accrual = compute_current_accumulated_rate(
+            e.fee.accumulated_rate_at_last_accrual,
+            e.parameters.stability_fee_per_millisecond,
+            e.fee.last_accrued_at,
+            at,
+        );
+        after.fee.last_accrued_at = at;
+    }
+    if price {
+        after.redemption.redemption_price_at_last_update =
+            bound_redemption_price(compute_current_redemption_price_wide(
+                e.redemption.redemption_price_at_last_update,
+                e.redemption.redemption_rate_per_millisecond,
+                e.redemption.last_updated_at,
+                at,
+            ));
+        after.redemption.last_updated_at = at;
+    }
+    after
+}
+
+/// Fifth review, 1: the fee or the price has stopped, or stops soon, and anybody starts it
+/// again between the click and the block.
+#[test]
+fn an_offer_holds_when_somebody_starts_the_fee_or_the_price_again() {
+    let minute = 60_000;
+    // How long before the snapshot the seven days were over; negative: not yet.
+    for stopped_for in [DAY as i64, 0, -(minute as i64), -10 * minute as i64] {
+        for (fee, price) in [(true, false), (false, true), (true, true)] {
+            for rate in [ONE + 1_500_000_000_000_000, ONE - 1_500_000_000_000_000] {
+                let now = NOW + 30 * DAY;
+                let last =
+                    u64::try_from(i64::try_from(now - WINDOW).unwrap() - stopped_for).unwrap();
+                let (mut e, h) = loan();
+                e.redemption.redemption_rate_per_millisecond = rate;
+                e.fee.last_accrued_at = if fee { last } else { now };
+                e.redemption.last_updated_at = if price { last } else { now };
+                let o = position_overview(PositionOverviewRequest {
+                    stablecoin_program_id: account_id_hex(PROGRAM),
+                    owner_id: account_id_hex(id(7)),
+                    position: position(h),
+                    engine: engine_read(e.clone()),
+                    clock: clock(now),
+                    device_time: None,
+                    warning_margin: None,
+                    allowance_milliseconds: None,
+                })
+                .unwrap();
+                let withdraw = offered(&o["withdraw"]["suggested"]);
+                let mint = offered(&o["mint"]["suggested"]);
+                let repay = offered(&o["repay"]["fullWithAllowance"]);
+                for poked_after in [0, 1_000, minute, 12 * minute, 29 * minute] {
+                    let after = updated(&e, now + poked_after, fee, price);
+                    for later in (0..=30).map(|m| m * minute).filter(|l| *l >= poked_after) {
+                        for operation in [
+                            Operation::Withdraw { amount: withdraw },
+                            Operation::Mint { amount: mint },
+                            Operation::Repay { maximum: repay },
+                        ] {
+                            assert_eq!(
+                                violation(&after, h, operation, now + later),
+                                None,
+                                "{operation:?} stopped {stopped_for} rate {rate} poke {poked_after} at {later}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The same for an amount that was typed: a preview fifteen minutes ahead refuses what a
+/// restarted fee would break, and closing authorises what clears the debt then.
+#[test]
+fn a_preview_sees_that_a_stopped_fee_can_start_again() {
+    let (mut e, h) = loan();
+    let now = NOW + 30 * DAY;
+    e.fee.last_accrued_at = now - WINDOW - DAY;
+    e.redemption.last_updated_at = now;
+    let most = maximum_withdrawal(&e, h, now).unwrap().amount;
+    let at = |operation: &str, amounts| {
+        let mut request = preview_request(e.clone(), h, operation, amounts);
+        request.clock = clock(now);
+        operation_preview(request).unwrap()
+    };
+    let p = at("withdraw", (most, 0));
+    assert_eq!(
+        (&p["allowed"], &p["violationLater"]),
+        (&json!(true), &json!("position_undercollateralized"))
+    );
+    let cost = payoff(&e, h, now).unwrap().unwrap();
+    let p = at("repay", (0, cost));
+    assert_eq!(p["violationLater"], "debt_below_minimum");
+    let restarted = updated(&e, now, true, false);
+    let ClosingStep::Repay { maximum } = closing_step(&e, h, now, OFFER).unwrap() else {
+        panic!("there is debt")
+    };
+    assert_eq!(Some(maximum), payoff(&restarted, h, now + OFFER).unwrap());
+    assert!(maximum > cost);
+}
+
+/// Sixth review, 1: no block for a while, so the chain's clock stands still. The device's
+/// goes on, and the block that ends the pause has its time.
+#[test]
+fn a_pause_of_the_network_does_not_stop_the_time() {
+    let minute = 60_000;
+    let (mut e, h) = loan();
+    let block = NOW + 30 * DAY;
+    e.fee.last_accrued_at = block;
+    e.redemption.last_updated_at = block;
+    let asked = |operation: &str, amounts, device: u64| {
+        let mut request = preview_request(e.clone(), h, operation, amounts);
+        request.clock = clock(block);
+        request.device_time = Some(json!(device.to_string()));
+        operation_preview(request).unwrap()
+    };
+    let listed = |device: u64| {
+        position_overview(PositionOverviewRequest {
+            stablecoin_program_id: account_id_hex(PROGRAM),
+            owner_id: account_id_hex(id(7)),
+            position: position(h),
+            engine: engine_read(e.clone()),
+            clock: clock(block),
+            device_time: Some(json!(device.to_string())),
+            warning_margin: None,
+            allowance_milliseconds: None,
+        })
+        .unwrap()
+    };
+    // An amount a little above the named limit: good until sixteen minutes after the block.
+    let most = |at| maximum_withdrawal(&e, h, at).unwrap().amount;
+    let typed = most(block + 16 * minute);
+    let offered_then = offered(&listed(block)["withdraw"]["suggested"]);
+    assert!(typed > offered_then);
+    let late = "position_undercollateralized";
+    for (amount, sent, refused) in [
+        (typed, 0, false),
+        (typed, 12, true),
+        (offered_then, 0, false),
+        (offered_then, 15, false),
+        (offered_then, 29, true),
+    ] {
+        let p = asked("withdraw", (amount, 0), block + sent * minute);
+        assert_eq!(p["allowed"], true);
+        assert_eq!(
+            p["violationLater"],
+            if refused { json!(late) } else { Value::Null },
+            "sent {sent} minutes after the block"
+        );
+        // What it lets through holds for fifteen minutes from there.
+        assert!(refused || amount <= most(block + (sent + 15) * minute));
+    }
+    // What is offered during the pause counts from then as well.
+    let during = listed(block + 29 * minute);
+    let repay = offered(&during["repay"]["fullWithAllowance"]);
+    assert_eq!(Some(repay), payoff(&e, h, block + 59 * minute).unwrap());
+    let closing = next_closing_step(ClosingStepRequest {
+        stablecoin_program_id: account_id_hex(PROGRAM),
+        owner_id: account_id_hex(id(7)),
+        position: position(h),
+        engine: engine_read(e.clone()),
+        clock: clock(block),
+        device_time: Some(json!((block + 29 * minute).to_string())),
+        allowance_milliseconds: None,
+        expected_step: None,
+        maximum_burn: None,
+    })
+    .unwrap();
+    assert_eq!(offered(&closing["amount"]), repay);
+    for operation in ["withdraw", "mint"] {
+        let amount = offered(&during[operation]["suggested"]);
+        let amounts = if operation == "mint" {
+            (0, amount)
+        } else {
+            (amount, 0)
+        };
+        let p = asked(operation, amounts, block + 44 * minute);
+        assert_eq!(p["violationLater"], Value::Null, "{operation}");
+        // A mint's limit is a little stricter than it has to be, so that one holds longer.
+        let past = asked(operation, amounts, block + 46 * minute);
+        assert!(operation == "mint" || past["violationLater"] == late);
+    }
+}
+
+/// The device's clock is the user's, and can be wrong.
+#[test]
+fn a_wrong_device_clock_blocks_nobody() {
+    let (mut e, h) = loan();
+    let block = NOW + 30 * DAY;
+    e.fee.last_accrued_at = block;
+    e.redemption.last_updated_at = block;
+    let listed = |device: Option<u64>| {
+        position_overview(PositionOverviewRequest {
+            stablecoin_program_id: account_id_hex(PROGRAM),
+            owner_id: account_id_hex(id(7)),
+            position: position(h),
+            engine: engine_read(e.clone()),
+            clock: clock(block),
+            device_time: device.map(|device| json!(device.to_string())),
+            warning_margin: None,
+            allowance_milliseconds: None,
+        })
+        .unwrap()
+    };
+    // Behind the last block: that one counts.
+    assert_eq!(listed(Some(0)), listed(None));
+    assert_eq!(listed(Some(block - 1)), listed(None));
+    // Ahead, by a day or by the age of the universe: a day.
+    assert_eq!(listed(Some(u64::MAX)), listed(Some(block + DAY)));
+    let ahead = listed(Some(u64::MAX));
+    for operation in ["withdraw", "mint"] {
+        let of = |o: &Value| offered(&o[operation]["suggested"]);
+        let (less, usual) = (of(&ahead), of(&listed(None)));
+        // A day of a fee of 4.8% a year takes about a seven thousandth of the debt.
+        assert!(less < usual && less > usual - usual / 1_000, "{operation}");
+        let amounts = if operation == "mint" {
+            (0, less)
+        } else {
+            (less, 0)
+        };
+        let mut request = preview_request(e.clone(), h, operation, amounts);
+        request.clock = clock(block);
+        request.device_time = Some(json!(u64::MAX.to_string()));
+        let p = operation_preview(request).unwrap();
+        assert_eq!(
+            (&p["allowed"], &p["violationLater"]),
+            (&json!(true), &Value::Null)
+        );
+    }
+    // A full repayment needs a day of the fee more than the debt. Without that, part of it goes.
+    let repaying = |amount: u128, balance: u128| {
+        let mut request = preview_request(e.clone(), h, "repay", (0, amount));
+        request.clock = clock(block);
+        request.device_time = Some(json!(u64::MAX.to_string()));
+        request.user_stablecoin_holding_id = Some(account_id_hex(id(8)));
+        request.user_stablecoin_holding = Some(read(
+            Actor::new(id(8), TOKEN),
+            token_core::TokenState::Holding(token_core::TokenHolding {
+                definition_id: e.parameters.stablecoin_definition_id,
+                balance,
+            })
+            .encode(),
+        ));
+        let p = operation_preview(request).unwrap();
+        p["allowed"] == true && p["violationLater"].is_null()
+    };
+    let debt = offered(&ahead["repay"]["full"]);
+    let all = offered(&ahead["repay"]["fullWithAllowance"]);
+    assert!(all > debt && all < debt + debt / 1_000);
+    assert!(repaying(all, all));
+    assert!(!repaying(all, debt));
+    assert!(repaying(debt / 2, debt));
+}
+
+/// Sixth review, 4: an account that can't be read is named, and hides no other.
+#[test]
+fn token_holdings_names_what_it_could_not_read() {
+    let e = protocol(ONE * 3 / 2, FEE, ONE);
+    let holding = |account: u8, definition, balance| {
+        read(
+            Actor::new(id(account), TOKEN),
+            token_core::TokenState::Holding(token_core::TokenHolding {
+                definition_id: definition,
+                balance,
+            })
+            .encode(),
+        )
+    };
+    let mut lost = holding(21, e.parameters.stablecoin_definition_id, 5);
+    lost.status = "backend_error".into();
+    lost.account = None;
+    let listed = token_holdings(TokenHoldingsRequest {
+        stablecoin_program_id: account_id_hex(PROGRAM),
+        engine: engine_read(e.clone()),
+        accounts: vec![
+            lost,
+            holding(22, e.parameters.collateral_definition_id, 7),
+            holding(23, e.parameters.stablecoin_definition_id, 9),
+        ],
+    })
+    .unwrap();
+    assert_eq!(listed["collateral"][0]["balance"], "7");
+    assert_eq!(listed["stablecoin"][0]["balance"], "9");
+    assert_eq!(listed["unreadAccounts"], json!([id(21).to_string()]));
 }

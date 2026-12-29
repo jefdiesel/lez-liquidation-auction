@@ -11,6 +11,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -38,6 +39,15 @@ constexpr int SEND_TIMEOUT_MILLISECONDS = 120000;
 // A submission whose reads took longer than this is not sent. Its caller may have given
 // up on it, and must not learn later that it went out after all.
 constexpr std::chrono::seconds READ_DEADLINE{60};
+// The list of token accounts names what it couldn't read by then, and doesn't try the rest:
+// its caller waits 20 seconds.
+constexpr std::chrono::seconds HOLDINGS_DEADLINE{10};
+
+// The chain's clock stands still while the network pauses.
+std::string deviceTime() {
+    return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+}
 
 bool stablecoinDebug() {
     static const bool enabled = std::getenv("STABLECOIN_DEBUG") != nullptr;
@@ -413,6 +423,7 @@ LogosMap StablecoinModuleImpl::invoke(Operation op, const LogosMap& input,
             }
             case Read::Clock:
                 read("clock", info.at("clockIdHex"));
+                request["deviceTime"] = deviceTime();
                 break;
             case Read::OptionalHoldings:
                 // A preview checks a balance only when the caller names the holding.
@@ -695,6 +706,7 @@ LogosMap StablecoinModuleImpl::positions(const LogosMap& request) {
         // One engine and one clock for the whole list, so the rows are comparable.
         query["engine"] = readPublicAccount(info.at("engineIdHex"));
         query["clock"] = readPublicAccount(info.at("clockIdHex"));
+        query["deviceTime"] = deviceTime();
         if (query["engine"].at("status") != "ok" || query["clock"].at("status") != "ok")
             return publicError("account_read_failed");
         json found = json::array();
@@ -730,6 +742,45 @@ LogosMap StablecoinModuleImpl::positions(const LogosMap& request) {
         result["positions"] = std::move(found);
         result["unreadAccounts"] = std::move(unread);
         result["accountNonces"] = std::move(nonces);
+        return result;
+    });
+}
+
+LogosMap StablecoinModuleImpl::tokenHoldings() {
+    return guarded([&]() -> LogosMap {
+        std::string error;
+        const json info = stablecoinProgramInfo(error);
+        if (!info.is_object()) return publicError(error);
+        logos::CallError call_error;
+        const json accounts = modules().lez_core.list_accounts(&call_error);
+        if (!call_error.ok() || !accounts.is_array()) return publicError("backend_error");
+        json query = {{"stablecoinProgramId", info.at("programIdHex")},
+                      {"engine", readPublicAccount(info.at("engineIdHex"))},
+                      {"accounts", json::array()}};
+        if (query["engine"].at("status") != "ok") return publicError("account_read_failed");
+        json unread = json::array();
+        std::set<std::string> seen;
+        const auto started = std::chrono::steady_clock::now();
+        for (const auto& account : accounts) {
+            if (!account.is_object() || account.value("is_public", false) != true) continue;
+            const auto id = normalizeAccountId(jsonString(account, "account_id"));
+            if (id.empty()) {
+                unread.push_back(jsonString(account, "account_id"));
+                continue;
+            }
+            if (!seen.insert(id).second) continue;
+            // Each read can take long to fail, and the caller waits for all of them.
+            const bool late = std::chrono::steady_clock::now() - started > HOLDINGS_DEADLINE;
+            query["accounts"].push_back(late ? json{{"id", id}, {"status", "backend_error"}}
+                                             : readPublicAccount(id));
+        }
+        const auto held = callStablecoin(stablecoin_token_holdings, query);
+        if (!held.ok) return publicError(held.error);
+        auto result = publicOk();
+        result["collateral"] = held.value.at("collateral");
+        result["stablecoin"] = held.value.at("stablecoin");
+        for (const auto& id : held.value.at("unreadAccounts")) unread.push_back(id);
+        result["unreadAccounts"] = std::move(unread);
         return result;
     });
 }

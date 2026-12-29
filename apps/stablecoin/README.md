@@ -3,10 +3,11 @@
 A Basecamp app for stablecoin positions: lock collateral, mint against it, see how
 close a position is to its minimum, repay, and close. It is a view over
 [`stablecoin_module`](../../modules/stablecoin/README.md), which does all the
-arithmetic, and `token_module`, which finds and creates token accounts.
+arithmetic and lists the wallet's token accounts, and `token_module`, which creates them.
 
-- [`MAP.md`](MAP.md): RFP-033 item by item, what exists, and what this demo leaves out.
+- [`MAP.md`](MAP.md): RFP-033 item by item, what exists, and what this version leaves out.
 - [`DECISIONS.md`](DECISIONS.md): why it works the way it does.
+- [`TESTNET.md`](TESTNET.md): one loan on the public testnet, with every transaction.
 
 It manages positions on **public** owner accounts only. A position on a private
 account can't be reached by anyone else, so its debt could never be cleared.
@@ -28,10 +29,19 @@ damaged file is kept as `StablecoinUI.transactions.damaged-<time>`.
 
 ## Known limits
 
-- **A network pause of more than 30 minutes can cost a fee.** Offered amounts count from the
-  last block the app has read, and hold for half an hour. If the network makes no block for
-  longer than that, an amount at the limit can be too much by the time it lands. The program
-  then refuses it: nothing changes in the position, but the network fee is still charged.
+- **A block that takes more than 15 minutes can cost a fee.** When you press the button, the app
+  checks that the amount still holds 15 minutes from then, and what it offers holds for 30. It
+  counts from this device's clock if that is ahead of the last block, so a pause of the network
+  before the press is counted. If the block then comes later than those 15 minutes, the program
+  can refuse the amount: nothing changes in the position, but the network fee is still charged.
+  The same can happen after a shorter wait if this device's clock is behind, or if the network
+  has already been paused for more than a day, because the app counts at most a day. If this
+  device's clock is ahead, the limits are a little lower, and repaying in full needs a little
+  more than the debt, by a day of the fee at most.
+- **Somebody else can change the terms before an amount lands.** The app counts on the rates
+  as they are, and on anybody starting a fee or a price that stands still. A new redemption
+  rate, which follows from the price feed, and new terms by the administrator can't be known
+  in advance. An amount at the limit can then be refused as well, at the same cost.
 - **Amounts are in base units.** The chain doesn't say how many decimals a token has, and the
   app doesn't guess.
 - **"If nothing changes" can be some minutes older than the rest of the page.** It is worked
@@ -108,4 +118,5 @@ The top of the file says what the wallet needs.
 the `basecamp.env` it writes.
 
 `tests/local-admin.sh` freezes the protocol or changes its limits on that chain, to see
-the frozen, stale and below-minimum states.
+the frozen, stale and below-minimum states. `tests/local-accrue.sh` has the fee accrued, as
+anybody can.

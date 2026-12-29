@@ -51,6 +51,15 @@ pub struct DecodePositionRequest {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct TokenHoldingsRequest {
+    pub stablecoin_program_id: String,
+    pub engine: AccountRead,
+    /// The accounts to look at.
+    pub accounts: Vec<AccountRead>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct DecodeRedemptionPriceStateRequest {
     pub stablecoin_program_id: String,
     pub engine: AccountRead,
@@ -339,6 +348,8 @@ pub struct PositionOverviewRequest {
     pub position: AccountRead,
     pub engine: AccountRead,
     pub clock: AccountRead,
+    /// This device's time in milliseconds, for a network that has paused.
+    pub device_time: Option<Value>,
     pub warning_margin: Option<Value>,
     pub allowance_milliseconds: Option<Value>,
 }
@@ -360,6 +371,8 @@ pub struct OperationPreviewRequest {
     pub position: AccountRead,
     pub engine: AccountRead,
     pub clock: AccountRead,
+    /// This device's time in milliseconds, for a network that has paused.
+    pub device_time: Option<Value>,
     pub warning_margin: Option<Value>,
     pub allowance_milliseconds: Option<Value>,
     /// The preview the user was shown, to learn whether this one says something else.
@@ -375,6 +388,8 @@ pub struct ClosingStepRequest {
     pub position: AccountRead,
     pub engine: AccountRead,
     pub clock: AccountRead,
+    /// This device's time in milliseconds, for a network that has paused.
+    pub device_time: Option<Value>,
     pub allowance_milliseconds: Option<Value>,
     pub expected_step: Option<String>,
     pub maximum_burn: Option<Value>,

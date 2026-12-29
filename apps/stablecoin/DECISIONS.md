@@ -23,8 +23,8 @@ Newest last. Each entry is what was decided and why.
 5. **The button suggests an amount with a margin; the limit is only named.** The exact
    maximum is true now and can be too much a moment later, because the fee accrues
    until the transaction lands. So the limit the app names is the one that still holds
-   half an hour from now, while the check of an amount looks fifteen minutes ahead: that is how
-   long the app waits for a block before it stops an action halfway (32). The gap is
+   half an hour from now, as far as the app can know (42, 47), while the check of an amount looks
+   fifteen minutes ahead: that is how long the app waits for a block before it stops an action halfway (32). The gap is
    on purpose: with one time for both, an amount offered at one read is refused at the
    next, one block later. A position at the limit falls below the minimum within
    minutes to hours from the fee alone, so there is no "Max" for minting and
@@ -34,8 +34,9 @@ Newest last. Each entry is what was decided and why.
    charge the network fee. The limit is good at every moment of the half hour, not only at
    both ends: debt is stored in whole normalized units, so the largest possible mint goes
    up and down by a unit as the fee grows. And the fee and the redemption price each stop
-   seven days after their last update: if one does so within the half hour, that moment
-   counts as well, also for the check fifteen minutes ahead. On small positions all these are
+   seven days after their last update, and start again when somebody sends one: both count
+   as well, also for the check fifteen minutes ahead (42). A block that comes later than those
+   times can still find the amount too large. On small positions all these are
    equal, because the fee of half an hour is far below one unit.
 6. **Rounding goes against the borrower.** Ratios, margins, times and the price at the
    minimum round down. Debt, the redemption price, the minimum ratio, the fee and the
@@ -62,8 +63,9 @@ Newest last. Each entry is what was decided and why.
    with a new preview.
 10. **Repaying in full authorises the debt as it will be in half an hour, and never more
     than the preview showed.** The check asks whether the amount still clears the debt fifteen
-    minutes after the click, so the amount can be sent for fifteen minutes after it was filled
-    in. Authorising more costs nothing: the program burns only what is owed when the
+    minutes from now (47), so the amount can be sent for fifteen minutes after it was worked out.
+    One sent at the end of them has fifteen minutes left to land. A
+    fee that stands still is taken to start again at once (42). Authorising more costs nothing: the program burns only what is owed when the
     transaction runs, and the account needs to hold only that. An amount that has become too
     small leaves a rest below the minimum debt; the app then says to press "All" again, not
     to use less. Debt another client adds after the preview is not repaid silently: the action
@@ -104,7 +106,9 @@ Newest last. Each entry is what was decided and why.
 20. **"Done" waits for the chain to be read again.** The outcome of an action is shown
     after the position was reread. If that read fails or still returns the state from
     before the transaction, the page says so, turns its actions off and keeps
-    reading. "Before" is measured by the owner's nonce at submission, not by comparing
+    reading. An answer from before the action that arrives late doesn't replace a newer one (44).
+    What the page then shows is the last state that was read: another client can have changed it
+    since. "Before" is measured by the owner's nonce at submission, not by comparing
     amounts, which another client can change back. After ten quick reads the actions
     come back with a message that the numbers may be old: a borrower near the minimum
     must be able to add collateral. A position counts as closed only after a confirmed close that a later
@@ -194,34 +198,41 @@ Newest last. Each entry is what was decided and why.
     becomes "unknown" after three minutes of silence, after ten blocks without the transaction
     (and at least three minutes), or after fifteen minutes in any case. The page says that the
     network is slow, and whether it made a block since. The user can stop waiting after three
-    minutes as before; the steps left are then not sent. If the confirmation comes within the
+    minutes as before; the steps left are then not sent, by any copy (40). If the confirmation comes within the
     fifteen minutes, the next step follows, also after a silence. Later than that it doesn't:
     the amounts were checked for that long (5, 10), and the user may have left. Several slow
     blocks add up, so a mint after an opening is checked again before it is sent, and a closing
     works out each step from the chain as it is then. After a
-    restart of the app nothing more is sent either. A step is sent only after the receipt of the one before
+    restart of the app nothing more is sent either, unless another copy of it still runs (49). A step is sent only after the receipt of the one before
     it, so waiting longer can't send anything twice.
 33. **An unread balance is not an empty account.** The shared wallet code keeps a failed read of a
     balance as an empty text, and reads again only after a new block. On a slow network the
     app would have said for minutes that nobody can pay the fee. It now says that the network
-    didn't answer, and asks again every half minute.
-34. **A limit says for how long it can be sent.** An offered amount holds for half an hour, but
-    the last fifteen minutes of that are for its block. So the page says "if you send it
-    within the next 15 minutes", which every read of the chain renews. After that the preview
-    refuses it before anything is sent, and the button beside the field gives a new one.
-35. **A missing token account is not believed at once.** `lez_core` gives an empty answer for an
-    account it can't read, and the token module takes that for an account that doesn't exist.
-    So during an outage it lists nothing and calls that fine, and a mint would have made a
-    second account for a stablecoin the user already holds. When an account the app knows is
-    missing, or there is none for one of the two tokens, it now checks that the network
-    answers for every public account of the wallet and then asks once more. If the network
-    doesn't answer, the last list stays, marked as unread.
+    didn't answer, asks again every half minute, and sends nothing until it knows the balance
+    of the account that pays (45).
+34. **A limit says for how long it can be sent.** An offered amount holds for half an hour from when
+    the page read it, but the last fifteen minutes of that are for its block. So the page says "if
+    you send it within the next 15 minutes", which every read of the chain renews. After that the
+    press is refused before anything is sent, and the button beside the field gives a new one. Both
+    times go on while the network makes no block (47).
+35. **A list of token accounts says when it isn't complete.** `lez_core` gives an empty answer
+    for an account it can't read, and the token module takes that for an account that doesn't
+    exist. So during an outage it lists nothing and calls that fine, and a mint would have made
+    a second account for a stablecoin the user already holds. An earlier version of the app
+    checked that the network answers and then asked for the list again, but a connection that
+    comes and goes can fail between the two. The app now asks this module (43). From an incomplete
+    list it uses what was read, so that one broken account doesn't keep a borrower from adding
+    collateral or repaying, and says that an account may be missing. It never makes a token
+    account while the list is incomplete. An account that was listed before and can't be read
+    now stays in the list, after those that can.
 36. **A refusal is brought into view.** After a refused press the page scrolls just far enough to
     show the message. Nothing else scrolls the page by itself.
 37. **The network says whether the fee payer has enough.** The sequencer holds a fee for all the
     gas a transaction may use, and refuses one whose payer has less, when it is submitted. The
     wallet's trial doesn't look at that. So the app sends, and tells the refusal apart from a
-    lost answer: nothing was accepted, and nothing waits. If the price rises after that and
+    lost answer: nothing was accepted, and nothing waits. The payer can be short because it holds too little
+    or because the price rose since the estimate; the answer doesn't say which, so the message
+    names both. If the price rises after that and
     before the block, the sequencer drops the transaction without a word; then 32 applies.
 38. **The flow and its card are shared, under a name of this app's own.** `OperationFlow` and the
     card that shows it live in `apps/shared/operation` and know neither a core module nor this
@@ -248,3 +259,51 @@ Newest last. Each entry is what was decided and why.
     call of their own now, `check`, before the note is written: without an answer the step isn't
     sent and the app says so. It covers every mint that isn't the first step, also the one that
     waited for its token account, and is asked before that account is made as well.
+42. **A fee or a price that stands still can start again at any moment.** Anybody can have the fee
+    accrued, and then it runs for another seven days. An amount worked out for a fee that has
+    stopped was too much a minute after somebody did that. So an offered amount and the check of
+    an amount also hold if the fee, the redemption price or both are updated now, and run until
+    the end of the time looked at. A price that starts again is taken to go on at its old rate.
+    The update sets a new rate from the feed, which the app doesn't predict; it can make an
+    amount at the limit too much, as can new terms by the administrator.
+43. **The module lists the token accounts itself.** `tokenHoldings` reads every public account of
+    the wallet from the sequencer, which tells an account that doesn't exist from one it couldn't
+    read, and answers with the holdings of the two tokens and with the accounts it couldn't read.
+    Only if there are none of those does a missing account not exist, also in the first list
+    after a start. After ten seconds it stops reading and names the rest as unread, because the
+    app waits twenty for the answer. `token_module` still creates the account.
+44. **Refreshes are numbered.** A read of the chain can take long, and a second one can start and
+    end within it. The result of the older one is dropped if a newer one is already shown. The
+    same holds for the token accounts, and everything on its way is dropped when the wallet
+    changes.
+45. **The chosen fee payer stays the fee payer.** The shared wallet code takes the account with
+    the most when it can't read the balance of the chosen one, and the user would pay from an
+    account they didn't choose. This app keeps the account that was chosen or shown, says that
+    its balance couldn't be read, and sends nothing until it can. The shared code is unchanged.
+46. **A preview that couldn't be read is asked again by itself.** The question to the module follows
+    what the user types, so after one failed read the form stayed shut until the amount was
+    changed. It now asks every five seconds until it has an answer. An answer that says no is
+    an answer, and isn't asked again.
+47. **Time goes on while the network pauses.** The program works with the time of the block a
+    transaction lands in, and the chain's clock is the time of the last one. In a pause that clock
+    stands still, so an amount checked for "fifteen minutes from now" was checked for fifteen
+    minutes from the last block, perhaps long past. The module now takes the later of that clock
+    and this device's. The debt and the ratio on the page are still those of the last block, as the
+    time beside them says. A device clock that is behind changes nothing. One that is ahead can't
+    be told from a pause, so it counts, but for a day at most. However wrong the clock is, the
+    limits are then smaller by a day of fee and price movement and no more, and repaying in full
+    takes a day of the fee more in the account than the debt: at 5% a year, about 0.014% of it.
+    Somebody who holds less than that can still repay part of the debt and add collateral.
+48. **The payer at the press is the payer.** The wallet reads its balances while the app checks what
+    the user pressed. If nobody chose a payer, that can make another account the one with the
+    most, and so the payer; or the balance of this one can't be read any more.
+    The app takes the payer once, looks again just before it hands over the action, and sends
+    nothing if it is another account or its balance is unread. A balance that merely changed doesn't
+    stop it: the network refuses a payer that has too little (37).
+49. **A copy of the app speaks for itself only.** Several can run, one of them sends the steps, and
+    the others see the action through its note. When the first step lands, they can't know whether
+    that copy goes on. So they say that nothing more is sent from here, that another copy may
+    still do it, and to look at the position first.
+50. **After an opening, a missing position is a late one.** The receipt can be there before the state
+    is. The app used to say that the position no longer exists; it now says that the network
+    hasn't shown it yet, and doesn't send the mint.

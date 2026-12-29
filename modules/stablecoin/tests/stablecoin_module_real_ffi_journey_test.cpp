@@ -336,6 +336,48 @@ LOGOS_TEST(positions_lists_public_owners_and_reports_accounts_it_could_not_read)
     LOGOS_ASSERT_EQ(listed.at("unreadAccounts"), json::array({unreadable}));
 }
 
+LOGOS_TEST(token_holdings_name_what_could_not_be_read) {
+    Fixture f;
+    f.seedEngine();
+    const std::string holds_collateral(64, '8');
+    const std::string holds_stablecoin(64, '9');
+    const std::string never_used(64, 'a');
+    const std::string stable = f.module.programInfo().at("stablecoinDefinitionIdHex");
+    for (const auto& id : {holds_collateral, holds_stablecoin, never_used})
+        f.modules.lez_core.inventory.push_back({{"account_id", id}, {"is_public", true}});
+    f.state(holds_collateral, TOKEN, "01" + COLLATERAL + AMOUNT_100);
+    f.state(holds_stablecoin, TOKEN, "01" + stable + AMOUNT_40);
+    const auto held = f.module.tokenHoldings();
+    LOGOS_ASSERT_EQ(held.at("error"), json(""));
+    LOGOS_ASSERT_EQ(held.at("collateral").size(), 1u);
+    LOGOS_ASSERT_EQ(held.at("collateral").at(0).at("balance"), json("100"));
+    LOGOS_ASSERT_EQ(held.at("stablecoin").size(), 1u);
+    LOGOS_ASSERT_EQ(held.at("stablecoin").at(0).at("balance"), json("40"));
+    LOGOS_ASSERT_EQ(held.at("unreadAccounts").size(), 0u);
+    // The wallet's empty answer for one account, which can also mean that the read failed.
+    f.modules.lez_core.accounts[holds_stablecoin] = "";
+    // The others are listed, and the answer says that it isn't all.
+    const auto cut = f.module.tokenHoldings();
+    LOGOS_ASSERT_EQ(cut.at("error"), json(""));
+    LOGOS_ASSERT_EQ(cut.at("collateral").size(), 1u);
+    LOGOS_ASSERT_EQ(cut.at("stablecoin").size(), 0u);
+    LOGOS_ASSERT_EQ(cut.at("unreadAccounts").size(), 1u);
+}
+
+// Sixth review, 1: the clock account of this chain stands at one millisecond.
+LOGOS_TEST(a_paused_network_does_not_stop_the_time_an_amount_is_checked_for) {
+    Fixture f;
+    f.seedEngine();
+    seedClock(f);
+    f.state(OWNER, PROGRAM, "01" + TOKEN + COLLATERAL + AMOUNT_100 + AMOUNT_40 + "00");
+    f.modules.lez_core.inventory.push_back({{"account_id", OWNER}, {"is_public", true}});
+    // One that the caller names doesn't count.
+    auto request = f.position();
+    request["deviceTime"] = "not a time";
+    LOGOS_ASSERT_EQ(f.module.positionOverview(request).at("error"), json(""));
+    LOGOS_ASSERT_EQ(f.module.positions(request).at("error"), json(""));
+}
+
 LOGOS_TEST(repay_and_close_picks_each_step_from_the_chain_and_ends_when_nothing_is_left) {
     Fixture f;
     f.seedEngine();

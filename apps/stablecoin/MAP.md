@@ -1,9 +1,9 @@
-# RFP-033 against the code: what exists, what is missing, what the demo covers
+# RFP-033 against the code: what exists, what is missing, what this version covers
 
 Baseline: lez-programs at `22305f1`, `stablecoin_module` 0.3.0, `lez_core` 0.8.1
 at commit `c4a403de`, LEZ v0.4.1.
 
-"Demo" says what this branch sets out to cover. **Yes** means the whole item,
+"Covered" says what this version sets out to cover. **Yes** means the whole item,
 **Part** names what is left out, **No** means nothing is shown for it. What was
 actually tested is recorded in the README, not here.
 
@@ -44,7 +44,7 @@ actually tested is recorded in the README, not here.
 
 ## The 11 numbered items
 
-| # | What `stablecoin_module` already gives | What is missing | Demo |
+| # | What `stablecoin_module` already gives | What is missing | Covered |
 |---|---|---|---|
 | 01 Operations and maximums | `openPosition`, deposit, withdraw, mint, repay, close, one transaction each | Maximum withdraw and mint; open with mint as one flow; creating the stablecoin holding; the private path | **Part.** Public owner accounts only |
 | 02 Repay in full and close | Repay accepts a maximum and burns at most the debt; `closePosition` for an empty position | One action for the three steps; the amount needed at inclusion; resuming after an interruption | **Yes,** as a resumable sequence, not atomically |
@@ -56,9 +56,9 @@ actually tested is recorded in the README, not here.
 | 08 Risk display and warning | Healthy or not, no numbers | Ratio, minimum, margin; configurable warning margin and its default | **Yes.** Never the word "safe": the distance to the minimum is named instead |
 | 09 Errors, simulation, reverts | Named errors while a plan is built. The wallet simulates before it submits and refuses what would revert, but says only "FFI error 26" | The rule behind that number; an included revert; a transaction whose fate is unknown | **Part.** After an error 26 the module repeats the simulation, which names the rule. A dry run before the click covers the first step, the wallet's own simulation the later ones. A rule the program does not name stays a number. Receipts come from the sequencer; without a sequencer that gives them, the outcome is reported as unknown |
 | 10 Liquidated position | Nothing, and the program has no liquidation | All of it | **No** |
-| 11 Tests | Unit tests and a journey test against a wallet double | UI tests; tests against a sequencer | **Part.** On a local chain, in Basecamp: open, mint, repay in full and close, deposit, partial repayment and withdrawal, the limits and one unit past them, the same actions with debts of 1,000,000,000 and more, each clicked four blocks after its preview, a first mint without a token account. Interruptions: another client before the click, between closing steps and with the same fee payer, an included revert, a paused sequencer, one that lost its queue, a restarted app. On doubles only: damaged or unreadable notes, unread token accounts, two running copies, another network. No recovery test |
+| 11 Tests | Unit tests and a journey test against a wallet double | UI tests; tests against a sequencer | **Part.** On a local chain, in Basecamp: open, mint, repay in full and close, deposit, partial repayment and withdrawal, the limits and one unit past them, the same actions with debts of 1,000,000,000 and more, each clicked four blocks after its preview, a first mint without a token account. Interruptions: another client before the click, between closing steps and with the same fee payer, an included revert, a paused sequencer, one that lost its queue, a restarted app, a connection that keeps failing, a fee that starts again before the block, a network that makes no block for half an hour. On doubles only: damaged or unreadable notes, two running copies, another network. No recovery test. One loan on the public testnet: [`TESTNET.md`](TESTNET.md) |
 
-## Not in the demo, and what each needs
+## Not in this version, and what each needs
 
 | Left out | Needs |
 |---|---|
@@ -67,7 +67,7 @@ actually tested is recorded in the README, not here.
 | Recovery from seed (04) | A fixed derivation rule for owner accounts shared by every client of the core module, and a scan with a stated gap limit. `lez_core` lists accounts the wallet already knows; it does not search the chain |
 | History | An indexer, or a local journal kept by the module. The sequencer has no query by account |
 | Liquidated position (10) | The RFP-014 programs: the liquidation record, the penalty, and the claim instruction |
-| CI, catalogue, testnet, usability rounds, privacy document | Standard deliverables of the RFP, not of this demo |
+| CI, catalogue, a testnet release, usability rounds, privacy document | Standard deliverables of the RFP, not part of this version |
 
 ## The biggest gaps
 
