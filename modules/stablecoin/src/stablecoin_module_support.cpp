@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <set>
 #include <string>
@@ -145,18 +146,22 @@ std::string stableFfiError(const std::string& error) {
         "insufficient_stablecoin_balance",
         "insufficient_vault_balance",
         "invalid_account_id",
+        "invalid_allowance",
         "invalid_clock",
         "invalid_collateral_definition",
         "invalid_debt_limits",
         "invalid_engine_data",
+        "invalid_horizon",
         "invalid_market_price_oracle",
         "invalid_numeric_value",
+        "invalid_operation",
         "invalid_position_data",
         "invalid_position_vault",
         "invalid_program_binary",
         "invalid_stablecoin_definition",
         "invalid_stablecoin_mint_authority",
         "invalid_stablecoin_name",
+        "invalid_transaction_id",
         "invalid_user_collateral_holding",
         "invalid_user_stablecoin_holding",
         "normalized_debt_overflow",
@@ -177,6 +182,7 @@ std::string stableFfiError(const std::string& error) {
         "redemption_price_out_of_band",
         "redemption_price_zero",
         "repayment_arithmetic_error",
+        "repayment_too_small",
         "stability_fee_arithmetic_error",
         "stability_fee_out_of_band",
         "stablecoin_balance_overflow",
@@ -195,6 +201,51 @@ std::string transactionId(const std::string& raw_response) {
     if (success == reply.end() || !success->is_boolean() || !success->get<bool>()) return {};
     std::string transaction_id = lowercase(jsonString(reply, "tx_hash"));
     return isHexLength(transaction_id, 64) ? transaction_id : std::string();
+}
+
+nlohmann::json submissionFailure(const std::string& raw_response) {
+    const json reply = json::parse(raw_response, nullptr, false);
+    json failure = {{"status", "error"}, {"error", "submission_unknown"}};
+    if (!reply.is_object()) return failure;
+    const std::string reason = jsonString(reply, "error");
+    failure["reason"] = reason;
+    const auto success = reply.find("success");
+    if (success == reply.end() || !success->is_boolean() || success->get<bool>()) return failure;
+    static const std::string prefix = "wallet FFI error ";
+    const auto at = reason.find(prefix);
+    if (at == std::string::npos) {
+        // lez_core's own refusals come before it calls the wallet.
+        failure["error"] = "wallet_submission_failed";
+        return failure;
+    }
+    const auto code = std::atoi(reason.c_str() + at + prefix.size());
+    // FfiOperationError in LEZ. A network, query, runtime, storage or internal error can
+    // come after the sequencer accepted the transaction, so those stay unknown. These
+    // are raised before it is sent.
+    static const std::set<int> before_sending = {1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 15,
+                                                 18, 19, 20, 21, 22, 25};
+    if (code == 26) failure["error"] = "would_revert";
+    else if (code == 12 || code == 21) failure["error"] = "fee_payer_short";
+    else if (before_sending.count(code) != 0) failure["error"] = "wallet_submission_failed";
+    if (code == 26) failure["reason"] = "";
+    return failure;
+}
+
+nlohmann::json dryRunResult(const std::string& raw_response) {
+    const json reply = json::parse(raw_response, nullptr, false);
+    const auto success = reply.is_object() ? reply.find("success") : reply.end();
+    if (success == reply.end() || *success != true || !reply.contains("dry_run")
+        || !reply.at("dry_run").is_object()) {
+        json failure = submissionFailure(raw_response);
+        // Nothing was going to be sent.
+        if (failure.at("error") == "submission_unknown") failure["error"] = "wallet_submission_failed";
+        return failure;
+    }
+    const auto& report = reply.at("dry_run");
+    const auto reverted = jsonString(report, "revert_reason");
+    return {{"status", "ok"}, {"error", ""}, {"dryRun", true},
+            {"estimatedFee", jsonString(report, "fee_at_head")},
+            {"wouldRevert", !reverted.empty()}, {"revertReason", reverted}};
 }
 
 }  // namespace stablecoin_module::detail

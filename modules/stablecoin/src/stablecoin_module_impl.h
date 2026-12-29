@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <initializer_list>
 #include <cstdint>
 #include <string>
@@ -100,12 +101,37 @@ public:
     /// Unfreeze the protocol using the configured freeze authority.
     LogosMap unfreeze(const LogosMap& request);
 
+    /// Protocol state for display: yearly rates, price feed age, limits and which actions are blocked.
+    LogosMap protocolState();
+
+    /// List every position on a public account of the open wallet, each as positionOverview returns it.
+    LogosMap positions(const LogosMap& request);
+
+    /// One position: ratio, margin, maximum withdraw and mint, cost of a full repayment, blocked actions.
+    LogosMap positionOverview(const LogosMap& request);
+
+    /// Before and after one operation (open, deposit, withdraw, mint, repay) with the rule it would break.
+    LogosMap previewOperation(const LogosMap& request);
+
+    /// The ratio over horizonMilliseconds at the current rates, with the time until the minimum.
+    LogosMap projectPosition(const LogosMap& request);
+
+    /// Submit the next transaction of repaying in full, withdrawing all and closing; step is done at the end.
+    /// Sends nothing and returns position_changed if it isn't expectedStep or would cost more than maximumBurn.
+    LogosMap repayAndCloseStep(const LogosMap& request);
+
+    /// The current nonce of each of accountIds. A transaction a signer sent at that nonce or later is not included yet.
+    LogosMap accountNonces(const LogosMap& request);
+
+    /// Whether a transaction is pending, applied or reverted, and the fee it paid.
+    LogosMap transactionStatus(const LogosMap& request);
+
 private:
     using Operation = char* (*)(const char*);
     enum class Read {
         Engine, Position, WithdrawalTransfer, CollateralHolding, StablecoinHolding,
         StablecoinDefinition, CollateralDefinition, ConfiguredOracle, InitialOracle,
-        ReplacementOracle, Clock
+        ReplacementOracle, Clock, OptionalHoldings
     };
 
     std::vector<std::uint8_t> loadStablecoinBinary() const;
@@ -116,7 +142,9 @@ private:
     LogosMap invoke(Operation op, const LogosMap& input, std::initializer_list<Read> reads,
                     const char* result_key = nullptr, bool submit = true);
     LogosMap submitPlan(const nlohmann::json& plan, const std::string& program,
-                        const std::string& fee_payer);
+                        const std::string& fee_payer, bool dry_run,
+                        std::chrono::steady_clock::time_point deadline);
+    std::string sequencerEndpoint();
 
     bool programInfoResolved_ = false;
     std::string programInfoJson_;

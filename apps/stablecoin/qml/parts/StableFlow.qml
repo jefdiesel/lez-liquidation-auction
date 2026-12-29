@@ -1,0 +1,19 @@
+import QtQuick
+
+import Stablecoin.Operation
+
+import "StableText.js" as T
+
+// The progress of one action, in this app's words. The card itself is shared:
+// apps/shared/operation/qml/OperationProgress.qml.
+StableProgress {
+    namePrefix: "stableFlow"
+    titleOf: T.operationTitle
+    stepTitleOf: T.stepTitle
+    explain: T.explain
+    amountText: T.owed
+    checkHint: qsTr("Compare the position's numbers.")
+    unreadTitle: qsTr("%1: check the position")
+    blockedHint: qsTr("While it waits, the network refuses another transaction from the same position or fee payer, adding collateral included.")
+    resumeText: flow.kind === "close" ? qsTr("Finish closing") : ""
+}

@@ -1,0 +1,1074 @@
+#include "StablecoinUiBackend.h"
+
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLockFile>
+#include <QMap>
+#include <QPointer>
+#include <QRegularExpression>
+#include <QSaveFile>
+#include <QSettings>
+#include <QUrl>
+#include <QVariant>
+#include <QVariantList>
+#include <QVariantMap>
+
+#include <algorithm>
+
+#include "LogosWalletProvider.h"
+#include "NonceOrder.h"
+#include "OperationFlow.h"
+#include "WalletController.h"
+#include "logos_sdk.h"
+
+namespace {
+
+constexpr int REFRESH_MILLISECONDS = 30000;
+constexpr int CATCH_UP_MILLISECONDS = 2000;
+// After this many quick reads, wait for the regular one.
+constexpr int CATCH_UP_TRIES = 10;
+// Longer than the module can take for one submission: a minute of reads at most, two
+// minutes for the wallet to simulate and send, and as long again to name a refusal.
+constexpr int SUBMIT_TIMEOUT_MILLISECONDS = 320000;
+constexpr int LOCK_MILLISECONDS = 5000;
+const QString DEFAULT_MARGIN = QStringLiteral("20");
+
+QString text(const QVariantMap& map, const char* key)
+{
+    return map.value(QLatin1String(key)).toString();
+}
+
+QVariantMap errorResult(const QString& error)
+{
+    return { { QStringLiteral("status"), QStringLiteral("error") },
+             { QStringLiteral("error"), error } };
+}
+
+bool isPositive(const QString& amount)
+{
+    static const QRegularExpression positive(QStringLiteral("^0*[1-9][0-9]*$"));
+    return positive.match(amount).hasMatch();
+}
+
+// Whole percentage points from 0 to 100.
+bool isMargin(const QString& points)
+{
+    static const QRegularExpression margin(QStringLiteral("^(0|[1-9][0-9]?|100)$"));
+    return margin.match(points).hasMatch();
+}
+
+QSettings settings()
+{
+    return QSettings(QStringLiteral("Logos"), QStringLiteral("StablecoinUI"));
+}
+
+// The notes about sent transactions are in a file of their own. The settings are no place
+// for them: the wallet writes there too, and QSettings quietly drops what it can't read and
+// reports that only to the object that happened to read the file first.
+//
+// The first line says how many follow, so that a file that was cut off is noticed. Each of
+// the others has the notes of one wallet, program and network, and can be read without them.
+using Notes = QMap<QString, QVariantMap>;
+const QString NOTES_KEY = QStringLiteral("key");
+const QString NOTES_COUNT = QStringLiteral("notes");
+
+QDir notesFolder() { return QFileInfo(settings().fileName()).absoluteDir(); }
+QString notesFile() { return notesFolder().filePath(QStringLiteral("StablecoinUI.transactions")); }
+
+// Held while the notes change: several copies of the app may run.
+std::unique_ptr<QLockFile> notesLock()
+{
+    notesFolder().mkpath(QStringLiteral("."));
+    return std::make_unique<QLockFile>(notesFile() + QStringLiteral(".lock"));
+}
+
+// Takes out what isn't a record. False if there was any: the rest is still good.
+bool keepRecords(QVariantMap& records)
+{
+    const QString open = QStringLiteral("open");
+    const QString givenUp = QStringLiteral("givenUp");
+    bool complete = true;
+    if (records.contains(open) && !OperationFlow::isRecord(records.value(open).toMap())) {
+        records.remove(open);
+        complete = false;
+    }
+    if (records.contains(givenUp)) {
+        const QVariant listed = records.value(givenUp);
+        QVariantList kept;
+        for (const QVariant& entry : listed.toList())
+            if (OperationFlow::isRecord(entry.toMap()))
+                kept << entry;
+        complete = complete && listed.typeId() == QMetaType::QVariantList && kept.size() == listed.toList().size();
+        if (kept.isEmpty())
+            records.remove(givenUp);
+        else
+            records[givenUp] = kept;
+    }
+    return complete;
+}
+
+// Fills in all that can be read. If that isn't everything, says why.
+QString readNotes(Notes& notes)
+{
+    notes.clear();
+    QFile file(notesFile());
+    const QFileInfo folder(notesFolder().path());
+    if (folder.exists() && !(folder.isReadable() && folder.isExecutable()))
+        return QStringLiteral("records_denied");
+    if (!file.exists())
+        return {};
+    if (!file.open(QIODevice::ReadOnly))
+        return QStringLiteral("records_denied");
+    const QList<QByteArray> lines = file.readAll().split('\n');
+    if (file.error() != QFileDevice::NoError)
+        return QStringLiteral("records_unread");
+    const QVariant count = QJsonDocument::fromJson(lines.first()).object().toVariantMap().value(NOTES_COUNT);
+    bool complete = count.isValid();
+    for (const QByteArray& line : lines.mid(1)) {
+        if (line.isEmpty())
+            continue;
+        QVariantMap records = QJsonDocument::fromJson(line).object().toVariantMap();
+        const QString key = records.take(NOTES_KEY).toString();
+        if (key.isEmpty() || !keepRecords(records))
+            complete = false;
+        if (!key.isEmpty() && !records.isEmpty())
+            notes[key] = records;
+    }
+    return complete && count.toInt() == notes.size() ? QString() : QStringLiteral("records_damaged");
+}
+
+// Written beside the old file and then put in its place: never half a file. If it fails,
+// the old one is as it was.
+bool replaceFile(const QString& path, const QByteArray& text)
+{
+    QSaveFile file(path);
+    return file.open(QIODevice::WriteOnly) && file.write(text) == text.size() && file.commit();
+}
+
+bool writeNotes(const Notes& notes)
+{
+    const auto line = [](const QVariantMap& map) {
+        return QJsonDocument(QJsonObject::fromVariantMap(map)).toJson(QJsonDocument::Compact) + '\n';
+    };
+    QByteArray text = line({ { NOTES_COUNT, int(notes.size()) } });
+    for (auto entry = notes.cbegin(); entry != notes.cend(); ++entry) {
+        QVariantMap records = entry.value();
+        records[NOTES_KEY] = entry.key();
+        text += line(records);
+    }
+    return replaceFile(notesFile(), text);
+}
+
+QString savedWarningMargin()
+{
+    const QString saved = settings().value(QStringLiteral("warningMarginPercent")).toString();
+    return isMargin(saved) ? saved : DEFAULT_MARGIN;
+}
+
+// One spelling for a sequencer's address, so that a record is found again.
+QString networkName(const QString& address)
+{
+    const QUrl url = QUrl::fromUserInput(address.trimmed());
+    QString host = url.host().toLower();
+    if (host.isEmpty())
+        return {};
+    if (host == QStringLiteral("localhost") || host == QStringLiteral("::1"))
+        host = QStringLiteral("127.0.0.1");
+    const QString scheme = url.scheme().toLower();
+    QString path = url.path();
+    while (path.endsWith(QLatin1Char('/')))
+        path.chop(1);
+    return QStringLiteral("%1://%2:%3%4").arg(scheme, host)
+        .arg(url.port(scheme == QStringLiteral("https") ? 443 : 80)).arg(path);
+}
+
+QString recordId(const QVariantMap& record)
+{
+    return text(record.value(QStringLiteral("context")).toMap(), "recordId");
+}
+
+// What a submission came to. The wallet, or the call to it, can fail after the
+// transaction was accepted: only a refusal known to come before it was sent may be
+// reported as one.
+QVariantMap submissionResult(const QVariantMap& result, const logos::CallError& error)
+{
+    if (!error.ok()) {
+        QVariantMap failure = errorResult(error.code == "object_unavailable"
+                ? QStringLiteral("wallet_submission_failed") : QStringLiteral("submission_unknown"));
+        failure[QStringLiteral("reason")] = QString::fromStdString(error.message);
+        return failure;
+    }
+    return result;
+}
+
+// token_module reports what its wallet call came to more coarsely than stablecoin_module.
+QVariantMap tokenResult(QVariantMap result)
+{
+    const QString error = text(result, "error");
+    if (error == QStringLiteral("wallet_submission_failed")) {
+        // It uses this only when the wallet's answer didn't arrive or made no sense.
+        result[QStringLiteral("error")] = QStringLiteral("submission_unknown");
+    } else if (error == QStringLiteral("transaction_refused")) {
+        static const QRegularExpression code(QStringLiteral("wallet FFI error ([0-9]+)"));
+        // LEZ's FfiOperationError: storage, network, query, runtime, sync, serialization,
+        // response size and internal errors can come after the transaction was accepted.
+        static const QStringList late { QStringLiteral("7"), QStringLiteral("8"), QStringLiteral("9"),
+                                        QStringLiteral("14"), QStringLiteral("16"), QStringLiteral("17"),
+                                        QStringLiteral("23"), QStringLiteral("24"), QStringLiteral("99") };
+        const QString number = code.match(text(result, "reason")).captured(1);
+        const bool unknown = late.contains(number) || number.toInt() > 26;
+        result[QStringLiteral("error")] = unknown ? QStringLiteral("submission_unknown")
+            : number == QStringLiteral("26")      ? QStringLiteral("would_revert")
+                                                  : QStringLiteral("wallet_submission_failed");
+        if (number == QStringLiteral("26"))
+            result.remove(QStringLiteral("reason"));
+    }
+    return result;
+}
+
+} // namespace
+
+StablecoinUiBackend::StablecoinUiBackend(QObject* parent)
+    : StablecoinUiBackendSimpleSource(parent)
+{
+}
+
+void StablecoinUiBackend::onContextReady()
+{
+    m_logos = &modules();
+    m_wallet = std::make_unique<LogosWalletProvider>(m_logos);
+    m_walletController = std::make_unique<WalletController>(*m_wallet, QStringLiteral("StablecoinUI"));
+    connect(m_walletController.get(), &WalletController::stateChanged,
+            this, &StablecoinUiBackend::syncWalletState);
+    m_flow = std::make_unique<OperationFlow>(OperationFlow::Calls {
+        [this](const QVariantMap& context) { return signerNonces(context); },
+        &StablecoinUiBackend::saveRecord,
+        [this](const QString& step, QVariantMap& request) { return submitStep(step, request); },
+        [this](const QString& id) {
+            return m_logos->stablecoin_module.transactionStatus({ { QStringLiteral("transactionId"), id } });
+        } });
+    m_flow->setParent(this);
+    connect(m_flow.get(), &OperationFlow::changed, this, [this] {
+        QVariantMap flow = m_flow->value();
+        if (text(flow, "error") == QStringLiteral("not_recorded"))
+            flow[QStringLiteral("reason")] = recordsFile();
+        setFlow(flow);
+        // An account whose opening was refused can still take the next one.
+        static const QStringList maybeUsed { QStringLiteral("outcome_unreadable"), QStringLiteral("transaction_replaced") };
+        if (text(flow, "kind") == QStringLiteral("open") && text(flow, "state") == QStringLiteral("failed")
+            && flow.value(QStringLiteral("current")).toInt() == 0 && !maybeUsed.contains(text(flow, "error"))
+            && text(flow.value(QStringLiteral("steps")).toList().value(0).toMap(), "status") == QStringLiteral("failed"))
+            m_unusedOwner = text(flow, "ownerId");
+    });
+    connect(m_flow.get(), &OperationFlow::settled, this,
+            [this](const QString& ownerId, const QVariantMap& nonces) {
+        // Included or replaced, the transaction moved the owner's nonce past this one.
+        if (const QString nonce = text(nonces, ownerId.toLatin1().constData()); !nonce.isEmpty()) {
+            m_awaitedOwner = ownerId;
+            m_awaitedNonce = nonce;
+            m_catchUpTries = 0;
+            setBehindExpired(false);
+        }
+        m_walletController->refresh();
+        refreshProtocol();
+    });
+    setWarningMarginPercent(savedWarningMargin());
+    setRecordsFile(QDir::toNativeSeparators(notesFile()));
+    m_refreshTimer.setParent(this);
+    m_refreshTimer.setObjectName(QStringLiteral("refresh"));
+    m_refreshTimer.setInterval(REFRESH_MILLISECONDS);
+    connect(&m_refreshTimer, &QTimer::timeout, this, [this] {
+        // The wallet reads balances again only after a new block, which can take minutes.
+        if (isBalanceUnread()) m_walletController->refresh();
+        // Not between two steps, but a slow block mustn't leave old numbers on the page.
+        if (!m_flow->isRunning() || m_flow->value().value(QStringLiteral("canStopWaiting")).toBool())
+            refreshProtocol();
+        // Whether the user may stop waiting depends on the time alone.
+        if (m_flow->isUnknown()) setFlow(m_flow->value());
+    });
+    m_refreshTimer.start();
+    m_catchUpTimer.setParent(this);
+    m_catchUpTimer.setObjectName(QStringLiteral("catchUp"));
+    m_catchUpTimer.setInterval(CATCH_UP_MILLISECONDS);
+    m_catchUpTimer.setSingleShot(true);
+    connect(&m_catchUpTimer, &QTimer::timeout, this, &StablecoinUiBackend::refreshProtocol);
+    m_recordsTimer.setParent(this);
+    m_recordsTimer.setObjectName(QStringLiteral("records"));
+    m_recordsTimer.setInterval(CATCH_UP_MILLISECONDS);
+    m_recordsTimer.setSingleShot(true);
+    connect(&m_recordsTimer, &QTimer::timeout, this, &StablecoinUiBackend::readRecords);
+    syncWalletState();
+    m_walletController->start();
+}
+
+StablecoinUiBackend::~StablecoinUiBackend() = default;
+
+WalletAccountModel* StablecoinUiBackend::accountModel() const
+{
+    return m_walletController->accountModel();
+}
+
+QString StablecoinUiBackend::createAccountPublic()
+{
+    return m_walletController->createAccount(true);
+}
+
+QString StablecoinUiBackend::createAccountPrivate()
+{
+    return m_walletController->createAccount(false);
+}
+
+void StablecoinUiBackend::refreshAccounts()
+{
+    m_walletController->refresh();
+}
+
+void StablecoinUiBackend::refreshBalances()
+{
+    m_walletController->refresh();
+}
+
+QString StablecoinUiBackend::getBalance(QString accountIdHex, bool isPublic)
+{
+    return m_walletController->balance(accountIdHex, isPublic);
+}
+
+QString StablecoinUiBackend::createNewDefault(QString password)
+{
+    const QPointer<StablecoinUiBackend> guard(this);
+    const QString mnemonic = m_walletController->createDefaultWallet(password);
+    if (!guard)
+        return {};
+    syncWalletState();
+    return mnemonic;
+}
+
+QString StablecoinUiBackend::createNew(QString configPath, QString storagePath, QString password)
+{
+    const QPointer<StablecoinUiBackend> guard(this);
+    const QString mnemonic = m_walletController->createWallet(
+        configPath, storagePath, password);
+    if (!guard)
+        return {};
+    syncWalletState();
+    return mnemonic;
+}
+
+bool StablecoinUiBackend::openExisting()
+{
+    const bool opened = m_walletController->open();
+    syncWalletState();
+    return opened;
+}
+
+bool StablecoinUiBackend::openExistingWithPassword(QString password)
+{
+    const bool opened = m_walletController->open(password, true);
+    syncWalletState();
+    return opened;
+}
+
+void StablecoinUiBackend::cancelSync()
+{
+    m_walletController->cancelSync();
+    syncWalletState();
+}
+
+void StablecoinUiBackend::disconnectWallet()
+{
+    m_walletController->disconnect();
+    syncWalletState();
+}
+
+void StablecoinUiBackend::syncWalletState()
+{
+    const WalletUiState& state = m_walletController->state();
+    setIsWalletOpen(state.isWalletOpen);
+    setWalletExists(state.walletExists);
+    setConfigPath(state.configPath);
+    setStoragePath(state.storagePath);
+    setWalletHome(state.walletHome);
+    setLastSyncedBlock(state.lastSyncedBlock);
+    setCurrentBlockHeight(state.currentBlockHeight);
+    setSequencerAddr(state.sequencerAddress);
+    setSequencerReachable(state.sequencerReachable);
+    setFeePayerId(state.feePayerId);
+    setSyncError(state.syncError);
+    setSyncStatus(state.syncStatus);
+    setInitialSync(state.initialSync);
+    setSyncProgressKnown(state.syncProgressKnown);
+    setSyncCurrentBlock(state.syncCurrentBlock);
+    setSyncTargetBlock(state.syncTargetBlock);
+    setSyncRemainingBlocks(state.syncRemainingBlocks);
+
+    // Read positions once the wallet can be used, and drop them when it is locked or
+    // another one opens: they belong to that wallet.
+    const bool ready = state.canSubmit();
+    // A transaction on its way belongs to the wallet that sent it.
+    const QString wallet = ready ? state.storagePath : QString();
+    if (wallet != m_flowWallet) {
+        m_flowWallet = wallet;
+        m_flow->suspend();
+        forgetAwaited();
+        m_recordKey.clear();
+        m_recordsTimer.stop();
+        setRecordsError({});
+        setEarlierTransactions({});
+        if (ready)
+            QTimer::singleShot(0, this, &StablecoinUiBackend::readRecords);
+    }
+    if (ready == m_wasReady && state.sessionRevision == m_shownSession)
+        return;
+    if (state.sessionRevision != m_shownSession)
+        m_unusedOwner.clear();
+    m_wasReady = ready;
+    m_shownSession = state.sessionRevision;
+    if (ready) {
+        QTimer::singleShot(0, this, &StablecoinUiBackend::refreshProtocol);
+        return;
+    }
+    setProtocol({});
+    setProtocolError({});
+    setPositions({});
+    setPositionsError({});
+    setUnreadAccounts({});
+    setPositionsLoaded(false);
+    m_accountNonces.clear();
+    setCollateralHoldings({});
+    setStablecoinHoldings({});
+    setHoldingsError({});
+}
+
+void StablecoinUiBackend::forgetAwaited()
+{
+    m_awaitedOwner.clear();
+    m_awaitedNonce.clear();
+    m_catchUpTimer.stop();
+    setBehindOwnerId({});
+    setBehindExpired(false);
+}
+
+QString StablecoinUiBackend::recordKey() const
+{
+    const QString address = networkName(m_walletController->state().sequencerAddress);
+    if (m_flowWallet.isEmpty() || address.isEmpty())
+        return {};
+    const QString file = QFileInfo(m_flowWallet).canonicalFilePath();
+    const QString wallet = file.isEmpty() ? QDir::cleanPath(m_flowWallet) : file;
+    const QString program = text(m_logos->stablecoin_module.programInfo(), "programIdHex");
+    if (program.isEmpty())
+        return {};
+    const QString chain = QStringList { wallet, program, address }.join(QLatin1Char('\n'));
+    return QString::fromLatin1(QCryptographicHash::hash(chain.toUtf8(), QCryptographicHash::Sha256).toHex());
+}
+
+QString StablecoinUiBackend::savedRecords(const QString& key, QVariantMap& records)
+{
+    Notes notes;
+    const QString problem = readNotes(notes);
+    records = notes.value(key);
+    return problem;
+}
+
+QString StablecoinUiBackend::changeRecords(const QString& key, const std::function<QString(QVariantMap&)>& change)
+{
+    if (key.isEmpty())
+        return QStringLiteral("records_unread");
+    const auto lock = notesLock();
+    if (!lock->tryLock(LOCK_MILLISECONDS))
+        return lock->error() == QLockFile::LockFailedError ? QStringLiteral("records_busy")
+                                                           : QStringLiteral("not_recorded");
+    Notes notes;
+    if (const QString problem = readNotes(notes); !problem.isEmpty())
+        return problem;
+    const QVariantMap before = notes.value(key);
+    QVariantMap records = before;
+    if (const QString refusal = change(records); !refusal.isEmpty())
+        return refusal;
+    if (records == before)
+        return {};
+    if (records.isEmpty())
+        notes.remove(key);
+    else
+        notes[key] = records;
+    return writeNotes(notes) ? QString() : QStringLiteral("not_recorded");
+}
+
+QString StablecoinUiBackend::saveRecord(const QVariantMap& context, const QVariantMap& record)
+{
+    const QString open = QStringLiteral("open");
+    return changeRecords(text(context, "recordKey"), [&](QVariantMap& records) {
+        const bool own = !records.contains(open)
+            || recordId(records.value(open).toMap()) == text(context, "recordId");
+        if (record.isEmpty()) {
+            if (own)
+                records.remove(open);
+            return QString();
+        }
+        // One that isn't settled is never overwritten. Another copy of the app sent it.
+        if (!own)
+            return QStringLiteral("records_taken");
+        records[open] = record;
+        return QString();
+    });
+}
+
+bool StablecoinUiBackend::readRecords()
+{
+    const QString wallet = m_flowWallet;
+    if (wallet.isEmpty())
+        return false;
+    const QString key = recordKey();
+    // The module's answer lets other calls in.
+    if (wallet != m_flowWallet)
+        return false;
+    QVariantMap records;
+    const QString problem = key.isEmpty() ? QStringLiteral("records_unread") : savedRecords(key, records);
+    m_recordKey = problem.isEmpty() ? key : QString();
+    setRecordsError(problem);
+    if (!problem.isEmpty()) {
+        m_recordsTimer.start();
+        return false;
+    }
+    const QVariantMap open = records.value(QStringLiteral("open")).toMap();
+    if (!open.isEmpty() && !m_flow->isRunning() && !m_flow->isUnknown())
+        m_flow->restore(open);
+    showEarlier(records);
+    return true;
+}
+
+void StablecoinUiBackend::setRecordsAside()
+{
+    if (recordsError() != QStringLiteral("records_damaged"))
+        return;
+    setAsideError(asideFailure());
+    readRecords();
+}
+
+QString StablecoinUiBackend::asideFailure()
+{
+    const auto lock = notesLock();
+    if (!lock->tryLock(LOCK_MILLISECONDS))
+        return lock->error() == QLockFile::LockFailedError ? QStringLiteral("records_busy")
+                                                           : QStringLiteral("aside_failed");
+    // Again now: another copy of the app may have done this, and sent something since.
+    Notes readable;
+    if (readNotes(readable) != QStringLiteral("records_damaged"))
+        return {};
+    // The damaged file stays in place, and keeps blocking, until there is a copy of it and
+    // a new one with all that can still be read: a transaction that is known stays known.
+    QFile damaged(notesFile());
+    if (!damaged.open(QIODevice::ReadOnly))
+        return QStringLiteral("aside_failed");
+    const QByteArray text = damaged.readAll();
+    if (damaged.error() != QFileDevice::NoError)
+        return QStringLiteral("aside_failed");
+    damaged.close();
+    const QString copy = QStringLiteral("%1.damaged-%2").arg(notesFile()).arg(QDateTime::currentMSecsSinceEpoch());
+    if (!replaceFile(copy, text))
+        return QStringLiteral("aside_failed");
+    if (!writeNotes(readable)) {
+        QFile::remove(copy);
+        return QStringLiteral("aside_failed");
+    }
+    return {};
+}
+
+QVariantMap StablecoinUiBackend::signerNonces(const QVariantMap& context)
+{
+    // The owner signs every operation and the payer pays for it, so both nonces move
+    // when it is included. Token accounts may sign too, but not always.
+    QVariantList ids { text(context, "ownerId") };
+    if (const QString payer = text(context, "feePayerId"); !ids.contains(payer))
+        ids << payer;
+    QVariantMap result = m_logos->stablecoin_module.accountNonces({ { QStringLiteral("accountIds"), ids } });
+    result[QStringLiteral("block")] = m_logos->lez_core.get_current_block_height();
+    return result;
+}
+
+void StablecoinUiBackend::showEarlier(const QVariantMap& records)
+{
+    QVariantList shown;
+    for (const QVariant& entry : records.value(QStringLiteral("givenUp")).toList()) {
+        const QVariantMap record = entry.toMap();
+        shown << QVariantMap { { QStringLiteral("kind"), text(record, "kind") },
+                               { QStringLiteral("ownerId"), text(record, "ownerId") },
+                               { QStringLiteral("transactionId"), text(record, "transactionId") },
+                               { QStringLiteral("mayBeIncluded"), OperationFlow::mayBeIncluded(record) } };
+    }
+    setEarlierTransactions(shown);
+}
+
+bool StablecoinUiBackend::checkEarlier()
+{
+    const QString key = m_recordKey;
+    QVariantMap records;
+    if (key.isEmpty() || !savedRecords(key, records).isEmpty())
+        return false;
+    const QString givenUp = QStringLiteral("givenUp");
+    const QVariantList entries = records.value(givenUp).toList();
+    if (entries.isEmpty()) {
+        showEarlier(records);
+        return true;
+    }
+    // By record: true if it can't be waiting any more, or the record completed.
+    QVariantMap checked;
+    for (const QVariant& entry : entries) {
+        QVariantMap record = entry.toMap();
+        // A receipt says it at once. The nonces were read after it was sent, perhaps after
+        // it was included, and then don't move for it any more.
+        if (const QString id = text(record, "transactionId"); !id.isEmpty()) {
+            const QString outcome = text(m_logos->stablecoin_module.transactionStatus(
+                { { QStringLiteral("transactionId"), id } }), "transactionStatus");
+            if (outcome == QStringLiteral("applied") || outcome == QStringLiteral("reverted")) {
+                checked[recordId(record)] = true;
+                continue;
+            }
+        }
+        const QVariantMap now = signerNonces(record.value(QStringLiteral("context")).toMap());
+        if (text(now, "status") != QStringLiteral("ok"))
+            return false;
+        const bool past = OperationFlow::isPast(record, now.value(QStringLiteral("nonces")).toMap());
+        checked[recordId(record)] = past ? QVariant(true) : QVariant(record);
+    }
+    const bool saved = changeRecords(key, [&](QVariantMap& current) {
+        QVariantList kept;
+        for (const QVariant& entry : current.value(givenUp).toList()) {
+            const QVariant found = checked.value(recordId(entry.toMap()), entry);
+            if (found.typeId() != QMetaType::Bool)
+                kept << found;
+        }
+        if (kept.isEmpty())
+            current.remove(givenUp);
+        else
+            current[givenUp] = kept;
+        records = current;
+        return QString();
+    }).isEmpty();
+    if (saved && key == m_recordKey)
+        showEarlier(records);
+    return saved;
+}
+
+void StablecoinUiBackend::stopWaiting()
+{
+    const QVariantMap record = m_flow->stopWaiting();
+    if (record.isEmpty())
+        return;
+    const QString open = QStringLiteral("open");
+    const QString givenUp = QStringLiteral("givenUp");
+    const QString key = text(record.value(QStringLiteral("context")).toMap(), "recordKey");
+    QVariantMap now;
+    const bool saved = changeRecords(key, [&](QVariantMap& records) {
+        if (recordId(records.value(open).toMap()) == recordId(record))
+            records.remove(open);
+        records[givenUp] = records.value(givenUp).toList() << QVariant(record);
+        now = records;
+        return QString();
+    }).isEmpty();
+    if (saved && key == m_recordKey)
+        showEarlier(now);
+    else
+        // Takes it up again if it couldn't be written down.
+        readRecords();
+    refreshProtocol();
+}
+
+bool StablecoinUiBackend::setFeePayer(QString accountId)
+{
+    return m_walletController->setFeePayer(accountId);
+}
+
+QVariantMap StablecoinUiBackend::withSettings(QVariantMap request) const
+{
+    // One percentage point is 10^25 in the module's fixed point, so this is exact.
+    const QString points = warningMarginPercent();
+    request[QStringLiteral("warningMargin")] = points == QStringLiteral("0")
+        ? points
+        : points + QString(25, QLatin1Char('0'));
+    return request;
+}
+
+void StablecoinUiBackend::refreshProtocol()
+{
+    // The module reads the chain through the open wallet's connection.
+    if (!m_walletController->state().canSubmit())
+        return;
+    const QVariantMap state = m_logos->stablecoin_module.protocolState();
+    // Keep the last good state on a failed read; the error says it may be old.
+    setProtocolError(text(state, "error"));
+    if (text(state, "status") == QStringLiteral("ok"))
+        setProtocol(state.value(QStringLiteral("protocol")).toMap());
+    const QVariantMap listed = m_logos->stablecoin_module.positions(withSettings({}));
+    setPositionsError(text(listed, "error"));
+    const bool read = text(listed, "status") == QStringLiteral("ok");
+    if (read) {
+        setPositions(listed.value(QStringLiteral("positions")).toList());
+        // The module names them in hex; everything else here is base58.
+        QVariantList unread;
+        for (const QVariant& account : listed.value(QStringLiteral("unreadAccounts")).toList())
+            unread << m_logos->lez_core.account_id_to_base58(account.toString());
+        setUnreadAccounts(unread);
+        m_accountNonces = listed.value(QStringLiteral("accountNonces")).toMap();
+    }
+    checkCaughtUp();
+    checkEarlier();
+    readHoldings();
+    // Last: until the token accounts are read, an empty list isn't "no tokens".
+    if (read && m_walletController->state().canSubmit())
+        setPositionsLoaded(true);
+}
+
+void StablecoinUiBackend::checkCaughtUp()
+{
+    if (m_awaitedOwner.isEmpty())
+        return;
+    const QString hex = m_logos->lez_core.account_id_from_base58(m_awaitedOwner);
+    if (positionsError().isEmpty() && !isBehind(m_awaitedNonce, m_accountNonces.value(hex).toString())) {
+        forgetAwaited();
+        return;
+    }
+    setBehindOwnerId(m_awaitedOwner);
+    if (++m_catchUpTries <= CATCH_UP_TRIES)
+        m_catchUpTimer.start();
+    else
+        setBehindExpired(true);
+}
+
+void StablecoinUiBackend::readHoldings()
+{
+    // An account that didn't answer is not an account without tokens: on a failed read keep
+    // the last list and say so.
+    const auto failed = [&](const QVariantMap& answer) {
+        if (text(answer, "status") == QStringLiteral("ok"))
+            return false;
+        setHoldingsError(text(answer, "error").isEmpty() ? QStringLiteral("backend_error")
+                                                         : text(answer, "error"));
+        return true;
+    };
+    QVariantMap listed = m_logos->token_module.walletTokenAccounts();
+    if (failed(listed))
+        return;
+    // lez_core's answer for an account it can't read is empty, and token_module takes that for
+    // an account that doesn't exist. So while the network is away it can say "ok" and leave
+    // accounts out. Believe that something is missing only if the network answers, and still
+    // says so afterwards.
+    const auto misses = [&](const QVariantList& known, const char* definition) {
+        QStringList ids;
+        bool any = false;
+        for (const QVariant& entry : listed.value(QStringLiteral("accounts")).toList()) {
+            ids << text(entry.toMap(), "accountId");
+            any = any || text(entry.toMap(), "definitionId") == text(protocol(), definition);
+        }
+        return !any || std::any_of(known.cbegin(), known.cend(), [&](const QVariant& holding) {
+            return !ids.contains(text(holding.toMap(), "id"));
+        });
+    };
+    if (misses(collateralHoldings(), "collateralDefinitionId")
+        || misses(stablecoinHoldings(), "stablecoinDefinitionId")) {
+        // Not when the module has just failed to answer: each call can take 20 seconds, and the
+        // app's notes are read only after it.
+        if (!protocolError().isEmpty() || !canReadAccounts()) {
+            setHoldingsError(QStringLiteral("account_read_failed"));
+            return;
+        }
+        listed = m_logos->token_module.walletTokenAccounts();
+        if (failed(listed))
+            return;
+    }
+    setHoldingsError({});
+    const auto of = [&](const QString& definition) {
+        QVariantList found;
+        for (const QVariant& entry : listed.value(QStringLiteral("accounts")).toList()) {
+            const QVariantMap holding = entry.toMap();
+            if (definition.isEmpty() || text(holding, "definitionId") != definition)
+                continue;
+            const QVariantMap row { { QStringLiteral("id"), text(holding, "accountId") },
+                                    { QStringLiteral("balance"), text(holding, "balanceRaw") } };
+            auto at = found.begin();
+            while (at != found.end()
+                   && !isLarger(text(row, "balance"), text(at->toMap(), "balance")))
+                ++at;
+            found.insert(at, row);
+        }
+        return found;
+    };
+    setCollateralHoldings(of(text(protocol(), "collateralDefinitionId")));
+    setStablecoinHoldings(of(text(protocol(), "stablecoinDefinitionId")));
+}
+
+bool StablecoinUiBackend::canReadAccounts()
+{
+    QVariantList ids;
+    const WalletAccountModel* accounts = accountModel();
+    for (int row = 0; row < accounts->rowCount(); ++row) {
+        const QModelIndex account = accounts->index(row);
+        if (accounts->data(account, WalletAccountModel::IsPublicRole).toBool())
+            ids << accounts->data(account, WalletAccountModel::AddressRole).toString();
+    }
+    return text(m_logos->stablecoin_module.accountNonces({ { QStringLiteral("accountIds"), ids } }), "status")
+        == QStringLiteral("ok");
+}
+
+bool StablecoinUiBackend::setWarningMargin(QString percentagePoints)
+{
+    if (!isMargin(percentagePoints))
+        return false;
+    settings().setValue(QStringLiteral("warningMarginPercent"), percentagePoints);
+    setWarningMarginPercent(percentagePoints);
+    refreshProtocol();
+    return true;
+}
+
+QString StablecoinUiBackend::prepareOwner()
+{
+    if (!m_walletController->state().canSubmit())
+        return {};
+    // Always public: nobody else could reach a position on a private account, so the
+    // protocol could never clear its debt.
+    // The wallet names a new account in hex. Positions are listed in base58, and the view
+    // matches the two.
+    for (const QVariant& position : positions())
+        if (text(position.toMap(), "ownerId") == m_unusedOwner)
+            m_unusedOwner.clear();
+    if (m_unusedOwner.isEmpty()) {
+        const QString created = m_walletController->createAccount(true);
+        if (!created.isEmpty())
+            m_unusedOwner = m_logos->lez_core.account_id_to_base58(created);
+    }
+    return m_unusedOwner;
+}
+
+QVariantMap StablecoinUiBackend::previewOperation(QVariantMap request)
+{
+    return m_logos->stablecoin_module.previewOperation(withSettings(request));
+}
+
+QVariantMap StablecoinUiBackend::projectPosition(QString ownerId, QString horizonMilliseconds)
+{
+    return m_logos->stablecoin_module.projectPosition(
+        withSettings({ { QStringLiteral("ownerId"), ownerId },
+                       { QStringLiteral("horizonMilliseconds"), horizonMilliseconds } }));
+}
+
+QString StablecoinUiBackend::submitBlocker() const
+{
+    const WalletUiState& state = m_walletController->state();
+    if (!state.canSubmit())
+        return QStringLiteral("wallet_unavailable");
+    if (!state.feePayerId.isEmpty())
+        return {};
+    return isBalanceUnread() ? QStringLiteral("fee_payer_unread") : QStringLiteral("fee_payer_required");
+}
+
+bool StablecoinUiBackend::isBalanceUnread() const
+{
+    // The wallet keeps a failed read as an empty balance; an account without any has "0".
+    const WalletAccountModel* accounts = accountModel();
+    for (int row = 0; row < accounts->rowCount(); ++row) {
+        const QModelIndex account = accounts->index(row);
+        if (accounts->data(account, WalletAccountModel::IsPublicRole).toBool()
+            && accounts->data(account, WalletAccountModel::BalanceRole).toString().isEmpty())
+            return true;
+    }
+    return false;
+}
+
+QStringList StablecoinUiBackend::stepsFor(const QVariantMap& request) const
+{
+    const QString operation = text(request, "operation");
+    const bool mints = isPositive(text(request, "stablecoinAmount"));
+    const bool needsHolding = text(request, "userStablecoinHoldingId").isEmpty();
+    // Minting needs an account that can hold the stablecoin already.
+    const QStringList holding = needsHolding ? QStringList { QStringLiteral("holding") } : QStringList();
+    if (operation == QStringLiteral("open"))
+        return mints ? QStringList { QStringLiteral("open") } + holding << QStringLiteral("mint")
+                     : QStringList { QStringLiteral("open") };
+    if (operation == QStringLiteral("mint"))
+        return QStringList(holding) << operation;
+    if (operation == QStringLiteral("deposit") || operation == QStringLiteral("withdraw")
+        || operation == QStringLiteral("repay"))
+        return { operation };
+    if (operation != QStringLiteral("close"))
+        return {};
+    for (const QVariant& entry : positions()) {
+        const QVariantMap position = entry.toMap();
+        if (text(position, "ownerId") != text(request, "ownerId"))
+            continue;
+        const QVariantMap standing = position.value(QStringLiteral("standing")).toMap();
+        QStringList steps;
+        if (isPositive(text(standing, "normalizedDebtAmount")))
+            steps << QStringLiteral("repay");
+        if (isPositive(text(standing, "collateralAmount")))
+            steps << QStringLiteral("withdraw");
+        return steps << QStringLiteral("close");
+    }
+    return {};
+}
+
+QVariantMap StablecoinUiBackend::submitStep(const QString& step, QVariantMap& request)
+{
+    auto& module = m_logos->stablecoin_module;
+    const Timeout timeout(SUBMIT_TIMEOUT_MILLISECONDS);
+    logos::CallError error;
+    if (text(request, "operation") == QStringLiteral("close")) {
+        // The chain decides what is next. If somebody else changed the position in the
+        // meantime, the module stops before it sends anything.
+        request[QStringLiteral("expectedStep")] = step;
+        QVariantMap result = submissionResult(module.repayAndCloseStep(request, &error, timeout), error);
+        if (text(result, "step") == QStringLiteral("done"))
+            return errorResult(QStringLiteral("position_changed"));
+        return result;
+    }
+    if (step == QStringLiteral("holding")) {
+        const QString owner = text(request, "ownerId");
+        const QVariantMap result = m_logos->token_module.initializeHolding(
+            text(protocol(), "stablecoinDefinitionId"), owner, text(request, "feePayerId"), &error, timeout);
+        request[QStringLiteral("userStablecoinHoldingId")] = owner;
+        return tokenResult(submissionResult(result, error));
+    }
+    if (step == QStringLiteral("mint") && text(request, "operation") != QStringLiteral("mint")) {
+        // The preview at the click was for the opening. That can be some blocks ago, so ask
+        // again whether the amount still holds, and until its own block.
+        const QVariantMap answer = previewOperation({ { QStringLiteral("operation"), step },
+            { QStringLiteral("ownerId"), text(request, "ownerId") },
+            { QStringLiteral("stablecoinAmount"), text(request, "stablecoinAmount") } });
+        if (text(answer, "status") != QStringLiteral("ok"))
+            return answer;
+        const QVariantMap preview = answer.value(QStringLiteral("preview")).toMap();
+        if (!preview.value(QStringLiteral("allowed")).toBool())
+            return errorResult(text(preview, "violation"));
+        if (!text(preview, "violationLater").isEmpty())
+            return errorResult(QStringLiteral("mint_too_late"));
+    }
+    QVariantMap submission = request;
+    const bool collateral = step != QStringLiteral("mint") && step != QStringLiteral("repay");
+    submission[QStringLiteral("amount")]
+        = text(request, collateral ? "collateralAmount" : "stablecoinAmount");
+    QVariantMap result;
+    if (step == QStringLiteral("open")) {
+        submission[QStringLiteral("initialCollateralAmount")] = submission[QStringLiteral("amount")];
+        result = module.openPosition(submission, &error, timeout);
+    } else if (step == QStringLiteral("deposit")) {
+        result = module.depositCollateral(submission, &error, timeout);
+    } else if (step == QStringLiteral("withdraw")) {
+        result = module.withdrawCollateral(submission, &error, timeout);
+    } else if (step == QStringLiteral("mint")) {
+        result = module.generateDebt(submission, &error, timeout);
+    } else if (step == QStringLiteral("repay")) {
+        result = module.repayDebt(submission, &error, timeout);
+    } else {
+        return errorResult(QStringLiteral("bad_request"));
+    }
+    return submissionResult(result, error);
+}
+
+QVariantMap StablecoinUiBackend::estimateFee(QVariantMap request)
+{
+    if (const QString blocker = submitBlocker(); !blocker.isEmpty())
+        return errorResult(blocker);
+    if (m_flow->isRunning() || m_flow->isUnknown())
+        return errorResult(QStringLiteral("operation_running"));
+    const QStringList steps = stepsFor(request);
+    if (steps.isEmpty())
+        return errorResult(QStringLiteral("bad_request"));
+    // token_module has no dry run, so the holding's own fee can't be estimated.
+    if (steps.first() == QStringLiteral("holding"))
+        return errorResult(QStringLiteral("estimate_unavailable"));
+    QVariantMap trial = withSettings(request);
+    trial[QStringLiteral("feePayerId")] = m_walletController->state().feePayerId;
+    trial[QStringLiteral("dryRun")] = true;
+    QVariantMap result = submitStep(steps.first(), trial);
+    result[QStringLiteral("transactions")] = QString::number(steps.size());
+    return result;
+}
+
+QVariantMap StablecoinUiBackend::startOperation(QVariantMap request)
+{
+    if (const QString blocker = submitBlocker(); !blocker.isEmpty())
+        return errorResult(blocker);
+    if (m_flow->isRunning())
+        return errorResult(QStringLiteral("operation_running"));
+    if (m_flow->isUnknown())
+        return errorResult(QStringLiteral("operation_unresolved"));
+    const QString owner = text(request, "ownerId");
+    if (owner.isEmpty())
+        return errorResult(QStringLiteral("bad_request"));
+    // Again now: another copy of the app may have sent something since.
+    if (!readRecords())
+        return errorResult(recordsError().isEmpty() ? QStringLiteral("wallet_unavailable") : recordsError());
+    if (m_flow->isRunning() || m_flow->isUnknown())
+        return errorResult(QStringLiteral("operation_unresolved"));
+
+    // The user agreed to what the preview showed. Ask again now: somebody else may have
+    // changed the position, or the administrator the rules.
+    const QVariantMap shown = request.take(QStringLiteral("shown")).toMap();
+    const int told = request.take(QStringLiteral("earlier")).toInt();
+    QVariantMap question = request.take(QStringLiteral("preview")).toMap();
+    if (question.isEmpty())
+        question = request;
+    // Neither may it be started without knowing of one that can still go through.
+    if (!checkEarlier())
+        return errorResult(QStringLiteral("account_read_failed"));
+    const int waiting = int(earlierTransactions().size());
+    const QString earlier = waiting > told ? QStringLiteral("earlier_waiting")
+        : waiting < told ? QStringLiteral("earlier_transaction") : QString();
+    question[QStringLiteral("shown")] = shown;
+    const QVariantMap answer = previewOperation(question);
+    if (text(answer, "status") != QStringLiteral("ok"))
+        return answer;
+    const QVariantMap preview = answer.value(QStringLiteral("preview")).toMap();
+    if (!earlier.isEmpty() || shown.isEmpty() || preview.value(QStringLiteral("changed")).toBool()
+        || !preview.value(QStringLiteral("allowed")).toBool()
+        || !text(preview, "violationLater").isEmpty()) {
+        QVariantMap result = errorResult(earlier.isEmpty() ? QStringLiteral("preview_changed") : earlier);
+        result[QStringLiteral("preview")] = preview;
+        refreshProtocol();
+        return result;
+    }
+
+    const bool closing = text(request, "operation") == QStringLiteral("close");
+    // Closing continues from what is left on the chain now, not at the last read.
+    if (closing) {
+        refreshProtocol();
+        request[QStringLiteral("maximumBurn")]
+            = text(question, "operation") == QStringLiteral("repay") ? text(question, "stablecoinAmount")
+                                                                     : QStringLiteral("0");
+    }
+    const QStringList steps = stepsFor(request);
+    if (steps.contains(QStringLiteral("holding"))) {
+        // Not having seen an account for the stablecoin is not the same as having none, and
+        // a second one would cost a fee and split what the user has.
+        readHoldings();
+        if (!holdingsError().isEmpty() || text(protocol(), "stablecoinDefinitionId").isEmpty())
+            return errorResult(QStringLiteral("holdings_unread"));
+        if (!stablecoinHoldings().isEmpty()) {
+            QVariantMap result = errorResult(QStringLiteral("holding_found"));
+            result[QStringLiteral("preview")] = preview;
+            return result;
+        }
+    }
+    if (steps.isEmpty())
+        return errorResult(closing ? QStringLiteral("position_not_found") : QStringLiteral("bad_request"));
+    request = withSettings(request);
+    request.remove(QStringLiteral("dryRun"));
+    request[QStringLiteral("feePayerId")] = m_walletController->state().feePayerId;
+    request[QStringLiteral("recordKey")] = m_recordKey;
+    // The reads above let other calls in.
+    if (m_flow->isRunning() || m_flow->isUnknown() || m_recordKey.isEmpty())
+        return errorResult(QStringLiteral("operation_running"));
+    if (owner == m_unusedOwner)
+        m_unusedOwner.clear();
+    m_flow->start(text(request, "operation"), owner, steps, request);
+    return { { QStringLiteral("status"), QStringLiteral("ok") }, { QStringLiteral("error"), QString() } };
+}
+
+void StablecoinUiBackend::dismissFlow()
+{
+    m_flow->clear();
+}

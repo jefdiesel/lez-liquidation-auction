@@ -16,6 +16,7 @@ struct TestLezCore {
         std::vector<std::uint8_t> message;
         std::string payer;
         std::vector<std::string> programs;
+        bool dry_run;
     };
     std::map<std::string, std::string> accounts;
     std::map<std::string, std::string> base58_ids;
@@ -23,6 +24,11 @@ struct TestLezCore {
     std::vector<Submission> submissions;
     std::vector<std::string> reads;
     std::string reply;
+    // Replies of one send each, before `reply` takes over.
+    std::vector<std::string> replies;
+    // What the next calls to send fail with, instead of a reply.
+    std::string send_error;
+    int send_timeout_ms = 0;
     std::string balance = "0";
     bool local_sequencer = false;
     int local_handle_checks = 0;
@@ -54,9 +60,18 @@ struct TestLezCore {
                                                 const std::vector<std::uint8_t>& message,
                                                 const std::string& payer,
                                                 const std::vector<std::string>& programs,
-                                                const std::string&, bool, logos::CallError*) {
-        submissions.push_back({ids, root, grants, message, payer, programs});
-        return reply;
+                                                const std::string&, bool dry_run, logos::CallError* error,
+                                                int timeout_ms = 0) {
+        submissions.push_back({ids, root, grants, message, payer, programs, dry_run});
+        send_timeout_ms = timeout_ms;
+        if (!send_error.empty()) {
+            error->code = send_error;
+            return {};
+        }
+        if (replies.empty()) return reply;
+        const auto next = replies.front();
+        replies.erase(replies.begin());
+        return next;
     }
 };
 struct LogosModules {

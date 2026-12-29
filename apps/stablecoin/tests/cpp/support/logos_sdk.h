@@ -1,0 +1,361 @@
+#pragma once
+
+#include <functional>
+#include <string>
+#include <utility>
+
+#include <QMap>
+#include <QStringList>
+#include <QVariantMap>
+
+// Test doubles for the generated module clients: a chain small enough to read, on which
+// a test decides when transactions land and what the wallet answers.
+
+namespace logos {
+struct CallError {
+    std::string code;
+    std::string message;
+    bool ok() const { return code.empty(); }
+};
+}
+
+struct Timeout {
+    int ms;
+    explicit Timeout(int milliseconds = 20000) : ms(milliseconds) {}
+};
+
+struct FakeChain {
+    struct Position {
+        int collateral = 0;
+        int debt = 0;
+    };
+    struct Sent {
+        QString step;
+        QString owner;
+        int nonce = 0;
+        int payerNonce = 0;
+        int amount = 0;
+        QString id;
+    };
+
+    QMap<QString, Position> positions;
+    QMap<QString, int> nonces;
+    QStringList unread;
+    int minimumRatio = 150;
+    // The transactions waiting for a block. One per owner and nonce, as in LEZ.
+    QList<Sent> pending;
+    QMap<QString, QString> receipts;
+    // Everything the wallet accepted, in order.
+    QList<Sent> accepted;
+    bool includeAtOnce = true;
+    bool revertNext = false;
+    // The chain took it, but the caller hears this instead of a transaction ID.
+    QString lostAnswer;
+    // The same, as a failure of the call itself.
+    std::string callError;
+    bool sequencerDown = false;
+    // Only what the protocol's own accounts hold can't be read.
+    bool protocolDown = false;
+    int nonceQuestions = 0;
+    bool receiptsUnavailable = false;
+    // Receipts stay "pending" although the state has moved on.
+    bool receiptsLag = false;
+    // The height, one higher at every question while blocks pass.
+    int block = 100;
+    bool blocksPass = true;
+    // Runs when the wallet is about to pick its nonces: what other clients do just then.
+    std::function<void()> beforeSend;
+    // The wallet refuses the next transaction with this, having sent nothing.
+    QString refuseNext;
+    int programInfoFailures = 0;
+    // Runs once, when the app reads the nonces for the note it is about to write.
+    std::function<void()> beforeNote;
+    // Seconds since the start, and how many of them add a unit to a debt. 0: no fee.
+    int now = 0;
+    int secondsPerUnit = 0;
+    int minimumDebt = 0;
+    int cost(int debt, int at) const { return debt == 0 || secondsPerUnit == 0 ? debt : debt + at / secondsPerUnit; }
+    // Reads show the chain as it was when this was set.
+    bool readsAreOld = false;
+    QMap<QString, Position> oldPositions;
+    QMap<QString, int> oldNonces;
+    int lastTimeout = 0;
+
+    void freezeReads()
+    {
+        readsAreOld = true;
+        oldPositions = positions;
+        oldNonces = nonces;
+    }
+    void apply(const Sent& sent)
+    {
+        ++nonces[sent.owner];
+        if (sent.owner != QStringLiteral("payer"))
+            ++nonces[QStringLiteral("payer")];
+        if (revertNext) {
+            revertNext = false;
+            receipts[sent.id] = QStringLiteral("reverted");
+            return;
+        }
+        receipts[sent.id] = QStringLiteral("applied");
+        Position& position = positions[sent.owner];
+        if (sent.step == QStringLiteral("open") || sent.step == QStringLiteral("deposit"))
+            position.collateral += sent.amount;
+        else if (sent.step == QStringLiteral("withdraw"))
+            position.collateral -= sent.amount;
+        else if (sent.step == QStringLiteral("mint"))
+            position.debt += sent.amount;
+        else if (sent.step == QStringLiteral("repay"))
+            position.debt -= qMin(position.debt, sent.amount);
+        else if (sent.step == QStringLiteral("close"))
+            positions.remove(sent.owner);
+        if (sent.step == QStringLiteral("holding") && positions.value(sent.owner).collateral == 0)
+            positions.remove(sent.owner);
+    }
+    void includePending()
+    {
+        const QList<Sent> block = pending;
+        pending.clear();
+        for (const Sent& sent : block)
+            apply(sent);
+    }
+    QVariantMap send(const QString& step, const QString& owner, int amount, logos::CallError* error, Timeout timeout)
+    {
+        lastTimeout = timeout.ms;
+        const auto refuse = [&](const QString& code) {
+            return QVariantMap { { QStringLiteral("status"), QStringLiteral("error") },
+                                 { QStringLiteral("error"), code } };
+        };
+        if (sequencerDown)
+            return refuse(QStringLiteral("submission_unknown"));
+        if (beforeSend)
+            beforeSend();
+        if (!refuseNext.isEmpty()) {
+            const QString code = refuseNext;
+            refuseNext.clear();
+            return refuse(code);
+        }
+        const int payerNonce = nonces.value(QStringLiteral("payer"));
+        for (const Sent& other : pending)
+            if ((other.owner == owner && other.nonce == nonces.value(owner)) || other.payerNonce == payerNonce)
+                return refuse(QStringLiteral("submission_unknown"));
+        const Sent sent { step, owner, nonces.value(owner), payerNonce, amount,
+                          QStringLiteral("tx%1").arg(accepted.size()) };
+        accepted << sent;
+        receipts[sent.id] = QStringLiteral("pending");
+        if (includeAtOnce)
+            apply(sent);
+        else
+            pending << sent;
+        if (!callError.empty() && error) {
+            error->code = callError;
+            callError.clear();
+            return {};
+        }
+        if (!lostAnswer.isEmpty()) {
+            const QString answer = lostAnswer;
+            lostAnswer.clear();
+            return refuse(answer);
+        }
+        return { { QStringLiteral("status"), QStringLiteral("ok") }, { QStringLiteral("error"), QString() },
+                 { QStringLiteral("transactionId"), sent.id } };
+    }
+};
+
+struct FakeStablecoinModule {
+    FakeChain* chain;
+
+    static QVariantMap ok(const QString& key = {}, const QVariant& value = {})
+    {
+        QVariantMap result { { QStringLiteral("status"), QStringLiteral("ok") }, { QStringLiteral("error"), QString() } };
+        if (!key.isEmpty())
+            result[key] = value;
+        return result;
+    }
+    static QVariantMap failed(const QString& error)
+    {
+        return { { QStringLiteral("status"), QStringLiteral("error") }, { QStringLiteral("error"), error } };
+    }
+    static QString owner(const QVariantMap& request) { return request.value(QStringLiteral("ownerId")).toString(); }
+    static int number(const QVariantMap& request, const char* key) { return request.value(QLatin1String(key)).toString().toInt(); }
+
+    QVariantMap standing(const FakeChain::Position& position) const
+    {
+        const int ratio = position.debt == 0 ? 0 : position.collateral * 100 / position.debt;
+        return { { QStringLiteral("collateralAmount"), QString::number(position.collateral) },
+                 { QStringLiteral("normalizedDebtAmount"), QString::number(position.debt) },
+                 { QStringLiteral("minimumRatio"), QString::number(chain->minimumRatio) },
+                 { QStringLiteral("ratio"), QString::number(ratio) },
+                 { QStringLiteral("status"), position.debt == 0 ? QStringLiteral("no_debt")
+                       : ratio < chain->minimumRatio ? QStringLiteral("below_minimum") : QStringLiteral("healthy") } };
+    }
+    QVariantMap programInfo()
+    {
+        if (chain->programInfoFailures > 0) {
+            --chain->programInfoFailures;
+            return {};
+        }
+        return ok(QStringLiteral("programIdHex"), QStringLiteral("program"));
+    }
+    QVariantMap protocolState()
+    {
+        if (chain->sequencerDown || chain->protocolDown) return failed(QStringLiteral("account_read_failed"));
+        return ok(QStringLiteral("protocol"), QVariantMap {
+            { QStringLiteral("collateralDefinitionId"), QStringLiteral("collateral") },
+            { QStringLiteral("stablecoinDefinitionId"), QStringLiteral("stable") } });
+    }
+    QVariantMap positions(const QVariantMap&)
+    {
+        if (chain->sequencerDown) return failed(QStringLiteral("account_read_failed"));
+        const auto& shown = chain->readsAreOld ? chain->oldPositions : chain->positions;
+        const auto& numbers = chain->readsAreOld ? chain->oldNonces : chain->nonces;
+        QVariantList rows;
+        QVariantMap nonces;
+        for (auto entry = shown.cbegin(); entry != shown.cend(); ++entry)
+            if (!chain->unread.contains(entry.key()))
+                rows << QVariantMap { { QStringLiteral("ownerId"), entry.key() },
+                                      { QStringLiteral("standing"), standing(entry.value()) } };
+        for (auto entry = numbers.cbegin(); entry != numbers.cend(); ++entry)
+            if (!chain->unread.contains(entry.key()))
+                nonces[QStringLiteral("hex-") + entry.key()] = QString::number(entry.value());
+        QVariantMap result = ok(QStringLiteral("positions"), rows);
+        result[QStringLiteral("unreadAccounts")] = QVariant(chain->unread).toList();
+        result[QStringLiteral("accountNonces")] = nonces;
+        return result;
+    }
+    QVariantMap accountNonces(const QVariantMap& request)
+    {
+        ++chain->nonceQuestions;
+        if (chain->sequencerDown) return failed(QStringLiteral("account_read_failed"));
+        if (chain->beforeNote && request.value(QStringLiteral("accountIds")).toList().size() > 1) {
+            const auto once = std::exchange(chain->beforeNote, nullptr);
+            once();
+        }
+        QVariantMap nonces;
+        for (const QVariant& id : request.value(QStringLiteral("accountIds")).toList())
+            nonces[id.toString()] = QString::number(chain->nonces.value(id.toString()));
+        return ok(QStringLiteral("nonces"), nonces);
+    }
+    QVariantMap previewOperation(const QVariantMap& request)
+    {
+        if (chain->sequencerDown) return failed(QStringLiteral("account_read_failed"));
+        const FakeChain::Position before = chain->positions.value(owner(request));
+        FakeChain::Position after = before;
+        const QString operation = request.value(QStringLiteral("operation")).toString();
+        after.collateral += number(request, "collateralAmount") * (operation == QStringLiteral("withdraw") ? -1 : 1);
+        after.debt += operation == QStringLiteral("repay") ? -qMin(after.debt, number(request, "stablecoinAmount"))
+                                                           : number(request, "stablecoinAmount");
+        QVariantMap preview {
+            { QStringLiteral("before"), standing(before) }, { QStringLiteral("after"), standing(after) },
+            { QStringLiteral("allowed"), after.debt == 0 || after.collateral * 100 >= after.debt * chain->minimumRatio } };
+        if (!preview[QStringLiteral("allowed")].toBool())
+            preview[QStringLiteral("violation")] = QStringLiteral("position_undercollateralized");
+        if (operation == QStringLiteral("repay") && chain->secondsPerUnit != 0) {
+            // As the module: what is left must be nothing or the minimum debt, now and
+            // still two minutes from now.
+            const auto accepted = [&](int at) {
+                const int left = chain->cost(before.debt, at) - number(request, "stablecoinAmount");
+                return left <= 0 || left >= chain->minimumDebt;
+            };
+            preview[QStringLiteral("allowed")] = accepted(chain->now);
+            if (accepted(chain->now) && !accepted(chain->now + 120))
+                preview[QStringLiteral("violationLater")] = QStringLiteral("debt_below_minimum");
+        }
+        QVariantMap answer = preview;
+        const QVariantMap shown = request.value(QStringLiteral("shown")).toMap();
+        // As the module: only what the user was told counts.
+        answer[QStringLiteral("changed")] = !shown.isEmpty()
+            && (shown.value(QStringLiteral("before")) != preview.value(QStringLiteral("before"))
+                || shown.value(QStringLiteral("after")) != preview.value(QStringLiteral("after")));
+        return ok(QStringLiteral("preview"), answer);
+    }
+    QVariantMap projectPosition(const QVariantMap&) { return ok(QStringLiteral("projection"), QVariantMap()); }
+    QVariantMap transactionStatus(const QVariantMap& request)
+    {
+        if (chain->receiptsUnavailable) return failed(QStringLiteral("receipt_unavailable"));
+        if (chain->sequencerDown) return failed(QStringLiteral("account_read_failed"));
+        if (chain->receiptsLag) return ok(QStringLiteral("transactionStatus"), QStringLiteral("pending"));
+        return ok(QStringLiteral("transactionStatus"),
+                  chain->receipts.value(request.value(QStringLiteral("transactionId")).toString(), QStringLiteral("pending")));
+    }
+    QVariantMap send(const char* step, const QVariantMap& request, const char* amount, logos::CallError* error, Timeout timeout)
+    {
+        if (request.value(QStringLiteral("dryRun")).toBool())
+            return ok(QStringLiteral("estimatedFee"), QStringLiteral("5"));
+        return chain->send(QLatin1String(step), owner(request), number(request, amount), error, timeout);
+    }
+    QVariantMap openPosition(const QVariantMap& r, logos::CallError* e = nullptr, Timeout t = Timeout()) { return send("open", r, "initialCollateralAmount", e, t); }
+    QVariantMap depositCollateral(const QVariantMap& r, logos::CallError* e = nullptr, Timeout t = Timeout()) { return send("deposit", r, "amount", e, t); }
+    QVariantMap withdrawCollateral(const QVariantMap& r, logos::CallError* e = nullptr, Timeout t = Timeout()) { return send("withdraw", r, "amount", e, t); }
+    QVariantMap generateDebt(const QVariantMap& r, logos::CallError* e = nullptr, Timeout t = Timeout()) { return send("mint", r, "amount", e, t); }
+    QVariantMap repayDebt(const QVariantMap& r, logos::CallError* e = nullptr, Timeout t = Timeout()) { return send("repay", r, "amount", e, t); }
+    QVariantMap repayAndCloseStep(const QVariantMap& request, logos::CallError* e = nullptr, Timeout t = Timeout())
+    {
+        if (!chain->positions.contains(owner(request)))
+            return ok(QStringLiteral("step"), QStringLiteral("done"));
+        const FakeChain::Position position = chain->positions.value(owner(request));
+        const QString step = position.debt != 0 ? QStringLiteral("repay")
+            : position.collateral != 0 ? QStringLiteral("withdraw") : QStringLiteral("close");
+        const QString expected = request.value(QStringLiteral("expectedStep")).toString();
+        if (!expected.isEmpty()
+            && (expected != step || step == QStringLiteral("repay") && position.debt > number(request, "maximumBurn")))
+            return failed(QStringLiteral("position_changed"));
+        QVariantMap submission = request;
+        submission[QStringLiteral("amount")] = QString::number(step == QStringLiteral("repay") ? position.debt : position.collateral);
+        QVariantMap result = send(step.toLatin1().constData(), submission, "amount", e, t);
+        result[QStringLiteral("step")] = step;
+        return result;
+    }
+};
+
+struct FakeTokenModule {
+    FakeChain* chain;
+    bool readable = true;
+    // As the real one while the sequencer is down: a failed read counts as an account that
+    // doesn't exist, so the list is short and says it is fine. This many lists are like that.
+    int emptyLists = 0;
+    // Whether the wallet has an account for the stablecoin.
+    bool hasStablecoin = true;
+
+    QVariantMap walletTokenAccounts()
+    {
+        if (!readable || chain->sequencerDown) return FakeStablecoinModule::failed(QStringLiteral("backend_error"));
+        if (emptyLists > 0) {
+            --emptyLists;
+            return FakeStablecoinModule::ok(QStringLiteral("accounts"), QVariantList());
+        }
+        const auto holding = [](const char* id, const char* definition) {
+            return QVariantMap { { QStringLiteral("accountId"), QLatin1String(id) },
+                                 { QStringLiteral("definitionId"), QLatin1String(definition) },
+                                 { QStringLiteral("balanceRaw"), QStringLiteral("1000") } };
+        };
+        QVariantList accounts { holding("collateralHolding", "collateral") };
+        if (hasStablecoin)
+            accounts << holding("stableHolding", "stable");
+        return FakeStablecoinModule::ok(QStringLiteral("accounts"), accounts);
+    }
+    QVariantMap initializeHolding(const QString&, const QString& owner, const QString&,
+                                  logos::CallError* error = nullptr, Timeout timeout = Timeout())
+    {
+        return chain->send(QStringLiteral("holding"), owner, 0, error, timeout);
+    }
+};
+
+struct FakeLezCore {
+    FakeChain* chain;
+    int get_current_block_height()
+    {
+        if (chain->sequencerDown)
+            return 0;
+        return chain->blocksPass ? ++chain->block : chain->block;
+    }
+    QString account_id_to_base58(const QString& id) { return id; }
+    QString account_id_from_base58(const QString& id) { return QStringLiteral("hex-") + id; }
+};
+
+struct LogosModules {
+    FakeChain chain;
+    FakeLezCore lez_core { &chain };
+    FakeTokenModule token_module { &chain };
+    FakeStablecoinModule stablecoin_module { &chain };
+};

@@ -1,0 +1,237 @@
+# Design decisions
+
+Newest last. Each entry is what was decided and why.
+
+1. **Public owner accounts only.** The program accepts a position on a private
+   account, but nobody else can name or reach it, so it could never be
+   liquidated and its debt could never be cleared. The app creates a new public
+   account for each position and offers nothing else. It says why on the open page.
+2. **One new account per position.** The position is identified by its owner
+   account, so a second position needs a second account. The app creates it when
+   the first amount is typed and reuses it until it holds a position.
+3. **Every number is computed in the core module and crosses as text.** QML has no
+   integer that holds a `u128`, its `int` is 32 bits, and Basecamp refuses `int`
+   arguments from QML. The QML inserts separators, shortens and joins text. The one
+   exception is drawing: a bar and a chart read percentages as floating point to
+   place pixels, and the exact text is beside them.
+4. **The module uses the program's own arithmetic.** Previews, maximums and
+   projections call `stablecoin_core`. A maximum is divided out and rounded down.
+   Tests compare it with the program's own check, for that amount and one more. At
+   runtime it is not checked again by itself: the preview of the amount does that,
+   and after it the wallet's dry run. Another client or the administrator can still
+   change the state before the transaction lands.
+5. **The button suggests an amount with a margin; the limit is only named.** The exact
+   maximum is true now and can be too much a moment later, because the fee accrues
+   until the transaction lands. So the limit the app names is the one that still holds
+   half an hour from now, while the check of an amount looks fifteen minutes ahead: that is how
+   long the app waits for a block before it stops an action halfway (32). The gap is
+   on purpose: with one time for both, an amount offered at one read is refused at the
+   next, one block later. A position at the limit falls below the minimum within
+   minutes to hours from the fee alone, so there is no "Max" for minting and
+   withdrawing: "Suggest" fills in what keeps the user's warning margin. A little more
+   than the named limit may pass the check; more than that is blocked with an
+   explanation: the program might take it now, but might refuse it on arrival and still
+   charge the network fee. The limit is good at every moment of the half hour, not only at
+   both ends: debt is stored in whole normalized units, so the largest possible mint goes
+   up and down by a unit as the fee grows. And the fee and the redemption price each stop
+   seven days after their last update: if one does so within the half hour, that moment
+   counts as well, also for the check fifteen minutes ahead. On small positions all these are
+   equal, because the fee of half an hour is far below one unit.
+6. **Rounding goes against the borrower.** Ratios, margins, times and the price at the
+   minimum round down. Debt, the redemption price, the minimum ratio, the fee and the
+   redemption rate round up. So the app never shows a position as safer than it is.
+   Shortened amounts are cut, not rounded, and the copy button gives the whole value.
+7. **The warning margin is in percentage points above the minimum,** 20 by default,
+   set on the Protocol page and stored on the device. An operation warns only when it
+   lowers the ratio into that margin. A deposit or a repayment that leaves the position
+   inside it says so, without asking for caution: it helped, and it may not be enough.
+   Above the margin the badge names the distance to the minimum, never "Safe".
+8. **Projections keep both rates as they are and take the worse of two futures.** The fee
+   goes on, because anybody can advance it. The redemption price needs a usable feed, so
+   a rising one is taken to go on rising, and a falling one to stop when the seven days
+   since its last update are over. The ratio over time and the time to the minimum both
+   use this, and the page says so. The first version assumed updates every seven days for
+   both. With a dead feed and a falling price it said "not in ten years" where the answer
+   was under nine months. The projection is redone when the position or any protocol value
+   changes, and shows the time it was calculated for. The search stops at ten years.
+9. **Repay and close is a sequence the chain drives.** The program has one operation
+   per transaction. Before each step the module reads the position and picks the
+   next: repay, withdraw, close. The app names the step it expects and the most it may
+   burn. If the position calls for another step, the module sends nothing and says so.
+   Stopping halfway leaves a valid position, and the same button continues from there
+   with a new preview.
+10. **Repaying in full authorises the debt as it will be in half an hour, and never more
+    than the preview showed.** The check asks whether the amount still clears the debt fifteen
+    minutes after the click, so the amount can be sent for fifteen minutes after it was filled
+    in. Authorising more costs nothing: the program burns only what is owed when the
+    transaction runs, and the account needs to hold only that. An amount that has become too
+    small leaves a rest below the minimum debt; the app then says to press "All" again, not
+    to use less. Debt another client adds after the preview is not repaid silently: the action
+    stops and shows the new amount. If the account holds less than the debt, the app says how
+    much is missing before anything is sent.
+11. **A receipt decides, not inclusion.** An included transaction can still have
+    been rejected by the program. The app asks the sequencer for the receipt, treats a
+    rejection as a failure, and reads the position again. When the network is silent, or
+    makes blocks without the transaction, it says that it does not know (22, 32).
+12. **A stale price feed is explained and disables nothing.** No borrower operation
+    reads the feed. It holds back changes of the redemption rate, and stops the redemption price
+    seven days after its last update; the notice says both. Disabling
+    actions would claim a rule the program does not have.
+13. **Frozen disables opening, minting, and withdrawing while there is debt,** the
+    three things the program rejects.
+14. **Preview on the page, no second dialog.** The preview sits between the amount and
+    the button, and the button stays off until the preview is for exactly the amounts
+    shown. A dialog would repeat the same numbers.
+15. **The fee estimate is the wallet's dry run** of the first transaction of an action.
+    Later ones can't be simulated then, because they depend on the earlier ones. The
+    wallet simulates each again when it is sent, and refuses one that would revert.
+16. **Amounts are whole base units.** The token program stores no decimals, so the app
+    does not invent a decimal point.
+17. **Risk wording names what can happen, in order of what the borrower can't
+    control:** the fee, the redemption price, the administrator, who can change the minimum,
+    the fee, the controller and the feed. It says that closing costs more stablecoins
+    than were minted, that this
+    version of the program can't take collateral, and that liquidation is planned.
+18. **The app sequences transactions in its C++ backend,** not in QML, so leaving a page
+    does not stop an action halfway.
+19. **The ratio uses the debt with its fraction, and so does the debt on the page.** The
+    program multiplies the stored debt by the accumulated fee and compares without
+    rounding (`collateralization_values` in `stablecoin_core`, called by
+    `assert_position_is_collateralized`). Rounding up to whole units happens only when
+    a repayment clears the debt. So 40,000 against 5,000.000004 is 799.99%, and the
+    app shows that debt, to a millionth, beside that ratio. The whole-unit cost of
+    clearing it, 5,001, has its own line.
+20. **"Done" waits for the chain to be read again.** The outcome of an action is shown
+    after the position was reread. If that read fails or still returns the state from
+    before the transaction, the page says so, turns its actions off and keeps
+    reading. "Before" is measured by the owner's nonce at submission, not by comparing
+    amounts, which another client can change back. After ten quick reads the actions
+    come back with a message that the numbers may be old: a borrower near the minimum
+    must be able to add collateral. A position counts as closed only after a confirmed close that a later
+    read agrees with; an account that couldn't be read is reported as that.
+21. **A failed trial run blocks.** If the wallet's dry run says that the program would
+    reject the transaction, the app shows the reason and doesn't offer to send it. The
+    button stays off until the dry run has answered.
+22. **"Unknown" is an outcome of its own.** The wallet can accept a transaction and still
+    report an error, or nothing in time. Only errors that are certain to come before
+    sending count as "not sent". Everything else is unknown, and no other action starts
+    until the chain settles it. A note is stored before the transaction is sent, so it
+    survives a restart of the app.
+23. **A receipt settles a transaction; without one, the nonces of its signers do.** A
+    transaction is valid for one nonce of each signer and doesn't expire. The wallet picks
+    the nonces when it sends and doesn't report them, so the app reads them before and again
+    after the wallet answered, and keeps the later ones. Once the wallet has answered, those can be too high but not too
+    low. Too high means that the app waits longer than it must; too low would declare a
+    transaction dead that still waits. Three ways to be wrong are left. (a) The call to the
+    wallet timed out, the wallet sends later all the same, and in between another transaction
+    of the same account lands. (b) The app stops while the wallet module still sends: the
+    module may pick later nonces than the ones the app wrote down. (c) Several sequencer nodes
+    answer and one lags: its nonces, or its missing receipt, are older than the chain. In all
+    three the app can take the transaction for replaced, or for settled with an outcome it
+    can't read, although it can still land. So it says "probably" in both, tells the user to check the position, and only then is a new action
+    possible. The wallet returning the nonce it signed with would close (a) and (b). Once a nonce is past them, the app waits for three
+    more blocks before it believes that no receipt will come, because state and receipts
+    needn't appear together. With an id the transaction was then replaced. Without one, the
+    app can only say that it isn't waiting any more. A nonce *lower* than before means
+    another network or one that started over: the app says so, and keeps the note.
+24. **Waiting can be stopped, with a warning that stays.** A sequencer can lose its queue,
+    and then no nonce ever moves. Three minutes after sending the user can stop waiting, and
+    the app says so from the start. Beside every later action it then names the old
+    transaction and says that it can still go through, until its nonce is used. An action
+    from a page that didn't show this is refused once. A rescue is not promised: LEZ
+    keeps one waiting transaction per account and nonce, the first it saw, so while the old
+    one waits the sequencer refuses a new one from the same position or fee payer.
+25. **The preview is redone at the click.** If the verdict, a warning, the amounts, the
+    minimum ratio or the stability fee changed, or the ratio moved by more than 1 part in
+    10,000, the new preview is shown and nothing is sent. The tolerance is there because the
+    fee moves the ratio all the time.
+26. **Check and send are not atomic.** Between the preview at the click and the moment the
+    wallet picks the nonce lie the module's reads and the wallet's simulation: up to
+    seconds, and more on a slow connection. `lez_core` has no way to name the nonce, so
+    another transaction of the same position that lands in that window is not noticed before
+    sending. What the wallet simulates is the state it sees, the program's own checks still
+    apply, and a repayment can't burn more than was agreed to. What the app concludes
+    afterwards doesn't depend on that window (23).
+27. **A number that could mean two things is refused.** "1,5" is not 15. Commas are
+    accepted only as complete groups of three digits.
+28. **Amounts are shown in full, up to 24 digits.** The token stores no decimals (16), and one
+    unit of a token with 18 of them is a number of 19 digits. "6.000 × 10²⁰" locked beside
+    200,000,000,000,000,000,000 owed can't be compared, and what was typed can't be checked
+    against it. Longer amounts are cut to four digits, amounts owed rounded up, except where a
+    before and after would look the same. On a phone a long amount goes on to the next line
+    after a separator; it is never cut off.
+29. **Not being able to read the notes is not the same as having none.** A note belongs to a
+    wallet, a program and a network. While one of the three isn't known, or the notes can't be
+    read, nothing can be sent and the app tries again. The address of the network is compared
+    in one spelling. The notes have a file of their own, not the settings: QSettings drops
+    what it can't read, never writes a damaged file again, and tells only the first object
+    that read it, so the app would have seen "no notes". The file starts with the number of
+    notes, so one that was cut off is noticed, and it is replaced as a whole when it changes.
+    Damage blocks until the user says that they checked their positions. The app then writes
+    a copy of the damaged file under another name, and after that puts a new one in its place
+    with every note it can still read, down to the single entry, so a transaction it knows of
+    goes on blocking. If either step fails, the damaged file is still there and still blocks,
+    and the app says so. A file it isn't allowed to read is named, with
+    what to do; there is no button, because permissions can be repaired without losing a note.
+    A note that isn't settled is never overwritten. A lock keeps running copies of the app
+    apart, also while damaged notes are set aside, and the copy that comes second is told that
+    another one has sent something. An earlier development build kept its notes in the
+    settings file; they are not read, since no build was released.
+30. **The preview of a closing holds still.** The amount to burn grows with the fee, and each
+    new amount needs a new trial by the wallet. It is renewed when the debt changed otherwise,
+    after a refusal at the click or in the preview, and at most every 90 seconds once the
+    trial has answered. The amount lasts fifteen minutes (10), so holding it for 90 seconds
+    can't make it too small. A refusal that was about the amount disappears when the new
+    amount is ready.
+31. **No mint while the token accounts are unknown.** A mint without a stablecoin account
+    makes one first. If the list of accounts couldn't be read, "none" would be a guess, and the
+    user would get a second account. So the mint, and an opening that mints, wait, with a
+    button to try again; the backend asks once more at the click.
+32. **A slow block is not a failure.** The public testnet makes a block about every minute and
+    has paused for about ten. An earlier version called a transaction unconfirmed after three
+    minutes, which there is an ordinary wait, and then left "Repay all and close" halfway.
+    Now the action goes on while the sequencer answers that the transaction still waits. It
+    becomes "unknown" after three minutes of silence, after ten blocks without the transaction
+    (and at least three minutes), or after fifteen minutes in any case. The page says that the
+    network is slow, and whether it made a block since. The user can stop waiting after three
+    minutes as before; the steps left are then not sent. If the confirmation comes within the
+    fifteen minutes, the next step follows, also after a silence. Later than that it doesn't:
+    the amounts were checked for that long (5, 10), and the user may have left. Several slow
+    blocks add up, so a mint after an opening is checked again before it is sent, and a closing
+    works out each step from the chain as it is then. After a
+    restart of the app nothing more is sent either. A step is sent only after the receipt of the one before
+    it, so waiting longer can't send anything twice.
+33. **An unread balance is not an empty account.** The shared wallet code keeps a failed read of a
+    balance as an empty text, and reads again only after a new block. On a slow network the
+    app would have said for minutes that nobody can pay the fee. It now says that the network
+    didn't answer, and asks again every half minute.
+34. **A limit says for how long it can be sent.** An offered amount holds for half an hour, but
+    the last fifteen minutes of that are for its block. So the page says "if you send it
+    within the next 15 minutes", which every read of the chain renews. After that the preview
+    refuses it before anything is sent, and the button beside the field gives a new one.
+35. **A missing token account is not believed at once.** `lez_core` gives an empty answer for an
+    account it can't read, and the token module takes that for an account that doesn't exist.
+    So during an outage it lists nothing and calls that fine, and a mint would have made a
+    second account for a stablecoin the user already holds. When an account the app knows is
+    missing, or there is none for one of the two tokens, it now checks that the network
+    answers for every public account of the wallet and then asks once more. If the network
+    doesn't answer, the last list stays, marked as unread.
+36. **A refusal is brought into view.** After a refused press the page scrolls just far enough to
+    show the message. Nothing else scrolls the page by itself.
+37. **The network says whether the fee payer has enough.** The sequencer holds a fee for all the
+    gas a transaction may use, and refuses one whose payer has less, when it is submitted. The
+    wallet's trial doesn't look at that. So the app sends, and tells the refusal apart from a
+    lost answer: nothing was accepted, and nothing waits. If the price rises after that and
+    before the block, the sequencer drops the transaction without a word; then 32 applies.
+38. **The flow and its card are shared, under a name of this app's own.** `OperationFlow` and the
+    card that shows it live in `apps/shared/operation` and know neither a core module nor this
+    app's words, so an app over another module can use them. The card isn't an ordinary shared
+    QML module. Basecamp runs all apps in one process, and Qt takes two types with the same name
+    and module for one, so the second app would get the first one's copy, whatever its version.
+    CMake therefore makes the module `Stablecoin.Operation` with the type `StableProgress` from
+    the shared file, and another app chooses other names.
+39. **What a module asks the sequencer itself is a crate, not a module call.** The receipt, and
+    the read that tells a missing account from an unread one, are in
+    `modules/shared/sequencer_reads`, with a read of several accounts' nonces. Another core
+    module can build them in without `stablecoin_module` installed. This module's own
+    `accountNonces` still asks `lez_core` first, which also works with an embedded sequencer.

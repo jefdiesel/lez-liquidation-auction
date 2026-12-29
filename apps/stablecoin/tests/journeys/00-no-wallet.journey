@@ -1,0 +1,42 @@
+# The first minutes without a wallet. Start Basecamp with an empty home and no
+# LEE_WALLET_HOME_DIR, with onboarding done. The recovery phrase is never in a picture.
+step The app opens and says that a wallet is needed
+eval backend.loadUiModule("stablecoin_ui")
+timeout 90000
+expectvisible stablecoinApp
+expectvisible walletConnectButton
+check stableEmpty :: title.indexOf("Connect a wallet") === 0
+look start
+
+step The protocol page works without a wallet, or says why not
+press stableProtocolTab
+check stableProtocolTab :: checked === true
+look protocol
+press stablePositionsTab
+
+step A wallet is made
+press walletConnectButton
+expectvisible walletPasswordField
+look create
+secret walletPasswordField
+secret walletConfirmPasswordField
+press createWalletButton
+expect walletMnemonic :: text.split(" ").length >= 12
+expectvisible walletBackupAcknowledgement
+on walletBackupAcknowledgement :: checked = true
+press walletContinueButton
+expectgone walletMnemonic
+expect stablecoinApp :: backend.isWalletOpen === true
+
+step The empty wallet is told what it needs
+check stableEmpty :: title === "No positions yet"
+look empty
+press stableOpenFirst
+expect stablecoinApp :: view === "open"
+check stableOpenCollateral :: visible
+check stableOpenSubmit :: enabled === false
+look open-page
+type stableOpenCollateral 1000
+check stableOpenSubmit :: enabled === false
+check stableOpenCollateral :: (function(i) { while (i && i.hint === undefined) i = i.parent; return i !== null && i.hint.indexOf("Protocol page") > 0 })(this)
+look nothing-to-lock

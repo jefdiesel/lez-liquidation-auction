@@ -300,3 +300,200 @@ LOGOS_TEST(unsigned_withdrawals_use_the_same_token_accounts_as_decimal_strings) 
         LOGOS_ASSERT(numeric.accounts == decimal.accounts);
     }
 }
+
+namespace {
+// The clock program of LEZ v0.4.1, 7timEoFDdtDAjQdKWNB5GFAHBAtZy6j1hfu6UKvjoki2.
+const std::string CLOCK_PROGRAM = "6665f6ce0a5369cce2cc5a6fd71fb08e4a4404d58420b1f82d690fd343f66147";
+// Clock data is the block id and the timestamp, both u64 little endian.
+void seedClock(Fixture& f) {
+    const auto clock = f.module.programInfo().at("clockIdHex").get<std::string>();
+    f.state(clock, CLOCK_PROGRAM, "01000000000000000100000000000000");
+}
+const std::string AMOUNT_100 = "64000000000000000000000000000000";
+const std::string AMOUNT_40 = "28000000000000000000000000000000";
+const std::string ZERO_16(32, '0');
+}  // namespace
+
+LOGOS_TEST(positions_lists_public_owners_and_reports_accounts_it_could_not_read) {
+    Fixture f;
+    f.seedEngine();
+    seedClock(f);
+    const std::string private_owner(64, '8');
+    const std::string unreadable(64, '9');
+    f.modules.lez_core.inventory.push_back({{"account_id", private_owner}, {"is_public", false}});
+    f.modules.lez_core.inventory.push_back({{"account_id", unreadable}, {"is_public", true}});
+    const auto position = "01" + TOKEN + COLLATERAL + AMOUNT_100 + AMOUNT_40 + "00";
+    f.state(OWNER, PROGRAM, position);
+    f.state(private_owner, PROGRAM, position);
+    f.modules.lez_core.accounts[unreadable] = "";
+    f.modules.lez_core.balance = "1";
+    const auto listed = f.module.positions(LogosMap::object());
+    LOGOS_ASSERT_EQ(listed.at("error"), json(""));
+    LOGOS_ASSERT_EQ(listed.at("positions").size(), 1u);
+    const auto& row = listed.at("positions").at(0);
+    LOGOS_ASSERT_EQ(row.at("ownerIdHex"), json(OWNER));
+    LOGOS_ASSERT_EQ(row.at("standing").at("ratioPercent"), json("250.00"));
+    LOGOS_ASSERT_EQ(listed.at("unreadAccounts"), json::array({unreadable}));
+}
+
+LOGOS_TEST(repay_and_close_picks_each_step_from_the_chain_and_ends_when_nothing_is_left) {
+    Fixture f;
+    f.seedEngine();
+    seedClock(f);
+    const std::string collateral_holding(64, '8');
+    const std::string stable_holding(64, '9');
+    const std::string stable = f.module.programInfo().at("stablecoinDefinitionIdHex");
+    f.modules.lez_core.inventory.push_back({{"account_id", stable_holding}, {"is_public", true}});
+    f.state(collateral_holding, TOKEN, "01" + COLLATERAL + ZERO_16);
+    f.state(stable_holding, TOKEN, "01" + stable + AMOUNT_40);
+    auto request = f.position();
+    request["userCollateralHoldingId"] = collateral_holding;
+    request["userStablecoinHoldingId"] = stable_holding;
+
+    // The engine's total debt is zero in the shared fixture, so repaying is refused
+    // before it is sent. The step is still named.
+    f.state(OWNER, PROGRAM, "01" + TOKEN + COLLATERAL + AMOUNT_100 + AMOUNT_40 + "00");
+    const auto repay = f.module.repayAndCloseStep(request);
+    LOGOS_ASSERT_EQ(repay.at("step"), json("repay"));
+    LOGOS_ASSERT_EQ(repay.at("amount"), json("40"));
+    LOGOS_ASSERT_EQ(repay.at("error"), json("total_debt_arithmetic_error"));
+    LOGOS_ASSERT(f.modules.lez_core.submissions.empty());
+
+    f.state(OWNER, PROGRAM, "01" + TOKEN + COLLATERAL + AMOUNT_100 + ZERO_16 + "00");
+    const std::string vault = f.module.positionAccount(f.position()).at("position").at("vaultIdHex");
+    f.state(vault, TOKEN, "01" + COLLATERAL + AMOUNT_100);
+    const auto withdraw = f.module.repayAndCloseStep(request);
+    LOGOS_ASSERT_EQ(withdraw.at("step"), json("withdraw"));
+    LOGOS_ASSERT_EQ(withdraw.at("amount"), json("100"));
+    LOGOS_ASSERT_EQ(withdraw.at("transactionId"), json(TX));
+
+    f.state(OWNER, PROGRAM, "01" + TOKEN + COLLATERAL + ZERO_16 + ZERO_16 + "00");
+    LOGOS_ASSERT_EQ(f.module.repayAndCloseStep(request).at("step"), json("close"));
+    LOGOS_ASSERT_EQ(f.modules.lez_core.submissions.size(), 2u);
+
+    f.modules.lez_core.accounts.erase(OWNER);
+    LOGOS_ASSERT_EQ(f.module.repayAndCloseStep(request).at("step"), json("done"));
+    LOGOS_ASSERT_EQ(f.modules.lez_core.submissions.size(), 2u);
+}
+
+LOGOS_TEST(a_dry_run_reports_the_fee_and_a_refusal_keeps_the_wallets_reason) {
+    Fixture f;
+    f.state(OWNER, PROGRAM, "01" + TOKEN + COLLATERAL + std::string(66, '0'));
+    auto request = f.position();
+    request["dryRun"] = true;
+    f.modules.lez_core.reply =
+        R"({"success":true,"tx_hash":null,"is_dry_run":true,"dry_run":{"fee_at_head":"1234","revert_reason":null}})";
+    const auto estimate = f.module.closePosition(request);
+    LOGOS_ASSERT_EQ(estimate.at("estimatedFee"), json("1234"));
+    LOGOS_ASSERT_EQ(estimate.at("wouldRevert"), json(false));
+    LOGOS_ASSERT(f.modules.lez_core.submissions.back().dry_run);
+
+    // The real send reports only a number, so the module asks again what the rule was.
+    request.erase("dryRun");
+    f.modules.lez_core.replies = {
+        R"({"success":false,"error":"wallet FFI error 26"})",
+        R"({"success":true,"dry_run":{"fee_at_head":"1234","revert_reason":"Position has debt"}})"};
+    const auto refused = f.module.closePosition(request);
+    LOGOS_ASSERT_EQ(refused.at("error"), json("would_revert"));
+    LOGOS_ASSERT_EQ(refused.at("reason"), json("Position has debt"));
+    const auto& sent = f.modules.lez_core.submissions;
+    LOGOS_ASSERT_EQ(sent.size(), 3u);
+    LOGOS_ASSERT(!sent.at(1).dry_run && sent.at(2).dry_run);
+}
+
+LOGOS_TEST(a_send_that_may_have_been_accepted_is_never_called_not_sent) {
+    Fixture f;
+    f.state(OWNER, PROGRAM, "01" + TOKEN + COLLATERAL + std::string(66, '0'));
+    for (const auto& [code, error] : std::vector<std::pair<std::string, std::string>>{
+             {"timeout", "submission_unknown"},
+             {"transport_error", "submission_unknown"},
+             {"call_failed", "submission_unknown"},
+             {"object_unavailable", "wallet_submission_failed"}}) {
+        f.modules.lez_core.send_error = code;
+        LOGOS_ASSERT_EQ(f.module.closePosition(f.position()).at("error"), json(error));
+    }
+    f.modules.lez_core.send_error.clear();
+    // Longer than the 20 seconds a call gets by default.
+    LOGOS_ASSERT(f.modules.lez_core.send_timeout_ms > 60000);
+    for (const auto& [number, error] : std::vector<std::pair<std::string, std::string>>{
+             {"8", "submission_unknown"}, {"9", "submission_unknown"}, {"14", "submission_unknown"},
+             {"99", "submission_unknown"}, {"7", "submission_unknown"}, {"123", "submission_unknown"},
+             {"3", "wallet_submission_failed"}, {"21", "fee_payer_short"}}) {
+        f.modules.lez_core.reply = R"({"success":false,"error":"wallet FFI error )" + number + "\"}";
+        LOGOS_ASSERT_EQ(f.module.closePosition(f.position()).at("error"), json(error));
+    }
+    for (const auto& garbled : {"", "not json", R"({"success":true})", R"({"success":true,"tx_hash":"abc"})"}) {
+        f.modules.lez_core.reply = garbled;
+        LOGOS_ASSERT_EQ(f.module.closePosition(f.position()).at("error"), json("submission_unknown"));
+    }
+}
+
+LOGOS_TEST(closing_sends_nothing_when_it_is_not_the_step_or_the_cost_agreed_to) {
+    Fixture f;
+    f.seedEngine();
+    seedClock(f);
+    const std::string stable_holding(64, '9');
+    const std::string stable = f.module.programInfo().at("stablecoinDefinitionIdHex");
+    f.modules.lez_core.inventory.push_back({{"account_id", stable_holding}, {"is_public", true}});
+    f.state(stable_holding, TOKEN, "01" + stable + AMOUNT_40);
+    auto request = f.position();
+    request["userStablecoinHoldingId"] = stable_holding;
+    request["userCollateralHoldingId"] = stable_holding;
+
+    // Debt came back after the repayment.
+    f.state(OWNER, PROGRAM, "01" + TOKEN + COLLATERAL + AMOUNT_100 + AMOUNT_40 + "00");
+    request["expectedStep"] = "withdraw";
+    const auto other = f.module.repayAndCloseStep(request);
+    LOGOS_ASSERT_EQ(other.at("error"), json("position_changed"));
+    LOGOS_ASSERT_EQ(other.at("step"), json("repay"));
+    // More debt than the user agreed to repay.
+    request["expectedStep"] = "repay";
+    request["maximumBurn"] = "39";
+    LOGOS_ASSERT_EQ(f.module.repayAndCloseStep(request).at("error"), json("position_changed"));
+    LOGOS_ASSERT(f.modules.lez_core.submissions.empty());
+    // At the cost agreed to it gets as far as before.
+    request["maximumBurn"] = "40";
+    LOGOS_ASSERT_EQ(f.module.repayAndCloseStep(request).at("error"), json("total_debt_arithmetic_error"));
+
+    f.state(OWNER, PROGRAM, "01" + TOKEN + COLLATERAL + ZERO_16 + ZERO_16 + "00");
+    request["expectedStep"] = "close";
+    LOGOS_ASSERT_EQ(f.module.repayAndCloseStep(request).at("transactionId"), json(TX));
+    LOGOS_ASSERT_EQ(f.modules.lez_core.submissions.size(), 1u);
+}
+
+LOGOS_TEST(nonces_come_from_the_read_that_shows_the_position) {
+    Fixture f;
+    f.seedEngine();
+    seedClock(f);
+    f.state(OWNER, PROGRAM, "01" + TOKEN + COLLATERAL + AMOUNT_100 + AMOUNT_40 + "00");
+    LOGOS_ASSERT_EQ(f.module.positions(LogosMap::object()).at("accountNonces").at(OWNER), json("1"));
+    const auto nonces = f.module.accountNonces({{"accountIds", {OWNER, PAYER}}});
+    LOGOS_ASSERT_EQ(nonces.at("nonces"), json({{OWNER, "1"}, {PAYER, "0"}}));
+    f.modules.lez_core.accounts[PAYER] = "";
+    f.modules.lez_core.balance = "1";
+    LOGOS_ASSERT_EQ(f.module.accountNonces({{"accountIds", {OWNER, PAYER}}}).at("error"),
+                    json("account_read_failed"));
+}
+
+LOGOS_TEST(one_position_that_cannot_be_shown_does_not_hide_the_others) {
+    Fixture f;
+    f.seedEngine();
+    seedClock(f);
+    const std::string other(64, '8');
+    f.modules.lez_core.inventory.push_back({{"account_id", other}, {"is_public", true}});
+    f.state(OWNER, PROGRAM, "01" + TOKEN + COLLATERAL + AMOUNT_100 + AMOUNT_40 + "00");
+    // A position in a collateral token this protocol doesn't use.
+    f.state(other, PROGRAM, "01" + TOKEN + TOKEN + AMOUNT_100 + AMOUNT_40 + "00");
+    const auto listed = f.module.positions(LogosMap::object());
+    LOGOS_ASSERT_EQ(listed.at("status"), json("ok"));
+    LOGOS_ASSERT_EQ(listed.at("positions").size() + listed.at("unreadAccounts").size(), 2u);
+    LOGOS_ASSERT_EQ(listed.at("positions").at(0).at("ownerIdHex"), json(OWNER));
+}
+
+LOGOS_TEST(a_receipt_is_never_guessed_without_an_endpoint) {
+    Fixture f;
+    ScopedEnvironment endpoint("STABLECOIN_SEQUENCER_RPC_URL", nullptr);
+    f.modules.lez_core.local_sequencer = true;
+    LOGOS_ASSERT_EQ(f.module.transactionStatus({{"transactionId", TX}}).at("error"),
+                    json("receipt_unavailable"));
+}

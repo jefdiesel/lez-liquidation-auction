@@ -1,0 +1,111 @@
+# Stablecoin UI
+
+A Basecamp app for stablecoin positions: lock collateral, mint against it, see how
+close a position is to its minimum, repay, and close. It is a view over
+[`stablecoin_module`](../../modules/stablecoin/README.md), which does all the
+arithmetic, and `token_module`, which finds and creates token accounts.
+
+- [`MAP.md`](MAP.md): RFP-033 item by item, what exists, and what this demo leaves out.
+- [`DECISIONS.md`](DECISIONS.md): why it works the way it does.
+
+It manages positions on **public** owner accounts only. A position on a private
+account can't be reached by anyone else, so its debt could never be cleared.
+
+## What it keeps on the device
+
+In plain text, in the folder `Logos` of the user's configuration folder (on macOS in
+`Library/Preferences`):
+
+- in the settings `StablecoinUI`, the warning margin and the shared wallet settings;
+- in `StablecoinUI.transactions`, for each combination of wallet file, program and network, named by a hash of the three, a
+  note about the transaction that isn't settled yet and about those the user stopped waiting
+  for: which action, the position's account, the fee payer, the token accounts and amounts,
+  the transaction id, the signers' nonces and the time it was sent.
+
+The amounts and accounts are public on the chain, but the note links them to this device and
+wallet. No key or password is in it. A note is removed when its transaction is settled. A
+damaged file is kept as `StablecoinUI.transactions.damaged-<time>`.
+
+## Known limits
+
+- **A network pause of more than 30 minutes can cost a fee.** Offered amounts count from the
+  last block the app has read, and hold for half an hour. If the network makes no block for
+  longer than that, an amount at the limit can be too much by the time it lands. The program
+  then refuses it: nothing changes in the position, but the network fee is still charged.
+- **Amounts are in base units.** The chain doesn't say how many decimals a token has, and the
+  app doesn't guess.
+- **"If nothing changes" can be some minutes older than the rest of the page.** It is worked
+  out again when the position or the protocol changes, and names its own time.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `src/StablecoinUiBackend.*` | The view contract: wallet session, chain state, one user action at a time |
+| [`../shared/operation`](../shared/operation) | An action as a sequence of transactions, each confirmed by its receipt, and the card that shows it. Other apps can use both; `qml/parts/StableFlow.qml` holds this app's words for it |
+| `qml/pages` | Positions, one position, open, protocol |
+| `qml/parts` | Shared pieces. `StableText.js` holds the wording of every error |
+
+## Build
+
+From the repository root:
+
+```bash
+nix build .#stablecoin-ui-install-portable   # for Basecamp's bundles
+nix run .#stablecoin-ui                      # the app in Basecamp's development launcher
+```
+
+Only the root flake builds this app. It needs `lez_core` 0.8.1 at commit
+`c4a403de`: an earlier build with the same version drops actor authorization.
+
+## Try it on a local chain
+
+`tests/local-chain.sh` starts a standalone sequencer on `127.0.0.1`, makes a throwaway
+wallet that holds the collateral token, and deploys the programs:
+
+```bash
+LEZ_DIR=<logos-execution-zone at v0.4.1> WORK_DIR=<empty folder> \
+  apps/stablecoin/tests/local-chain.sh
+```
+
+Start Basecamp with the variables it writes to `$WORK_DIR/basecamp.env`. The module
+hosts read `STABLECOIN_PROGRAM_ID`, `TWAP_ORACLE_PROGRAM_ID`, `TOKEN_PROGRAM_ID` and
+`STABLECOIN_SEQUENCER_RPC_URL`.
+
+## Tests
+
+```bash
+scripts/test-apps.sh stablecoin    # C++ tests of the backend and the sequence, and QML tests
+```
+
+`tests/positions.mjs` drives the running app through the QML inspector against that local
+chain: open, mint, open with a mint, deposit, repay a part, withdraw, a refused mint, a
+full repayment that is short, and repay in full and close. After each operation it compares
+the page with the chain, read with the `wallet` command and not through the app. Then it
+submits the limits the app names, and sends one unit more straight to the program with
+`tests/local-direct.sh`, which must refuse it. It expects a fresh chain. Start a Basecamp with the inspector, with `basecamp.env`, then:
+
+```bash
+nix build .#test-framework -o result-mcp
+set -a; . "$WORK_DIR/basecamp.env"; set +a
+LOGOS_QT_MCP=$PWD/result-mcp node apps/stablecoin/tests/positions.mjs
+```
+
+`tests/interruptions.mjs` covers what goes wrong between a click and a block: a second client
+changing the position after the preview and between closing steps, a transaction that is
+included and reverts, a sequencer that pauses, an app that restarts. The top of the file
+says what it needs besides the variables above.
+
+`tests/large.mjs` runs the main actions with debts of 1,000,000,000 and more, each clicked some
+blocks after its preview.
+
+`tests/loan.mjs` runs one loan from opening to closing on any network, also a slow one, one
+step per case. It writes each transaction with its block and what the network holds after it.
+The top of the file says what the wallet needs.
+
+`tests/newcomer.mjs` is the first mint of a wallet that never held the stablecoin.
+`tests/local-newcomer.sh` makes that wallet on the running local chain; start Basecamp with
+the `basecamp.env` it writes.
+
+`tests/local-admin.sh` freezes the protocol or changes its limits on that chain, to see
+the frozen, stale and below-minimum states.

@@ -1,0 +1,291 @@
+.pragma library
+
+// Text only. Every amount, ratio and time arrives as a decimal string and stays one:
+// these functions insert separators, cut and join, and never calculate.
+
+function clean(value) {
+    return String(value === undefined || value === null ? "" : value)
+}
+
+// What a person may type as a whole number: "1234567", or "1,234,567" with one kind of
+// separator between groups of three. Anything else is empty: "1,5" is not 15, and
+// "1.234" could be a decimal.
+function digitsOf(typed) {
+    var text = clean(typed).trim()
+    if (!/^[0-9]+$/.test(text)) {
+        if (!/^[1-9][0-9]{0,2}([,_' \u00a0\u202f][0-9]{3})+$/.test(text))
+            return ""
+        var separators = text.replace(/[0-9]/g, "")
+        if (separators.split(separators[0]).join("") !== "")
+            return ""
+        text = text.replace(/[^0-9]/g, "")
+    }
+    return text.replace(/^0+(?=[0-9])/, "")
+}
+
+function isZero(value) {
+    return /^0*$/.test(clean(value))
+}
+
+function group(value) {
+    var text = clean(value)
+    var dot = text.indexOf(".")
+    var whole = dot < 0 ? text : text.slice(0, dot)
+    return whole.replace(/\B(?=(\d{3})+(?!\d))/g, ",") + (dot < 0 ? "" : text.slice(dot))
+}
+
+var SUPERSCRIPT = ["⁰", "¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹"]
+
+function scaled(digits, length) {
+    var power = String(length - 1).split("").map(function(d) { return SUPERSCRIPT[Number(d)] })
+    return digits[0] + "." + digits.slice(1, 4) + " × 10" + power.join("")
+}
+
+// Up to 24 digits in full, because amounts beside each other must be easy to compare, and
+// a token with 18 decimals needs 19 for one of it. Longer ones are cut (not rounded) to four
+// digits: 1.234 × 10²⁵. The whole value is one copy away.
+function amount(value) {
+    var text = clean(value)
+    return isShortened(text) ? scaled(text, text.length) : group(text)
+}
+
+// An amount owed or missing: in full as long as it can be read, and then rounded up. A
+// cut one would name less than it takes.
+function owed(value) {
+    var text = clean(value)
+    if (!isShortened(text))
+        return group(text)
+    if (/^[0-9]{4}0*$/.test(text))
+        return scaled(text, text.length)
+    // The four digits shown, counted one up.
+    var head = String(Number(text.slice(0, 4)) + 1)
+    return scaled(head, text.length + head.length - 4)
+}
+
+// Two amounts to compare. Shortened they can look the same although they differ; then
+// both are shown in full.
+function pair(before, after) {
+    var a = clean(before), b = clean(after)
+    return a !== b && amount(a) === amount(b) ? [group(a), group(b)] : [amount(a), amount(b)]
+}
+
+// The same text, which may go on to the next line after a separator.
+function breakable(text) {
+    return clean(text).replace(/,(?=[0-9])/g, ",\u200b")
+}
+
+function isShortened(value) {
+    return /^[0-9]{25,}$/.test(clean(value))
+}
+
+function percent(value) {
+    var text = clean(value)
+    if (text === "")
+        return "–"
+    var whole = text.replace("-", "").split(".")[0]
+    return whole.length > 5 ? qsTr("over 100,000%") : group(text) + "%"
+}
+
+function shortId(id) {
+    var text = clean(id)
+    return text.length > 13 ? text.slice(0, 6) + "…" + text.slice(-4) : text
+}
+
+function plural(count, one, many) {
+    return clean(count) === "1" ? one : many
+}
+
+// The rule behind an error code, in words a first-time borrower can act on.
+function explain(code, reason) {
+    switch (clean(code)) {
+    case "": return ""
+    case "protocol_frozen":
+        return qsTr("The protocol is frozen. Opening, minting, and withdrawing while you have debt are switched off until it is unfrozen. You can still deposit, repay and close.")
+    case "position_undercollateralized":
+        return qsTr("This would put the position below the minimum ratio. Use a smaller amount, or add collateral first.")
+    case "debt_below_minimum":
+        return qsTr("A position's debt must be either zero or at least the protocol's minimum debt. Change the amount, or repay everything.")
+    case "debt_ceiling_exceeded":
+        return qsTr("The protocol has reached the most it may lend in total. Use a smaller amount or try later.")
+    case "withdraw_amount_exceeds_collateral":
+        return qsTr("That is more collateral than the position holds.")
+    case "insufficient_collateral_balance":
+        return qsTr("The account you are paying from doesn't hold that much collateral.")
+    case "insufficient_stablecoin_balance":
+        return qsTr("The account you are repaying from doesn't hold enough stablecoins. The fee makes a full repayment cost a little more than you minted.")
+    case "redemption_price_zero":
+        return qsTr("The redemption price has fallen to zero, so the program refuses this operation.")
+    case "no_debt": return qsTr("There is no debt to repay.")
+    case "no_collateral": return qsTr("There is no collateral to withdraw.")
+    case "already_initialized": return qsTr("This account already has a position.")
+    case "collateral_amount_overflow":
+    case "normalized_debt_overflow":
+    case "stablecoin_supply_overflow":
+        return qsTr("That amount is larger than the program can store.")
+    case "repayment_too_small":
+        return qsTr("That is too little to lower the debt: the program would take the stablecoins and leave the debt as it is. Use a larger amount.")
+    case "invalid_numeric_value": return qsTr("Enter a whole number, digits only.")
+    case "wallet_unavailable": return qsTr("Connect your wallet first.")
+    case "fee_payer_unread":
+        return qsTr("The network didn't answer when the app asked for your balances, so it doesn't know yet which account can pay the network fee. Nothing was sent. It asks again within half a minute.")
+    case "fee_payer_read":
+        return qsTr("The app has read your balances now. Nothing was sent. Press the button again.")
+    case "fee_payer_required":
+        return qsTr("No public account in this wallet can pay the network fee. Fund one, then choose it as the fee payer in the wallet menu.")
+    case "wallet_submission_failed":
+        return clean(reason) !== ""
+            ? qsTr("The wallet tested the transaction and did not send it: %1").arg(reason)
+            : qsTr("The wallet did not send the transaction, and gave no reason.")
+    case "fee_payer_short":
+        return qsTr("The account that pays the network fee doesn't hold enough for it. The network sets aside more than the fee usually comes to, and gives the rest back. Nothing was sent. Add to that account, or choose another fee payer in the wallet menu.")
+    case "preview_changed":
+        return qsTr("Something changed since you saw this: the position, the protocol's rules or the price. Nothing was sent. Look at the new numbers, then press the button again.")
+    case "earlier_transaction":
+        return qsTr("An earlier transaction you stopped waiting for has been settled since: it went through, or another one took its place. Nothing new was sent. Look at the position as it is now, then press the button again.")
+    case "earlier_waiting":
+        return qsTr("An earlier transaction you stopped waiting for can still go through. Nothing new was sent. Read the notice about it, then press the button again if you want to go on.")
+    case "records_unread":
+        return qsTr("The app can't tell yet whether an earlier transaction is still on its way, so it sends nothing. It needs the network's address, the program and its own notes on this device for that, and keeps trying.")
+    case "records_damaged":
+        return qsTr("The app's notes about sent transactions on this device are damaged: %1. One may still be on its way. Compare your positions with what you last did, and wait a few minutes if you sent something recently. When you go on, the app keeps the damaged file under another name and takes over what it can still read.").arg(clean(reason))
+    case "records_denied":
+        return qsTr("The app isn't allowed to read its notes about sent transactions: %1. Until it can, it can't tell whether one is still on its way, so it sends nothing. Give your user permission to read and write that file and its folder. The app tries again by itself.").arg(clean(reason))
+    case "aside_failed":
+        return qsTr("That didn't work, and nothing was changed: the app couldn't keep a copy of the damaged file and write a new one. Check that the disk isn't full and that the app may write to this file and its folder: %1. Then try again.").arg(clean(reason))
+    case "records_busy":
+        return qsTr("Another running copy of this app is using the notes about sent transactions. Nothing was sent from here. Try again in a moment.")
+    case "records_taken":
+        return qsTr("Another running copy of this app just sent a transaction that isn't settled yet. Nothing was sent from here. Wait until it is settled, then look at the position again.")
+    case "holdings_unread":
+        return qsTr("Your token accounts couldn't be read, so the app can't tell whether you already have one for this stablecoin. Nothing was sent. It keeps trying.")
+    case "holding_found":
+        return qsTr("The app has now found your account for this stablecoin and will use it. Nothing was sent. Look at the preview, then press the button again.")
+    case "trial_failed":
+    case "would_revert":
+        return qsTr("The wallet tried this out and the program refused it, so it wasn't sent and cost nothing.")
+            + (clean(reason) !== "" ? " " + qsTr("The program said: %1").arg(clean(reason)) : "")
+    case "transaction_reverted":
+        return qsTr("The transaction was included but the program rejected it, so nothing changed. The network fee was still charged.")
+    case "submission_unknown":
+        return qsTr("The wallet didn't say whether the transaction was sent. It may still go through. The app keeps checking, and sends nothing else until it knows.")
+    case "inclusion_timeout":
+        return qsTr("No confirmation yet. The network doesn't answer, or it hasn't taken the transaction for unusually long. It was sent and may still go through. The app keeps checking, and sends nothing else until it knows.")
+    case "restored":
+        return qsTr("This was sent earlier, and the app has no result for it yet. It is checking what became of it, and sends nothing else until it knows.")
+    case "receipt_unavailable":
+        return qsTr("This wallet runs its own sequencer, which can't be asked whether a transaction succeeded. The app can only see when it is no longer waiting.")
+    case "outcome_unreadable":
+        return qsTr("The transaction is probably no longer waiting: it went through, failed, or was replaced by another one from the same account. The app can't tell which, and it may still go through. Check the position's numbers before you try again, so that you don't do it twice.")
+    case "transaction_replaced":
+        return qsTr("Another transaction from the same account probably went first, so this one can no longer go through. Check the position before you try again.")
+    case "other_chain":
+        return qsTr("The account is at an earlier state here than when this was sent. Either the wallet is on another network now, or the network started over. The app keeps its note and keeps checking.")
+    case "interrupted":
+        return qsTr("That transaction went through. The steps after it were not sent: the confirmation came more than fifteen minutes after it was sent, or the app was restarted in between. Start them again if you still want them.")
+    case "not_recorded":
+        return qsTr("The app couldn't write down what it was about to send, so it sent nothing. Without that note it couldn't tell later whether it went through. Check that the disk isn't full and that the app may write to this file and its folder: %1").arg(clean(reason))
+    case "mint_too_late":
+        return qsTr("The blocks before this step took so long that the mint would now be too close to a limit, so it wasn't sent. The position is open. Mint a little less from its page.")
+    case "position_changed":
+        return qsTr("The position is not what this step was for: something else changed it. Nothing was sent for this step. Look at its current state, then continue.")
+    case "account_read_failed":
+        return qsTr("An account could not be read from the network. Check the connection and try again.")
+    case "config_missing":
+        return qsTr("This app doesn't know which stablecoin program to use. Set STABLECOIN_PROGRAM_ID for Basecamp and restart it.")
+    case "not_initialized":
+        return qsTr("The stablecoin program is deployed but has not been set up yet.")
+    case "position_not_found": return qsTr("This position no longer exists.")
+    case "operation_running": return qsTr("Another action is still running.")
+    case "operation_unresolved": return qsTr("The last transaction isn't settled yet. Wait until it is, or stop waiting for it first.")
+    default: return qsTr("Something went wrong (%1).").arg(code)
+    }
+}
+
+// Why an amount the program would take now isn't sent, and what helps. More of it helps a
+// repayment that would fall short, less of it a mint or a withdrawal.
+function explainLater(operation, preview) {
+    const within = clean(preview.allowanceText)
+    const code = clean(preview.violationLater)
+    const paying = operation === "repay" || operation === "close"
+    if (code === "insufficient_stablecoin_balance")
+        return qsTr("You have just enough now, but the fee would outgrow it within %1, before the transaction is sure to land. Repay part of the debt, or get a few more stablecoins.").arg(within)
+    if (code === "debt_below_minimum" && paying)
+        return qsTr("This covers the whole debt now, but the fee would outgrow it within %1, before the transaction is sure to land. The rest would be less than the minimum debt, and the program refuses that.").arg(within)
+            + " " + (operation === "close" ? qsTr("The app takes a new amount that covers it.") : qsTr("Press All for an amount that covers it."))
+    if (code === "repayment_too_small")
+        return qsTr("This lowers the debt now, but within %1, before the transaction is sure to land, it would be too little to. Use a little more.").arg(within)
+    if (code === "position_undercollateralized" || code === "debt_ceiling_exceeded")
+        return qsTr("This is within the limit now, but the fee or the redemption price would break it within %1, before the transaction is sure to land. Use a little less.").arg(within)
+    return explain(code)
+}
+
+// What stands in the way of an operation as previewed, or empty.
+function objection(operation, preview) {
+    if (!preview)
+        return ""
+    if (preview.allowed)
+        return clean(preview.violationLater) === "" ? "" : explainLater(operation, preview)
+    const code = clean(preview.violation) || clean(preview.violationLater)
+    if (code === "debt_below_minimum" && operation === "close")
+        return qsTr("The debt has grown past the amount the app had worked out. It takes a new one.")
+    if (code === "debt_below_minimum" && operation === "repay")
+        return qsTr("What is left of the debt must be at least the protocol's minimum debt, or nothing. Press All to repay everything, or use a smaller amount.")
+    if (code === "debt_below_minimum" && operation === "open")
+        return qsTr("A debt must be at least the protocol's minimum debt. Mint more, or leave the amount empty to only lock collateral.")
+    if (code === "debt_below_minimum" && operation === "mint")
+        return qsTr("A debt must be at least the protocol's minimum debt. Mint more.")
+    return explain(code)
+        + (preview.shortBy && !isZero(preview.shortBy) ? " " + qsTr("You are short by %1.").arg(breakable(owed(preview.shortBy))) : "")
+}
+
+// The answer to a click that sent nothing.
+function refusal(operation, result) {
+    const why = clean(result.error) === "preview_changed" ? objection(operation, result.preview) : ""
+    return why === "" ? explain(result.error, result.reason) : qsTr("Nothing was sent.") + " " + why
+}
+
+function operationTitle(operation) {
+    switch (clean(operation)) {
+    case "open": return qsTr("Open a position")
+    case "deposit": return qsTr("Add collateral")
+    case "withdraw": return qsTr("Withdraw collateral")
+    case "mint": return qsTr("Mint stablecoins")
+    case "repay": return qsTr("Repay debt")
+    case "close": return qsTr("Repay all and close")
+    default: return ""
+    }
+}
+
+function stepTitle(name) {
+    switch (clean(name)) {
+    case "open": return qsTr("Open the position and lock the collateral")
+    case "holding": return qsTr("Prepare your account to hold stablecoins")
+    case "mint": return qsTr("Mint the stablecoins")
+    case "deposit": return qsTr("Add the collateral")
+    case "withdraw": return qsTr("Return the collateral to you")
+    case "repay": return qsTr("Repay the debt")
+    case "close": return qsTr("Close the empty position")
+    default: return clean(name)
+    }
+}
+
+// Never "safe": the margin is a number, and it moves.
+function statusTitle(standing) {
+    switch (clean(standing.status)) {
+    case "healthy": return qsTr("%1 points above minimum").arg(group(standing.marginPercent))
+    case "warning": return qsTr("Close to minimum")
+    case "below_minimum": return qsTr("Below minimum")
+    case "no_debt": return qsTr("No debt")
+    default: return ""
+    }
+}
+
+// Drawing only: where a ratio falls on a bar that runs from the minimum to twice the
+// minimum. The numbers beside the bar are the module's own text.
+function barPosition(ratioPercent, minimumPercent) {
+    var minimum = parseFloat(minimumPercent)
+    var ratio = parseFloat(ratioPercent)
+    if (!(minimum > 0) || isNaN(ratio))
+        return 1
+    return Math.max(0, Math.min(1, (ratio / minimum - 1)))
+}

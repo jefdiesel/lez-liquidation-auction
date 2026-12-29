@@ -1,0 +1,125 @@
+import QtQuick
+
+import "StableText.js" as T
+
+// Asks the module what an operation would do, shortly after the inputs stop changing,
+// then asks the wallet what it would cost. Answers to old questions are dropped.
+QtObject {
+    id: root
+
+    property var backend: null
+    property var runtime: null
+    // The question, or null when there is nothing to ask yet.
+    property var request: null
+
+    property var preview: null
+    property string error: ""
+    property string reason: ""
+    property string fee: ""
+    property string feeNote: ""
+    property bool estimating: false
+    // The request that `preview` answers. Only that one may be submitted.
+    property var answered: null
+    // Set once the wallet has answered as well, whatever it said.
+    property bool tested: false
+    readonly property bool ready: answered !== null && tested && preview !== null
+        && preview.allowed === true && !preview.violationLater
+    // Nothing more is coming for this question.
+    readonly property bool settled: tested || error !== "" || (preview !== null && preview.allowed !== true)
+    readonly property bool loading: request !== null && answered === null && error === ""
+
+    property int serial: 0
+
+    onRequestChanged: ask()
+
+    function ask() {
+        ++root.serial
+        root.answered = null
+        root.preview = null
+        root.error = ""
+        root.reason = ""
+        root.fee = ""
+        root.feeNote = ""
+        root.estimating = false
+        root.tested = false
+        if (root.request && root.backend && root.runtime)
+            delay.restart()
+        else
+            delay.stop()
+    }
+
+    property Timer delay: Timer {
+        interval: 300
+        onTriggered: {
+            const asked = root.request
+            const serial = root.serial
+            if (!asked || !root.backend)
+                return
+            root.runtime.watch(root.backend.previewOperation(asked.preview || asked), function(result) {
+                if (serial !== root.serial)
+                    return
+                if (result.status !== "ok") {
+                    root.error = result.error || "backend_error"
+                    return
+                }
+                root.preview = result.preview
+                root.answered = asked
+                if (result.preview.allowed)
+                    root.askFee(asked, serial)
+            }, function(failure) {
+                if (serial === root.serial)
+                    root.error = "backend_error"
+            })
+        }
+    }
+
+    // What startOperation takes: the request, and what the user saw when they agreed.
+    function agreed() {
+        return Object.assign({}, root.answered, { shown: root.preview, earlier: (root.backend.earlierTransactions || []).length })
+    }
+
+    // The answer startOperation gave instead of sending, in place of the one shown.
+    function replace(preview) {
+        const asked = root.request
+        ++root.serial
+        root.preview = preview
+        root.answered = asked
+        root.error = ""
+        root.reason = ""
+        root.tested = false
+        if (preview.allowed)
+            root.askFee(asked, root.serial)
+    }
+
+    function askFee(asked, serial) {
+        root.estimating = true
+        root.runtime.watch(root.backend.estimateFee(asked), function(result) {
+            if (serial !== root.serial)
+                return
+            root.estimating = false
+            root.tested = true
+            if (result.status !== "ok") {
+                root.feeNote = result.error === "estimate_unavailable"
+                    ? qsTr("The first transaction gives your account a stablecoin balance. Its fee can't be estimated.")
+                    : T.explain(result.error, result.reason)
+                return
+            }
+            // The wallet tried it out. Sending it would cost the fee and change nothing.
+            if (result.wouldRevert === true) {
+                root.error = "trial_failed"
+                root.reason = String(result.revertReason || "")
+                root.answered = null
+                return
+            }
+            root.fee = String(result.estimatedFee || "")
+            if (root.fee !== "" && result.transactions !== "1")
+                root.feeNote = qsTr("The fee is for the first of %1 transactions; the others have fees of their own.").arg(result.transactions)
+        }, function() {
+            if (serial !== root.serial)
+                return
+            root.estimating = false
+            root.tested = true
+            root.feeNote = qsTr("The wallet didn't answer, so the fee is unknown.")
+        })
+    }
+}

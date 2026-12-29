@@ -39,9 +39,41 @@ When `lez_core` runs a local sequencer, set `STABLECOIN_SEQUENCER_RPC_URL` on th
 
 The module uses the system trust store for HTTPS. For Basic Auth, it reads `wallet_config.json` from `LEE_WALLET_HOME_DIR` or the default `~/.lee/wallet`. For a custom config file, set `STABLECOIN_WALLET_CONFIG` on the module host to that file. The module sends the configured credentials only to the sequencer URL in that file.
 
+### Reads for borrower applications
+
+These methods answer what an application would otherwise calculate itself. They use the program's own arithmetic from `stablecoin_core`. Every amount, ratio and time is a decimal string, and names ending in `Text` or `Percent` are ready to show. Ratios round down, and debt, the redemption price, the minimum and the fee round up, so a position never looks safer than it is.
+
+| Method | Result |
+| --- | --- |
+| `protocolState()` | `protocol`: redemption price, its rate and the stability fee as yearly percentages, minimum ratio, debt limits, freeze status, the price feed's age and state (`fresh`, `stale`, `future`, `zero`, `unavailable`, `unknown`), and whether opening is allowed. |
+| `positions({warningMargin?})` | `positions`: one overview for each public wallet account that owns a position. `unreadAccounts` lists accounts that could not be read. |
+| `positionOverview({ownerId, warningMargin?, allowanceMilliseconds?})` | `position`: ratio, minimum, margin, the redemption price at which it reaches the minimum, the largest withdrawal and mint, the cost of a full repayment, and which actions the program rejects, each with a reason. |
+| `previewOperation({operation, ownerId, collateralAmount?, stablecoinAmount?, userCollateralHoldingId?, userStablecoinHoldingId?, warningMargin?})` | `preview`: the position before and after, whether it is allowed, the violated rule, and the shortfall. `operation` is `open`, `deposit`, `withdraw`, `mint` or `repay`. |
+| `projectPosition({ownerId, horizonMilliseconds, samples?})` | `projection`: the ratio over the horizon at the current rates, and the time until the minimum. Both rates stay as they are; a falling redemption price stops at the end of its seven-day window, because moving it again takes a usable feed. Searches ten years. |
+| `accountNonces({accountIds})` | `nonces`: hex account id to nonce. A transaction is good for one nonce of each signer. |
+| `transactionStatus({transactionId})` | `transactionStatus` is `pending`, `applied` or `reverted`, with `feePaid`. It needs a sequencer endpoint. Without one it returns `receipt_unavailable`. |
+
+A position's debt comes as `debt` (fixed point, exact, what the program's collateral check uses), `debtText` (the same, rounded up to a millionth) and `debtAmount` (the whole units it costs to clear it). Show `debtText` beside the ratio: the ratio doesn't follow from `debtAmount`.
+
+`warningMargin` is fixed point: 10²⁵ is one percentage point above the minimum, and the default is 20 points. Two times keep an amount valid. A preview, asked with `allowanceMilliseconds` (fifteen minutes by default), must still hold that long after its own snapshot, because the transaction waits for a block. An amount an overview or an opening preview offers holds twice as long after the snapshot it was offered at, so that it still passes when it is previewed and sent some blocks later. The answer's own `allowanceMilliseconds` says how long: half an hour by default. Maximums come as `exact`, true at the snapshot, and `suggested`, still true at the end of that time. `withMargin` still leaves `warningMargin` above the minimum then, and `repay.fullWithAllowance` still clears the debt. Authorising that much costs nothing: the program burns only the debt at inclusion. Name `suggested` as the limit and suggest `withMargin`: at the limit the fee alone soon takes the position below the minimum. A preview that passes now but not after the allowance has `violationLater`: sending it can fail on arrival and still cost the fee.
+
+`positions()` skips private accounts. The program accepts a position on one, but nobody else can reach it, so it could not be liquidated.
+
 ## Submit transactions
 
 Every request below requires `feePayerId`, a funded public wallet account. Provide account addresses as base58 or hex. Use decimal strings for amounts and parameters to preserve precision across language boundaries. Successful submission returns `transactionId`. Actor grants and fee payment are independent. The wallet must hold the fee payer and every account whose actor grants authorization.
+
+Add `"dryRun": true` to any request to have the wallet simulate the transaction without sending it. The result has `estimatedFee`, `wouldRevert` and `revertReason`. A transaction the wallet refuses to send returns `wallet_submission_failed` with the wallet's own `reason`.
+
+These errors say what is known about the transaction:
+
+| Error | Meaning |
+| --- | --- |
+| `would_revert` | Not sent. The wallet's simulation failed; `reason` has the program's message when a second simulation gives one. |
+| `fee_payer_short` | Not sent. The fee payer can't cover the fee. |
+| `submission_unknown` | It may have been sent: the call timed out or the network failed. Don't send again before the signers' nonces moved. |
+
+`repayAndCloseStep` takes `expectedStep` and `maximumBurn`. If the position needs another step, or a repayment would burn more, it returns `position_changed` with the `step` it found and sends nothing.
 
 ### Initialization
 
@@ -69,6 +101,7 @@ Each request includes `ownerId` and `feePayerId`. The owner authorizes its stabl
 | `repayDebt` | `amount`, `userStablecoinHoldingId` | Source holding authorizes the burn. The amount is a maximum and repayment is capped at outstanding debt. |
 | `withdrawCollateral` | `amount`, `userCollateralHoldingId` | The position authorizes its vault to transfer to the destination. |
 | `closePosition` | None | Clears the position after recorded collateral and debt reach zero. |
+| `repayAndCloseStep` | `userStablecoinHoldingId`, `userCollateralHoldingId` | Reads the position and submits the next of repay, withdraw and close. Returns `step`, and `done` when there is no position left. Call it again after each transaction is applied. |
 
 A withdrawal request can use these fields.
 
@@ -109,7 +142,7 @@ The admin message `ResetRedemptionRateController` has no module method.
 Run from the repository root.
 
 ```bash
-cargo test -p stablecoin_ffi
+cargo test -p stablecoin_ffi -p sequencer_reads
 RISC0_DEV_MODE=1 cargo test -p integration_tests --test stablecoin module::
 nix build .#stablecoin-module .#stablecoin-module-tests -L
 ```
