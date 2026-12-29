@@ -115,11 +115,13 @@ QtObject {
         return Object.assign({}, root.answered, { shown: root.preview, earlier: Array.from(root.backend.earlierTransactions).length })
     }
 
-    // The answer startAction gave instead of sending, in place of the one shown.
-    function replace(preview) {
-        root.preview = preview
+    // After startAction sent nothing: its own answer, if it gave one, in place of the one shown.
+    // What the wallet found before that doesn't count any more either way.
+    function retry(preview) {
+        if (preview)
+            root.preview = preview
         forgetTest()
-        if (preview.accepted === true)
+        if (root.preview && root.preview.accepted === true)
             root.ask(true)
     }
 }

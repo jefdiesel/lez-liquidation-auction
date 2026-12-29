@@ -409,6 +409,18 @@ Item {
             verify(shown("liqBidRefusal").message.indexOf("Nothing was sent.") === 0)
         }
 
+        function test_a_payer_that_ran_out_before_the_click_turns_the_button_off() {
+            bidPage()
+            shown("liqPay").text = "100000"
+            tryVerify(function() { return shown("liqBidButton").enabled })
+            fake.respond = function(request) { return request.test ? { feeError: "fee_payer_short" } : {} }
+            fake.refusal = { status: "error", error: "fee_payer_short" }
+            press("liqBidButton")
+            tryVerify(function() { return shown("liqBidRefusal") !== null })
+            tryVerify(function() { return !shown("liqBidButton").enabled })
+            verify(shown("liqBidRefusal"))
+        }
+
         function test_a_payer_only_the_wallet_finds_short_stays_refused() {
             fake.respond = function(request) { return request.test ? { accepted: false, refusals: [{ code: "fee_payer_short" }] } : {} }
             bidPage()

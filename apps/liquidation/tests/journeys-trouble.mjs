@@ -58,7 +58,7 @@ export default ({ act, blocks, run, together, sleep, equal, ensure, nonce, nextB
       await app.dismiss();
       await app.type("liqPay", group(bid.pay));
       await app.until("the reason", async () => /pays the network fee doesn't hold enough/.test(await refusalOf(app)), 120000);
-      equal(await app.get("liqBidButton", "enabled"), false, "the button");
+      await app.holds("liqBidButton", "!enabled");
       await app.shot("52-short-payer-named");
       await app.count(before, 0);
       equal(await nonce(app.who["pay-short"]), short, "transactions of the short account");

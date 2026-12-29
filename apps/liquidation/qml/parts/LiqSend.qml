@@ -60,8 +60,7 @@ ColumnLayout {
                 root.started()
                 return
             }
-            if (result.preview)
-                root.previewer.replace(result.preview)
+            root.previewer.retry(result.preview || null)
             root.startError = T.refusal(result)
         }, function() {
             root.starting = false

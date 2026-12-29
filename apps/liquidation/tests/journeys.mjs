@@ -527,6 +527,8 @@ for (const name of wanted) {
     --taking;
     release();
   }));
+  // Not even a journey that failed leaves the network away.
+  if (/^outage/.test(name)) await act("signal", "CONT");
 }
 for (const app of apps) app.socket?.destroy();
 console.log(failures === 0 ? "ALL PASSED" : `${failures} FAILED`);
