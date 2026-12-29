@@ -280,7 +280,7 @@ function explain(code, reason) {
         return qsTr("Another transaction from the same account probably went first, so this one can no longer go through. Check your token balances before you try again.")
     case "other_chain":
         return qsTr("The account is at an earlier state here than when this was sent. Either the wallet is on another network now, or the network started over. The app keeps its note and keeps checking.")
-    case "interrupted": return qsTr("That transaction went through.")
+    case "interrupted": return qsTr("That transaction went through. It was sent before the app was restarted, or by another running copy of it. Look at the numbers as they are now before you go on.")
     case "operation_running": return qsTr("Another action is still running. Wait until it is settled.")
     case "operation_unresolved": return qsTr("The last transaction isn't settled yet. Wait until it is, or stop waiting for it first.")
     case "start_unknown":
@@ -301,7 +301,7 @@ function explain(code, reason) {
     case "records_busy":
         return qsTr("Another running copy of this app is using the notes about sent transactions. Nothing was sent from here. Try again in a moment.")
     case "records_taken":
-        return qsTr("Another running copy of this app just sent a transaction that isn't settled yet. Nothing was sent from here. Wait until it is settled.")
+        return qsTr("Another running copy of this app just sent a transaction that isn't settled yet. Nothing was sent from here. Wait until it is settled, then look at the numbers again.")
     case "stopped_elsewhere":
         return qsTr("You stopped waiting for this in another running copy of the app, so nothing more is sent for it. Look at the numbers as they are now, then go on from there if you still want to.")
     case "check_unanswered":

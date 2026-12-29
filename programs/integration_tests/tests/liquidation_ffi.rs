@@ -754,6 +754,18 @@ fn the_bound_of_a_preview_counts_from_now_and_not_from_an_old_block() {
     let preview =
         liquidate(&chain, liquidation_id(), user.id(), keeper_id()).expect("the preview reads");
     let at_most = amount(&preview["debtToCoverAtMost"]);
+    // A clock that is wrong counts for a day at most, and one that is behind not at all.
+    let bound = |time| {
+        let chain = Paused(shown(&world), time);
+        let other =
+            liquidate(&chain, liquidation_id(), user.id(), keeper_id()).expect("the preview reads");
+        // Whether it goes through now is the chain's to say.
+        assert_eq!(other["refusals"], preview["refusals"]);
+        amount(&other["debtToCoverAtMost"])
+    };
+    assert_eq!(bound(u64::MAX), bound(now(&world) + 24 * 3_600_000));
+    assert_eq!(bound(0), bound(now(&world)));
+    assert!(bound(0) < at_most && at_most < bound(u64::MAX));
     // Two blocks: the first brings the clock up to date.
     wait(&mut world, 4 * 3_600 - 1);
     fresh_price(&mut world);
@@ -914,7 +926,7 @@ fn one_account_that_cannot_be_read_is_named_and_hides_no_other() {
     assert_eq!(read["stablecoins"].as_array().map(Vec::len), Some(1));
     assert_eq!(read["collateral"][0]["id"], ids[0].to_string());
     assert_eq!(
-        read["unread"],
+        read["unreadAccounts"],
         serde_json::json!([user.stable_id().to_string()])
     );
     // None of them: that says nothing about any.
@@ -940,6 +952,15 @@ fn one_loan_that_cannot_be_read_is_counted_and_not_forgotten() {
     assert_eq!(view["unread"], 1);
     assert_eq!(view["coverage"], "accounts_unread");
     assert_eq!(view["loans"].as_array().map(Vec::len), Some(1));
+    // The same when none of them can be: the network answered for everything else.
+    let cursor = serde_json::from_value(view["cursor"].clone()).expect("a cursor");
+    let none = Broken(
+        Shown::new(&world, &[&declared]),
+        vec![user.id(), lender.id()],
+    );
+    let view = read_overview(&none, cursor).expect("the deployment reads");
+    assert_eq!(view["unread"], 2);
+    assert_eq!(view["coverage"], "accounts_unread");
     // It is read again as soon as the network answers for it.
     let cursor = serde_json::from_value(view["cursor"].clone()).expect("a cursor");
     let view = read_overview(&healthy, cursor).expect("both read");

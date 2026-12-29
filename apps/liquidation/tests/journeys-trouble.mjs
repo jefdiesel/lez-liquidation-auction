@@ -313,6 +313,35 @@ export default ({ act, blocks, run, together, sleep, equal, ensure, nonce, nextB
       await app.gone("liqBlocker", 60000);
     },
 
+    // The collateral's price gets too old while no block comes. The next block still goes by the
+    // last one's time and takes a liquidation, as the app says; the one after it wouldn't.
+    async pausedPrice(app) {
+      const loan = app.who.late;
+      await blocks(app, 15);
+      await app.liquidatable(loan);
+      await together(() => act("price"));
+      const age = () => app.state("Number(root.overview.chainTime) - Number(root.overview.deployment.price.timestamp)");
+      await app.until("a new price", async () => (await age()) < 120000, 60000);
+      await app.until("the price to be eight minutes old", async () => (await age()) > 480000, 900000, 2000);
+      await blocks(app, 1100);
+      await app.loanPage(loan);
+      await app.shown("liqPriceOver", 1200000);
+      ensure(await app.find("liqBlocker") === null, "by the chain's clock it is still good");
+      await app.top();
+      await app.onScreen("liqPriceOver");
+      await app.shown("liqNoBlocks");
+      ensure(/Only the next block/.test(await app.get("liqLater", "message")), await app.get("liqLater", "message"));
+      await app.look("74-price-over-and-no-block");
+      const before = await app.holdings();
+      await app.click("liqLiquidateButton");
+      equal((await app.settled(1200000)).state, "done", "the liquidation");
+      await app.count(before, 1);
+      await app.dismiss();
+      // The loan of stalePrice stays as it is: nobody can take it now.
+      await app.shown("liqBlocker", 60000);
+      ensure(await app.find("liqPriceOver") === null, "said twice");
+    },
+
     // Needs a chain with PRICE_AGE_MS: waits until the price is too old, and for a new one.
     async stalePrice(app) {
       await blocks(app, 15);

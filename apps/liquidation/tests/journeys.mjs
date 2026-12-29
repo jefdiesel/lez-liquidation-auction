@@ -476,7 +476,9 @@ const journeys = {
     const flow = await app.settled(300000);
     equal(flow.error, "transaction_reverted", "why");
     await app.onScreen("liqFlowError");
-    app.say(await app.get("liqFlowError", "message"));
+    // Until the network is read again the app doesn't know why.
+      await app.holds("liqFlowError", 'message.indexOf("reading the network again") < 0', 60000);
+      app.say(await app.get("liqFlowError", "message"));
     await app.look("32-refused-by-the-program");
     const change = await app.count(before, 1);
     equal(change.collateral, 0n, "collateral");
@@ -502,9 +504,12 @@ const journeys = {
     if (everything) {
       equal(flow.error, "transaction_reverted", "why");
       await app.onScreen("liqFlowError");
+      // Until the network is read again the app doesn't know why.
+      await app.holds("liqFlowError", 'message.indexOf("reading the network again") < 0', 60000);
       app.say(await app.get("liqFlowError", "message"));
       const nothing = await app.count(before, 1);
       ensure(nothing.stablecoins === 0n && nothing.collateral === 0n, "tokens moved");
+      ensure(/the auction is over/.test(await app.get("liqFlowError", "message")), "the reason");
       await app.look("41-someone-took-all");
       return app.dismiss();
     }

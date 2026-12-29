@@ -233,7 +233,7 @@ struct FakeLiquidationModule {
         };
         return FakeChain::ok({ { QStringLiteral("stablecoins"), holding("purse", chain->stablecoins) },
                                { QStringLiteral("collateral"), holding("chest", chain->collateral) },
-                               { QStringLiteral("unread"), chain->unread }, { QStringLiteral("block"), chain->block } });
+                               { QStringLiteral("unreadAccounts"), chain->unread }, { QStringLiteral("block"), chain->block } });
     }
     QVariantMap accountNonces(const QVariantMap& request, Error = nullptr, Timeout = Timeout())
     {

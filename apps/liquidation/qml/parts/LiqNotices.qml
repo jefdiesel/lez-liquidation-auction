@@ -55,7 +55,7 @@ ColumnLayout {
         shown: root.sinceBlock >= 600000 && root.error === ""
         severity: LogosNotice.Info
         title: qsTr("No new block for %1").arg(T.duration(root.sinceBlock))
-        message: qsTr("Everything here is as of the last block. What you send waits for the next one, however long that takes, and is sent only once.")
+        message: qsTr("That is by this device's clock. Everything here is as of the last block. What you send waits for the next one, however long that takes, and is sent only once.")
     }
     LogosNotice {
         objectName: "liqPriceOver"
@@ -64,7 +64,7 @@ ColumnLayout {
         shown: root.price !== null && root.blockers.length === 0 && T.priceIsOver(root.overview, root.now)
         severity: LogosNotice.Warning
         title: qsTr("The collateral's price has run out since the last block")
-        message: qsTr("Only the next block can still take a liquidation. After it, no loan can be liquidated until the price feed is updated. Open auctions go on without it.")
+        message: qsTr("By this device's clock, only the next block can still take a liquidation. After it, no loan can be liquidated until the price feed is updated. Open auctions go on without it.")
     }
     LogosNotice {
         objectName: "liqAccountsUnread"

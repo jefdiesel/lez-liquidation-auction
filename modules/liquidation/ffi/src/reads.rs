@@ -61,7 +61,7 @@ pub fn holdings(request: HoldingsRequest) -> LiquidationResult {
 }
 
 /// Which of `ids` hold the deployment's collateral and its stablecoin, the largest first.
-/// `unread` names those that couldn't be read; any other that is left out holds neither.
+/// `unreadAccounts` names those that couldn't be read; any other that is left out holds neither.
 pub fn read_holdings(
     chain: &dyn Chain,
     program: AccountId,
@@ -95,7 +95,7 @@ pub fn read_holdings(
     Ok(json!({
         "collateral": of(house.collateral_definition_id),
         "stablecoins": of(house.stablecoin_definition_id),
-        "unread": ids
+        "unreadAccounts": ids
             .iter()
             .zip(&accounts)
             .filter(|(_, account)| account.is_none())

@@ -192,12 +192,17 @@ Item {
                 if (auction.collateralLeft !== "0") auction.collateralLeft = "123456789012345678901233"
             }
             for (const loan of view.loans) loan.collateral = "123456789012345678901234"
+            // Every notice about time and accounts at once.
+            view.unread = 12
+            view.chainTime = String(Date.now() - 1200000)
+            view.deployment.price = { timestamp: String(Date.now() - 22000000) }
+            fake.holdingsUnread = 2
             fake.overview = view
             fake.earlierTransactions = [{ kind: "bid", ownerId: "openLotAccount0001", transactionId: "abc", mayBeIncluded: false }]
             open(data.width)
             const visit = [function() {}, function() { app.showLoan("riskyOwnerAccount1") }, function() { app.showAuction("") },
                 function() { app.showAuction("openLotAccount0001") }, function() { shown("liqPay").text = "123456789012345678901234"; wait(700) },
-                function() { app.showAuction("restLotAccount0001") }]
+                function() { app.showAuction("restLotAccount0001") }, function() { fake.collateralHoldings = [] }]
             for (let i = 0; i < visit.length; ++i) {
                 visit[i]()
                 wait(60)
@@ -209,6 +214,7 @@ Item {
                     for (const child of item.children) check(child)
                 }
                 check(page.contentItem)
+                verify(shown("liqPriceOver") && shown("liqAccountsUnread") && shown("liqNoBlocks"))
             }
         }
 

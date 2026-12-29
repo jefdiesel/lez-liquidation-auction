@@ -22,13 +22,17 @@ use token_core::{TokenHolding, TokenState};
 use twap_oracle_core::{OraclePrice, OracleState};
 
 use crate::{
-    chain::{readable_accounts, Chain, Rpc},
+    chain::{readable_accounts, Chain, Rpc, UNREACHABLE},
     ids::{parse_id, with_ids},
     LiquidationError, LiquidationResult,
 };
 
 /// How long from now a preview's bounds hold. Blocks can take ten minutes and more.
 pub(crate) const LATER_MILLISECONDS: u64 = 60 * 60 * 1_000;
+
+/// How far ahead of the last block this device's clock counts, as in the stablecoin module: a clock
+/// that is wrong by years can't be told from a pause, and then widens every bound by a day only.
+const MAXIMUM_DEVICE_LEAD_MILLISECONDS: u64 = 24 * 60 * 60 * 1_000;
 
 /// Accounts read while no block was added, so that amounts of different accounts add up.
 pub(crate) struct Snapshot {
@@ -54,7 +58,12 @@ impl Snapshot {
             let more = if others.is_empty() {
                 Vec::new()
             } else {
-                readable_accounts(chain, others)?
+                // `ids` were just read, so an error is about these accounts, unless the network
+                // has gone since.
+                match readable_accounts(chain, others) {
+                    Err(error) if error != UNREACHABLE => vec![None; others.len()],
+                    read => read?,
+                }
             };
             let block = chain.last_block()?;
             if block == before {
@@ -167,9 +176,14 @@ impl Deployment {
             config,
             engine,
             now: clock.timestamp,
-            later: clock
-                .timestamp
-                .max(snapshot.device_time)
+            later: snapshot
+                .device_time
+                .clamp(
+                    clock.timestamp,
+                    clock
+                        .timestamp
+                        .saturating_add(MAXIMUM_DEVICE_LEAD_MILLISECONDS),
+                )
                 .saturating_add(LATER_MILLISECONDS),
             quote,
         })

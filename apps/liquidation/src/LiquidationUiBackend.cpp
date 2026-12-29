@@ -452,7 +452,7 @@ bool LiquidationUiBackend::readHoldings()
         if (accounts->data(account, WalletAccountModel::IsPublicRole).toBool())
             ids << accounts->data(account, WalletAccountModel::AddressRole).toString();
     }
-    // An account that is in none of the lists, `unread` included, holds neither token.
+    // An account that is in none of the lists, `unreadAccounts` included, holds neither token.
     const quint64 asked = m_refreshes;
     const QVariantMap held = m_logos->liquidation_module.tokenHoldings(
         { { QStringLiteral("accountIds"), ids } }, nullptr, Timeout(READ_TIMEOUT_MILLISECONDS));
@@ -468,7 +468,7 @@ bool LiquidationUiBackend::readHoldings()
         return false;
     setCollateralHoldings(held.value(QStringLiteral("collateral")).toList());
     setStablecoinHoldings(held.value(QStringLiteral("stablecoins")).toList());
-    setHoldingsUnread(int(held.value(QStringLiteral("unread")).toList().size()));
+    setHoldingsUnread(int(held.value(QStringLiteral("unreadAccounts")).toList().size()));
     setHoldingsRead(true);
     setHoldingsError({});
     return true;
