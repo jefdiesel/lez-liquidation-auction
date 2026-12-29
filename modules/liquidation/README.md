@@ -32,6 +32,7 @@ A public account's state changes only in a transaction that declares the account
 | --- | --- |
 | `scanning` | Blocks are left to read. The list may be incomplete. |
 | `complete` | The debt of the listed positions is all the debt there is. |
+| `accounts_unread` | Every block since the start block was read, but `unread` of the accounts found couldn't be. Their loans or auctions are missing until they can. |
 | `debt_unlisted` | Every block since the start block was read, and `unlistedDebt` of the debt is in positions that are not listed. |
 
 What it can't see:
@@ -54,13 +55,13 @@ Every reply has `status` and `error`: `ok` and an empty string, or `error` and a
 | `programInfo()` | `programIdHex`: the configured liquidation program, without asking the network. |
 | `deployment()` | `block`, `chainTime` and `deployment`: the addresses, the auction's settings, the liquidation and borrowing ratios, the feed's price with its `timestamp` and `expiresAt`, and `blockers`: why no position can be liquidated now. |
 | `sync({seconds?})` | Reads blocks for about that long (default 8 s) and returns `scannedTo`, `lastBlock`, `upToDate` and `scanError`. Call it until `upToDate`, then every so often. |
-| `overview()` | `block`, `chainTime`, `coverage`, `totalDebt`, `unlistedDebt`, `positionsWithoutDebt`, `deployment`, `loans` and `auctions`, all from one block. |
-| `previewLiquidate({positionId, rewardToId, feePayerId?})` | `collateralSeized`, `reward`, `collateralForSale`, `debtToCover`, `startingPrice`, `nonce` and the `auctionId` it would open. For a block up to `laterMilliseconds` later: `debtToCoverAtMost`, and `laterRefusals`, what could refuse it by then although nothing does now. Both hold if a stability fee or redemption price that has stopped starts again meanwhile. |
+| `overview()` | `block`, `chainTime`, `coverage`, `totalDebt`, `unlistedDebt`, `positionsWithoutDebt`, `unread`, `deployment`, `loans` and `auctions`, all from one block. |
+| `previewLiquidate({positionId, rewardToId, feePayerId?})` | `collateralSeized`, `reward`, `collateralForSale`, `debtToCover`, `startingPrice`, `nonce` and the `auctionId` it would open. For a block up to `laterMilliseconds` from now, by the chain's clock or this device's, whichever is ahead: `debtToCoverAtMost`, and `laterRefusals`, what could refuse it by then although nothing does now. Both hold if a stability fee or redemption price that has stopped starts again meanwhile. |
 | `previewBid({auctionId, bidderId, pay, collateralToId, minimumCollateral?, changeToId?, rivalPay?, feePayerId?})` | `paid`, `collateral`, `change`, `minimumCollateral`, `suggestedMinimum`, `auction`, and `afterRival`: the same bid after someone else's of `rivalPay`. |
 | `previewClaim({auctionId, toId, feePayerId?})` | `collateral` and the `ownerId` that signs. |
 | `transactionStatus({transactionId})` | `transactionStatus`: `pending`, `applied` or `reverted`, and `feePaid`. Pending is also the answer for a transaction the sequencer does not know. |
 | `accountNonces({accountIds})` | `nonces` by the ids they were asked for, and the chain's `block`. A transaction is good for one nonce of each signer, so these tell when it can't be waiting any more. |
-| `tokenHoldings({accountIds})` | `collateral` and `stablecoins`: which of the accounts hold these tokens, with `id` and `balance`, the largest first. If one account can't be read the whole call fails, so an account that is left out holds neither. |
+| `tokenHoldings({accountIds})` | `collateral` and `stablecoins`: which of the accounts hold these tokens, with `id` and `balance`, the largest first. `unread` names the accounts that couldn't be read; any other that is left out holds neither. If none can be read, the call fails. |
 | `liquidate`, `placeBid`, `claimCollateral` | The same requests, with `feePayerId`, sent. The reply is the preview it was sent with, and `transactionId`. `placeBid` needs `minimumCollateral`. |
 
 A loan has `collateral`, `debt`, `collateralizationRatio`, `estimatedReward`, `liquidatable` and `health`: how far its ratio is above the line, where 1000000000 is exactly at the line and less can be liquidated. Loans are sorted by it, riskiest first. `health` is null when the engine takes no liquidations from this program. `liquidatable` is about the loan alone: check `blockers` as well, which stop every liquidation, for example a stale price or a frozen engine.

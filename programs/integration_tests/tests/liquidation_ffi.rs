@@ -727,6 +727,43 @@ fn a_stopped_fee_that_starts_again_stays_within_the_previews_bound() {
     }
 }
 
+/// The chain's clock stands still while no blocks come, and this device's doesn't.
+struct Paused<'a>(Shown<'a>, u64);
+impl Chain for Paused<'_> {
+    fn last_block(&self) -> LiquidationResult<u64> {
+        self.0.last_block()
+    }
+    fn blocks(&self, first: u64, last: u64) -> LiquidationResult<Vec<Vec<u8>>> {
+        self.0.blocks(first, last)
+    }
+    fn accounts(&self, ids: &[AccountId]) -> LiquidationResult<Vec<Account>> {
+        self.0.accounts(ids)
+    }
+    fn device_time(&self) -> u64 {
+        self.1
+    }
+}
+
+/// The last block is three hours old. The debt an hour from now is still within the bound.
+#[test]
+fn the_bound_of_a_preview_counts_from_now_and_not_from_an_old_block() {
+    let (mut world, user, ..) = scene();
+    fresh_price(&mut world);
+    let time = now(&world) + 3 * 3_600_000;
+    let chain = Paused(shown(&world), time);
+    let preview =
+        liquidate(&chain, liquidation_id(), user.id(), keeper_id()).expect("the preview reads");
+    let at_most = amount(&preview["debtToCoverAtMost"]);
+    // Two blocks: the first brings the clock up to date.
+    wait(&mut world, 4 * 3_600 - 1);
+    fresh_price(&mut world);
+    accrue(&mut world).expect("anyone may accrue");
+    let later = preview_liquidate(&world, user.id(), keeper_id());
+    let debt = amount(&later["debtToCover"]);
+    assert!(debt > amount(&preview["debtToCover"]));
+    assert!(debt <= at_most, "{debt} above {at_most}");
+}
+
 /// The redemption price has stopped as well. An update that sets it falling can lift a loan that is
 /// just under the line back over it: the preview says so, and only for such a loan.
 #[test]
@@ -843,4 +880,69 @@ fn holdings_are_found_by_token_and_a_failed_read_is_not_an_empty_one() {
         failed.map_err(|error| error.0),
         Err("sequencer_unreachable")
     );
+}
+
+/// A chain that can't answer for some accounts, alone or in a batch with others.
+struct Broken<'a>(Shown<'a>, Vec<AccountId>);
+impl Chain for Broken<'_> {
+    fn last_block(&self) -> LiquidationResult<u64> {
+        self.0.last_block()
+    }
+    fn blocks(&self, first: u64, last: u64) -> LiquidationResult<Vec<Vec<u8>>> {
+        self.0.blocks(first, last)
+    }
+    fn accounts(&self, ids: &[AccountId]) -> LiquidationResult<Vec<Account>> {
+        if ids.iter().any(|id| self.1.contains(id)) {
+            return Err(liquidation_ffi::LiquidationError("sequencer_bad_reply"));
+        }
+        self.0.accounts(ids)
+    }
+}
+
+#[test]
+fn one_account_that_cannot_be_read_is_named_and_hides_no_other() {
+    let (world, user, _, bidder) = scene();
+    let ids = [
+        account(&bidder.collateral),
+        user.id(),
+        user.stable_id(),
+        account(&bidder.stable),
+    ];
+    let chain = Broken(shown(&world), vec![user.stable_id()]);
+    let read = read_holdings(&chain, liquidation_id(), &ids).expect("the others read");
+    assert_eq!(read["stablecoins"][0]["id"], ids[3].to_string());
+    assert_eq!(read["stablecoins"].as_array().map(Vec::len), Some(1));
+    assert_eq!(read["collateral"][0]["id"], ids[0].to_string());
+    assert_eq!(
+        read["unread"],
+        serde_json::json!([user.stable_id().to_string()])
+    );
+    // None of them: that says nothing about any.
+    let chain = Broken(shown(&world), ids.to_vec());
+    assert_eq!(
+        read_holdings(&chain, liquidation_id(), &ids).map_err(|error| error.0),
+        Err("sequencer_bad_reply")
+    );
+}
+
+#[test]
+fn one_loan_that_cannot_be_read_is_counted_and_not_forgotten() {
+    let (world, user, lender, _) = scene();
+    let declared = [
+        stablecoin(&world, user.id()),
+        stablecoin(&world, lender.id()),
+    ];
+    let healthy = Shown::new(&world, &[&declared]);
+    let mut cursor = Cursor::new(liquidation_id(), world.stablecoin, 1);
+    advance(&healthy, &mut cursor, || true).expect("the scan runs");
+    let broken = Broken(Shown::new(&world, &[&declared]), vec![user.id()]);
+    let view = read_overview(&broken, cursor).expect("the other one reads");
+    assert_eq!(view["unread"], 1);
+    assert_eq!(view["coverage"], "accounts_unread");
+    assert_eq!(view["loans"].as_array().map(Vec::len), Some(1));
+    // It is read again as soon as the network answers for it.
+    let cursor = serde_json::from_value(view["cursor"].clone()).expect("a cursor");
+    let view = read_overview(&healthy, cursor).expect("both read");
+    assert_eq!(view["unread"], 0);
+    assert_eq!(view["loans"].as_array().map(Vec::len), Some(2));
 }

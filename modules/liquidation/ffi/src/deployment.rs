@@ -22,35 +22,61 @@ use token_core::{TokenHolding, TokenState};
 use twap_oracle_core::{OraclePrice, OracleState};
 
 use crate::{
-    chain::{Chain, Rpc},
+    chain::{readable_accounts, Chain, Rpc},
     ids::{parse_id, with_ids},
     LiquidationError, LiquidationResult,
 };
 
-/// How long after the last block a preview's bounds hold. Blocks can take ten minutes and more.
+/// How long from now a preview's bounds hold. Blocks can take ten minutes and more.
 pub(crate) const LATER_MILLISECONDS: u64 = 60 * 60 * 1_000;
 
 /// Accounts read while no block was added, so that amounts of different accounts add up.
 pub(crate) struct Snapshot {
     pub block: u64,
+    device_time: u64,
     accounts: BTreeMap<AccountId, Account>,
 }
 
 impl Snapshot {
     pub fn read(chain: &dyn Chain, ids: &[AccountId]) -> LiquidationResult<Self> {
+        Self::read_with(chain, ids, &[])
+    }
+
+    /// `ids`, and those of `others` that can be read.
+    pub fn read_with(
+        chain: &dyn Chain,
+        ids: &[AccountId],
+        others: &[AccountId],
+    ) -> LiquidationResult<Self> {
         let mut before = chain.last_block()?;
         for _ in 0..4 {
             let accounts = chain.accounts(ids)?;
+            let more = if others.is_empty() {
+                Vec::new()
+            } else {
+                readable_accounts(chain, others)?
+            };
             let block = chain.last_block()?;
             if block == before {
                 return Ok(Self {
                     block,
-                    accounts: ids.iter().copied().zip(accounts).collect(),
+                    device_time: chain.device_time(),
+                    accounts: others
+                        .iter()
+                        .copied()
+                        .zip(more)
+                        .filter_map(|(id, account)| Some((id, account?)))
+                        .chain(ids.iter().copied().zip(accounts))
+                        .collect(),
                 });
             }
             before = block;
         }
         Err(LiquidationError("chain_moved_while_reading"))
+    }
+
+    pub fn has(&self, id: AccountId) -> bool {
+        self.accounts.contains_key(&id)
     }
 
     pub fn state(&self, actor: Actor) -> &[u8] {
@@ -102,6 +128,9 @@ pub(crate) struct Deployment {
     pub engine: Engine,
     /// The chain's clock: the time of its last block.
     pub now: u64,
+    /// The end of what previews look ahead: [`LATER_MILLISECONDS`] from now, also when the last
+    /// block is old.
+    pub later: u64,
     /// `None` when the feed's account holds no price in the TWAP oracle's layout.
     pub quote: Option<OraclePrice>,
 }
@@ -138,6 +167,10 @@ impl Deployment {
             config,
             engine,
             now: clock.timestamp,
+            later: clock
+                .timestamp
+                .max(snapshot.device_time)
+                .saturating_add(LATER_MILLISECONDS),
             quote,
         })
     }
@@ -160,7 +193,7 @@ impl Deployment {
         )
     }
 
-    /// The highest accumulator a block within [`LATER_MILLISECONDS`] can find. The fee stops seven
+    /// The highest accumulator a block until [`Self::later`] can find. The fee stops seven
     /// days after the last accrual and starts again as soon as anyone accrues, so it is projected
     /// from an accrual now.
     pub fn highest_accumulator(&self) -> u128 {
@@ -168,11 +201,11 @@ impl Deployment {
             self.accumulator(),
             self.engine.parameters.stability_fee_per_millisecond,
             self.now,
-            self.now.saturating_add(LATER_MILLISECONDS),
+            self.later,
         )
     }
 
-    /// The lowest redemption price a block within [`LATER_MILLISECONDS`] can find. It stops like
+    /// The lowest redemption price a block until [`Self::later`] can find. It stops like
     /// the fee, and anyone's update sets it moving at a new rate, which the controller keeps within
     /// [`RATE_DELTA_CLAMP`] of one.
     pub fn lowest_redemption_price(&self) -> alloy_primitives::U512 {
@@ -181,7 +214,7 @@ impl Deployment {
             bound_redemption_price(self.redemption_price()),
             slowest.min(self.engine.redemption.redemption_rate_per_millisecond),
             self.now,
-            self.now.saturating_add(LATER_MILLISECONDS),
+            self.later,
         )
     }
 
@@ -227,14 +260,12 @@ impl Deployment {
         ))
     }
 
-    /// Whether a price that is usable now is too old at the end of [`LATER_MILLISECONDS`], unless
+    /// Whether a price that is usable now is too old at [`Self::later`], unless
     /// the feed is updated.
     pub fn price_expires_soon(&self) -> bool {
         self.starting_price().is_ok()
             && self.quote.as_ref().is_some_and(|quote| {
-                self.now
-                    .saturating_add(LATER_MILLISECONDS)
-                    .saturating_sub(quote.timestamp)
+                self.later.saturating_sub(quote.timestamp)
                     > self.house.maximum_price_age_milliseconds
             })
     }

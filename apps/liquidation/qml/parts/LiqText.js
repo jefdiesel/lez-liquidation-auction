@@ -119,6 +119,17 @@ function duration(milliseconds) {
     return hours < 48 ? qsTr("%1 hours").arg(hours) : qsTr("%1 days").arg(group(String(Math.round(hours / 24))))
 }
 
+// How old the collateral's price is, by the chain's clock or this device's, whichever is ahead:
+// the chain's stands still while no blocks come.
+function priceAge(overview, now) {
+    var price = overview.deployment && overview.deployment.price
+    return price ? Math.max(Number(overview.chainTime), now) - Number(price.timestamp) : 0
+}
+
+function priceIsOver(overview, now) {
+    return priceAge(overview, now) > Number((overview.deployment || {}).maximumPriceAgeMilliseconds)
+}
+
 // ---- a loan ------------------------------------------------------------------------------------
 
 // How far above the line, in billionths of it, as a share: 0.05 is 5% above.
@@ -147,14 +158,10 @@ function risk(loan) {
 
 // ---- an auction --------------------------------------------------------------------------------
 
-// The discount after `passed` milliseconds more of the chain's time. Between blocks only.
+// The discount after `passed` milliseconds more of the chain's time.
 function discountAfter(auction, passed) {
     var now = fraction(auction.discount) + Math.max(0, passed) * fraction(auction.discountPerMillisecond)
     return Math.min(now, fraction(auction.maximumDiscount))
-}
-
-function priceAt(auction, discount) {
-    return fraction(auction.openingPrice) * (1 - discount)
 }
 
 function share(left, whole) {
@@ -223,7 +230,7 @@ function explain(code, reason) {
     case "invalid_reward_holding": return qsTr("The reward can't go to that account. It must hold the collateral token.")
     // A bid.
     case "auction_over": return qsTr("This auction is over. There is nothing left to buy.")
-    case "auction_not_found": return qsTr("There is no such auction on this network.")
+    case "auction_not_found": return qsTr("The network doesn't show this auction. If it was opened just now, that can take a moment.")
     case "nothing_offered": return qsTr("Enter how many stablecoins to pay.")
     case "buys_nothing": return qsTr("That is too little to buy even one unit of collateral. Pay more.")
     case "below_minimum": return qsTr("This would give less collateral than your \"at least\". Lower that, or wait: the discount only grows.")
@@ -240,7 +247,9 @@ function explain(code, reason) {
     case "fee_payer_required":
         return qsTr("No public account in this wallet can pay the network fee. Fund one, then choose it as the fee payer in the wallet menu.")
     case "fee_payer_unread":
-        return qsTr("The network didn't answer when the app asked for your balances, so it doesn't know yet which account can pay the network fee. Nothing was sent. It asks again by itself.")
+        return qsTr("The network didn't answer when the app asked for your balances, so it doesn't know yet which account can pay the network fee. It asks for them again by itself.")
+    case "fee_payer_changed":
+        return qsTr("Another account would pay the network fee now than when you pressed the button. Look at the numbers, then press it again.")
     case "wallet_unavailable": return qsTr("Connect your wallet first.")
     case "account_not_in_wallet": return qsTr("The account that has to sign this isn't in the open wallet.")
     case "refused_by_program":
@@ -334,6 +343,13 @@ function objection(preview) {
     return first ? explain(first.code, first.message) : explain("refused_by_program")
 }
 
+// An account that wasn't read may hold what is asked for.
+function unreadHoldings(count) {
+    return (Number(count) === 1 ? qsTr("One of your accounts couldn't be read, and none of the others holds the token this needs.")
+        : qsTr("%1 of your accounts couldn't be read, and none of the others holds the token this needs.").arg(count))
+        + " " + qsTr("The app can't tell whether you have one. It keeps trying.")
+}
+
 // The answer to a click that sent nothing.
 function refusal(result) {
     var code = clean(result.error)
@@ -342,6 +358,7 @@ function refusal(result) {
         return qsTr("Nothing was sent.") + " " + why
     // The texts of these are for reading as well, and don't say it.
     var reads = ["backend_error", "account_read_failed", "sequencer_unreachable", "sequencer_bad_reply",
-        "response_too_big", "block_unavailable", "chain_moved_while_reading", "wallet_unavailable", "bad_request"]
+        "response_too_big", "block_unavailable", "chain_moved_while_reading", "wallet_unavailable", "bad_request",
+        "fee_payer_unread", "fee_payer_changed", "fee_payer_required", "fee_payer_short"]
     return (reads.indexOf(code) >= 0 ? qsTr("Nothing was sent.") + " " : "") + explain(code, result.reason)
 }

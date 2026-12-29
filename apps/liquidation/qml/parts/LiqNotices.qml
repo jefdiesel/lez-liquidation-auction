@@ -24,6 +24,8 @@ ColumnLayout {
     readonly property bool scanning: scan.lastBlock !== undefined && scan.upToDate !== true
     readonly property var blockers: deployment.blockers || []
     readonly property var price: deployment.price || null
+    // Blocks can take ten minutes and more.
+    readonly property double sinceBlock: loaded ? now - Number(overview.chainTime) : 0
 
     spacing: Theme.spacing.medium
 
@@ -35,7 +37,7 @@ ColumnLayout {
         color: Theme.palette.textTertiary
         font.pixelSize: Theme.typography.secondaryText
         text: qsTr("Block %1, %2 ago").arg(T.group(root.overview.block)).arg(T.duration(root.now - Number(root.overview.chainTime)))
-            + (root.price ? " · " + qsTr("collateral price %1 old, good for %2").arg(T.duration(Number(root.overview.chainTime) - Number(root.price.timestamp)))
+            + (root.price ? " · " + qsTr("collateral price %1 old, too old after %2").arg(T.duration(T.priceAge(root.overview, root.now)))
                 .arg(T.duration(root.deployment.maximumPriceAgeMilliseconds)) : "")
     }
     LogosNotice {
@@ -46,6 +48,31 @@ ColumnLayout {
         title: root.loaded ? qsTr("These numbers are %1 old").arg(T.duration(root.now - Number(root.backend ? root.backend.readAt : 0)))
             : qsTr("The loans and auctions can't be read")
         message: T.explain(root.error)
+    }
+    LogosNotice {
+        objectName: "liqNoBlocks"
+        Layout.fillWidth: true
+        shown: root.sinceBlock >= 600000 && root.error === ""
+        severity: LogosNotice.Info
+        title: qsTr("No new block for %1").arg(T.duration(root.sinceBlock))
+        message: qsTr("Everything here is as of the last block. What you send waits for the next one, however long that takes, and is sent only once.")
+    }
+    LogosNotice {
+        objectName: "liqPriceOver"
+        Layout.fillWidth: true
+        // By the chain's clock it is one of the blockers.
+        shown: root.price !== null && root.blockers.length === 0 && T.priceIsOver(root.overview, root.now)
+        severity: LogosNotice.Warning
+        title: qsTr("The collateral's price has run out since the last block")
+        message: qsTr("Only the next block can still take a liquidation. After it, no loan can be liquidated until the price feed is updated. Open auctions go on without it.")
+    }
+    LogosNotice {
+        objectName: "liqAccountsUnread"
+        Layout.fillWidth: true
+        shown: root.loaded && Number(root.overview.unread || 0) > 0
+        severity: LogosNotice.Warning
+        title: qsTr("%1 of the listed accounts couldn't be read").arg(T.group(root.overview.unread))
+        message: qsTr("Their loans or auctions are missing here. The app keeps trying.")
     }
     LogosNotice {
         objectName: "liqScanNotice"

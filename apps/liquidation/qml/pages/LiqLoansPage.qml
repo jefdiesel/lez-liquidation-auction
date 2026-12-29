@@ -153,6 +153,7 @@ ColumnLayout {
             : !root.loaded && root.error !== "" ? qsTr("The wallet knows which network to read. Use the wallet button at the top.")
             : root.loaded && root.error !== "" ? qsTr("The network doesn't answer.")
             : root.loaded && root.overview.coverage === "debt_unlisted" ? ""
+            : root.loaded && root.overview.coverage === "accounts_unread" ? qsTr("The app keeps asking for the accounts it couldn't read.")
             : qsTr("The first time, the app reads every block to find them.")
     }
 }

@@ -38,6 +38,7 @@ Item {
         property var stablecoinHoldings: []
         property bool holdingsRead: true
         property string holdingsError: ""
+        property int holdingsUnread: 0
         property string recordsError: ""
         property string recordsFile: "/config/LiquidationUI.transactions"
         property string asideError: ""
@@ -124,6 +125,7 @@ Item {
             fake.stablecoinHoldings = [{ id: "purseAccount000001", balance: "500000" }, { id: "purseAccount000002", balance: "10" }]
             fake.holdingsRead = true
             fake.holdingsError = ""
+            fake.holdingsUnread = 0
             fake.recordsError = ""
             fake.earlierTransactions = []
             fake.behindId = ""
@@ -330,7 +332,7 @@ Item {
             press("liqLoanOpen")
             const view = fake.view(101)
             view.loans = [view.loans[1]]
-            view.auctions.push(fake.auction("newLotAccount00001", "open", "riskyOwnerAccount1"))
+            view.auctions.push(Object.assign(fake.auction("newLotAccount00001", "open", "riskyOwnerAccount1"), { openedAt: fake.overview.chainTime }))
             fake.overview = view
             wait(30)
             compare(shown("liqLoanGone").title, "This loan was liquidated")
@@ -488,14 +490,112 @@ Item {
             verify(shown("liqClaimText").text.indexOf("mineOwner00000001") > 0)
         }
 
-        function test_the_discount_moves_between_blocks_and_stops_at_its_maximum() {
+        // The next block prices a bid at the last block's time, however long it takes to come.
+        function test_no_price_is_promised_that_the_next_block_does_not_give() {
+            // The last block is ten minutes old, and the app has just asked for it.
+            const view = fake.view(100)
+            view.chainTime = String(Date.now() - 600000)
+            fake.overview = view
+            fake.readAt = String(Date.now())
             bidPage()
-            app.now = Number(fake.readAt) + 200000
+            app.now = Number(fake.readAt) + 1000
             wait(20)
-            compare(shown("liqDiscount").value, "4%")
+            compare(shown("liqDiscount").value, "3%")
+            compare(shown("liqPrice").value, "0.776")
+            // 3 % and ten minutes more; the maximum is 1,400 seconds after the last block.
+            verify(shown("liqEstimate").text.indexOf("about 6%") > 0, shown("liqEstimate").text)
+            verify(shown("liqEstimate").text.indexOf("in about 13 minutes") > 0, shown("liqEstimate").text)
+            compare(shown("liqNoBlocks").title, "No new block for 10 minutes")
             app.now = Number(fake.readAt) + 9000000
-            compare(shown("liqDiscount").value, "10%")
-            verify(shown("liqEstimate").text.indexOf("at its maximum") > 0)
+            wait(20)
+            compare(shown("liqDiscount").value, "3%")
+            verify(shown("liqEstimate").text.indexOf("about 10%") > 0, shown("liqEstimate").text)
+        }
+        function test_a_collateral_price_runs_out_while_no_block_comes() {
+            const view = fake.view(100)
+            view.chainTime = String(Date.now() - 1200000)
+            // Ten minutes from its limit at the last block, ten minutes over it now.
+            view.deployment.price = { timestamp: String(Date.now() - 21600000 - 600000) }
+            fake.overview = view
+            fake.respond = function() { return { laterRefusals: [{ code: "price_stale" }] } }
+            open()
+            verify(shown("liqPriceOver"))
+            verify(shown("liqStatusLine").text.indexOf("collateral price 6 hours old, too old after 6 hours") > 0, shown("liqStatusLine").text)
+            press("liqLoanOpen")
+            tryVerify(function() { return shown("liqLater") !== null })
+            verify(shown("liqLater").message.indexOf("Only the next block") >= 0, shown("liqLater").message)
+        }
+
+        // One account that can't be read says nothing about what the wallet holds.
+        function test_an_account_that_cannot_be_read_is_not_a_missing_one_data() {
+            return [{ tag: "bid", page: "openLotAccount0001", notice: "liqBidRefusal" }, { tag: "claim", page: "restLotAccount0001", notice: "liqClaimRefusal" },
+                { tag: "liquidate", page: "", notice: "liqLiquidateRefusal" }]
+        }
+        function test_an_account_that_cannot_be_read_is_not_a_missing_one(data) {
+            fake.collateralHoldings = []
+            fake.holdingsUnread = 1
+            open()
+            if (data.page === "") app.showLoan("riskyOwnerAccount1")
+            else app.showAuction(data.page)
+            wait(30)
+            const message = shown(data.notice).message
+            verify(message.indexOf("no account") < 0 && message.indexOf("Create one") < 0, message)
+            verify(message.indexOf("couldn't be read") > 0, message)
+            // The ones that were read can be used, and the list says that it is short.
+            fake.collateralHoldings = [{ id: "chestAccount000001", balance: "50" }]
+            wait(30)
+            verify(!shown(data.notice) || shown(data.notice).message.indexOf("read") < 0)
+            verify(shown("liqIncomplete"))
+        }
+
+        // The loan's own state is newer than the list of auctions while blocks are left to read.
+        function test_a_loan_that_is_gone_is_not_called_repaid_before_all_blocks_are_read() {
+            open()
+            press("liqLoanOpen")
+            const view = fake.view(101)
+            view.loans = [view.loans[1]]
+            view.coverage = "scanning"
+            fake.overview = view
+            wait(30)
+            verify(shown("liqLoanGone").message !== "It was repaid.")
+            verify(shown("liqLoanGone").message.indexOf("still reading") > 0, shown("liqLoanGone").message)
+            view.coverage = "complete"
+            fake.overview = Object.assign({}, view)
+            wait(30)
+            compare(shown("liqLoanGone").message, "It was repaid.")
+        }
+        function test_an_old_auction_does_not_make_a_repaid_loan_liquidated() {
+            const before = fake.view(100)
+            before.chainTime = "5000"
+            before.auctions.push(fake.auction("oldLotAccount00001", "finished", "riskyOwnerAccount1"))
+            fake.overview = before
+            open()
+            press("liqLoanOpen")
+            fake.overview = Object.assign({}, before, { block: 101, chainTime: "6000", loans: [before.loans[1]] })
+            wait(30)
+            compare(shown("liqLoanGone").message, "It was repaid.")
+        }
+        function test_a_settled_transaction_the_pages_do_not_show_yet_is_not_denied() {
+            fake.overview = Object.assign(fake.view(100), { auctions: [] })
+            fake.behindId = "riskyOwnerAccount1"
+            open()
+            app.showAuction("")
+            verify(shown("liqNoAuctions").title !== "No auctions yet")
+        }
+        function test_why_a_transaction_was_refused_waits_for_newer_numbers_data() {
+            return [{ tag: "a bid", kind: "bid", id: "openLotAccount0001", never: "still open" },
+                { tag: "a liquidation", kind: "liquidate", id: "riskyOwnerAccount1", never: "added collateral" },
+                { tag: "an auction that isn't shown", kind: "bid", id: "notHereAccount0001", never: "still open", current: true },
+                { tag: "nothing read yet", kind: "liquidate", id: "riskyOwnerAccount1", never: "Someone else liquidated", unread: true }]
+        }
+        function test_why_a_transaction_was_refused_waits_for_newer_numbers(data) {
+            if (data.unread) fake.overview = {}
+            else if (!data.current) fake.behindId = data.id
+            open()
+            fake.flow = { kind: data.kind, ownerId: data.id, state: "failed", error: "transaction_reverted", steps: [{ name: data.kind, status: "failed" }] }
+            wait(20)
+            verify(shown("liqFlowError").message.indexOf(data.never) < 0, shown("liqFlowError").message)
+            verify(shown("liqFlowError").message.indexOf("only the network fee is gone") > 0)
         }
 
         function test_text() {

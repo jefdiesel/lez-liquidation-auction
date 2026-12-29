@@ -394,6 +394,67 @@ private slots:
         QCOMPARE(modules.chain.accepted.size(), 1);
     }
 
+    void thePayerIsTheOneShownThroughoutTheClick_data()
+    {
+        QTest::addColumn<QString>("when");
+        QTest::addColumn<bool>("unread");
+        for (const char* when : { "preview", "nonces" }) {
+            QTest::addRow("%s, unread", when) << QString::fromLatin1(when) << true;
+            QTest::addRow("%s, another choice", when) << QString::fromLatin1(when) << false;
+        }
+    }
+    void thePayerIsTheOneShownThroughoutTheClick()
+    {
+        QFETCH(QString, when);
+        QFETCH(bool, unread);
+        LogosModules modules;
+        App app(modules);
+        app.ready();
+        const QVariantMap request = app.agreed(app.bid(50, 49));
+        QCOMPARE(text(request.value(QStringLiteral("shown")).toMap(), "feePayerId"), QStringLiteral("payer"));
+        // The balance is lost, or the user chooses again, while the click waits for an answer.
+        bool changed = false;
+        modules.chain.during = [&](const QString& call) {
+            if (changed || call != when) return;
+            changed = true;
+            if (unread) walletUnreadAccount = QStringLiteral("payer");
+            else QVERIFY(app.backend->setFeePayer(QStringLiteral("other")));
+            app.backend->refreshBalances();
+        };
+        const QVariantMap answer = app.backend->startAction(request);
+        if (text(answer, "status") == QStringLiteral("ok"))
+            QTRY_COMPARE(app.state(), QStringLiteral("failed"));
+        QVERIFY(changed);
+        QTest::qWait(50);
+        QCOMPARE(modules.chain.accepted.size(), 0);
+    }
+
+    void aPreviewNamesThePayerItWasTriedWith()
+    {
+        LogosModules modules;
+        App app(modules);
+        app.ready();
+        modules.chain.during = [&](const QString& call) {
+            if (call == QStringLiteral("tested")) app.backend->setFeePayer(QStringLiteral("other"));
+        };
+        QVariantMap request = app.bid(50, 49);
+        request[QStringLiteral("test")] = true;
+        QCOMPARE(text(app.backend->previewAction(request), "feePayerId"), QStringLiteral("payer"));
+    }
+
+    void anAccountThatCantBeReadLeavesTheOthersUsable()
+    {
+        LogosModules modules;
+        modules.chain.unread = QStringList { QStringLiteral("other") };
+        App app(modules);
+        app.ready();
+        QCOMPARE(app.backend->property("holdingsUnread").toInt(), 1);
+        QCOMPARE(text(app.press(app.bid(50, 49)), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(app.state(), QStringLiteral("done"));
+        modules.chain.unread.clear();
+        QTRY_COMPARE(app.backend->property("holdingsUnread").toInt(), 0);
+    }
+
     void balancesNobodyReadAreNotAMissingFeePayer()
     {
         walletBalancesUnread = true;

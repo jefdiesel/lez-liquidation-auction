@@ -63,6 +63,10 @@ struct FakeChain {
     bool accountsDown = false;
     // What the module answers for the next preview when its call timed out: nothing.
     int emptyPreviews = 0;
+    // What happens while the module works on a call: preview, tested, nonces or status.
+    std::function<void(const QString&)> during;
+    // Accounts of the wallet that couldn't be read.
+    QStringList unread;
     // What happens while the overview's answer is on its way.
     std::function<void()> duringOverview;
 
@@ -201,6 +205,7 @@ struct FakeLiquidationModule {
     QVariantMap preview(const char* kind, const QVariantMap& request)
     {
         if (chain->down) return FakeChain::failed("sequencer_unreachable");
+        if (chain->during) chain->during(request.contains(QStringLiteral("feePayerId")) ? QStringLiteral("tested") : QStringLiteral("preview"));
         if (chain->emptyPreviews > 0) {
             --chain->emptyPreviews;
             return {};
@@ -228,11 +233,12 @@ struct FakeLiquidationModule {
         };
         return FakeChain::ok({ { QStringLiteral("stablecoins"), holding("purse", chain->stablecoins) },
                                { QStringLiteral("collateral"), holding("chest", chain->collateral) },
-                               { QStringLiteral("block"), chain->block } });
+                               { QStringLiteral("unread"), chain->unread }, { QStringLiteral("block"), chain->block } });
     }
     QVariantMap accountNonces(const QVariantMap& request, Error = nullptr, Timeout = Timeout())
     {
         if (chain->down || chain->accountsDown) return FakeChain::failed("sequencer_unreachable");
+        if (chain->during) chain->during(QStringLiteral("nonces"));
         QVariantMap nonces;
         for (const QVariant& id : request.value(QStringLiteral("accountIds")).toList())
             nonces[id.toString()] = QString::number(chain->nonces.value(id.toString()));

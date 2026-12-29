@@ -58,10 +58,12 @@ class LiquidationUiBackend
     // The wallet's public token holdings, largest first: { id, balance }.
     PROP(QVariantList collateralHoldings READONLY)
     PROP(QVariantList stablecoinHoldings READONLY)
-    // Whether the lists above were read at all, and why the last read failed. An empty list
-    // means "none" only when they were read and nothing failed.
+    // Whether the lists above were read at all, why the last read failed, and how many accounts
+    // it got no answer for. An empty list means "none" only when they were read, nothing failed
+    // and none was left out.
     PROP(bool holdingsRead READONLY)
     PROP(QString holdingsError READONLY)
+    PROP(int holdingsUnread READONLY)
     // Why the notes about sent transactions can't be used, or empty. Nothing is sent then.
     PROP(QString recordsError READONLY)
     PROP(QString recordsFile READONLY)

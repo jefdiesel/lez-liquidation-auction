@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use token_core::{TokenHolding, TokenState};
 
 use crate::{
-    chain::{Chain, Rpc, UNREACHABLE},
+    chain::{readable_accounts, Chain, Rpc, UNREACHABLE},
     deployment::read_house,
     ids::parse_id,
     LiquidationError, LiquidationResult,
@@ -60,24 +60,21 @@ pub fn holdings(request: HoldingsRequest) -> LiquidationResult {
     )
 }
 
-/// Which of `ids` hold the deployment's collateral and its stablecoin, the largest first. An
-/// account that couldn't be read is an error, so one that is left out holds neither.
+/// Which of `ids` hold the deployment's collateral and its stablecoin, the largest first.
+/// `unread` names those that couldn't be read; any other that is left out holds neither.
 pub fn read_holdings(
     chain: &dyn Chain,
     program: AccountId,
     ids: &[AccountId],
 ) -> LiquidationResult {
     let house = read_house(chain, program)?;
-    let accounts = chain.accounts(ids)?;
-    if accounts.len() != ids.len() {
-        return Err(UNREACHABLE);
-    }
+    let accounts = readable_accounts(chain, ids)?;
     let block = chain.last_block()?;
     let held: Vec<(AccountId, TokenHolding)> = ids
         .iter()
         .zip(&accounts)
         .filter_map(|(id, account)| {
-            match borsh::from_slice(account.data.actor_state(house.token_program_id)) {
+            match borsh::from_slice(account.as_ref()?.data.actor_state(house.token_program_id)) {
                 Ok(TokenState::Holding(holding)) => Some((*id, holding)),
                 Ok(TokenState::Definition(_)) | Err(_) => None,
             }
@@ -98,6 +95,12 @@ pub fn read_holdings(
     Ok(json!({
         "collateral": of(house.collateral_definition_id),
         "stablecoins": of(house.stablecoin_definition_id),
+        "unread": ids
+            .iter()
+            .zip(&accounts)
+            .filter(|(_, account)| account.is_none())
+            .map(|(id, _)| id.to_string())
+            .collect::<Vec<_>>(),
         "block": block,
     }))
 }

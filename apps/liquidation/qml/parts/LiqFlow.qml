@@ -12,12 +12,16 @@ LiquidationProgress {
     // The auction it was about, as the network has it now, and whether the loan still has debt.
     property var auction: null
     property bool loanGone: false
+    // Whether both are from after the transaction.
+    property bool current: true
 
     // A refused transaction gives no reason. What the network has now often does.
     function afterRevert() {
+        if (!current)
+            return qsTr("The app is reading the network again to see why.")
         if (flow.kind === "bid")
-            return auction && auction.status !== "open"
-                ? qsTr("Someone else bid first, and the auction is over.")
+            return !auction ? qsTr("Most likely someone else bid first.")
+                : auction.status !== "open" ? qsTr("Someone else bid first, and the auction is over.")
                 : qsTr("Most likely someone else bid first, and what was left didn't meet your \"at least\". The auction is still open.")
         if (flow.kind === "liquidate")
             return loanGone ? qsTr("Someone else liquidated or repaid this loan first.")

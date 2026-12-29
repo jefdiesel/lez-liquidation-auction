@@ -10,7 +10,7 @@ A plan for the first version of the app, on `modules/liquidation`. One stablecoi
 
 **3. Auctions** (`overview`). Open ones first: collateral left, debt left, discount now, price now. Then the ones with something to claim, then the finished ones.
 
-**4. Auction**. Two bars, collateral left and debt left. The discount and the price, which move with the chain's time, and the time to the maximum discount, or "at the maximum". Between blocks the numbers are an estimate and are marked so; each block corrects them. What the rest costs now. The history of the auction is not shown: the chain keeps totals, not bids.
+**4. Auction**. Two bars, collateral left and debt left. The discount and the price the next block gives: a block prices bids at the time of the one before it, so they move only with blocks. Below them, about how much the discount would be in the block after that, and the time to the maximum, or "at the maximum". What the rest costs now. The history of the auction is not shown: the chain keeps totals, not bids.
 
 **5. Bid** (`previewBid`, `placeBid`), on the auction's page. Stablecoins in, with *All of the rest*. Which account pays, which gets the collateral. Then: you pay, you get, change back, fee. *At least* is filled in with the module's suggestion and can be edited. One line, "If someone bids first", with an amount to try: the same bid with less collateral and more change, or refused. The preview follows each block.
 

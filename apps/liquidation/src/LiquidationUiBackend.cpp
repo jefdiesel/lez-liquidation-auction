@@ -290,6 +290,7 @@ void LiquidationUiBackend::syncWalletState()
     setCollateralHoldings({});
     setStablecoinHoldings({});
     setHoldingsRead(false);
+    setHoldingsUnread(0);
     setHoldingsError({});
     if (!ready)
         setOwnAccounts({});
@@ -451,7 +452,7 @@ bool LiquidationUiBackend::readHoldings()
         if (accounts->data(account, WalletAccountModel::IsPublicRole).toBool())
             ids << accounts->data(account, WalletAccountModel::AddressRole).toString();
     }
-    // All of them or an error: an account that isn't in the answer holds neither token.
+    // An account that is in none of the lists, `unread` included, holds neither token.
     const quint64 asked = m_refreshes;
     const QVariantMap held = m_logos->liquidation_module.tokenHoldings(
         { { QStringLiteral("accountIds"), ids } }, nullptr, Timeout(READ_TIMEOUT_MILLISECONDS));
@@ -467,6 +468,7 @@ bool LiquidationUiBackend::readHoldings()
         return false;
     setCollateralHoldings(held.value(QStringLiteral("collateral")).toList());
     setStablecoinHoldings(held.value(QStringLiteral("stablecoins")).toList());
+    setHoldingsUnread(int(held.value(QStringLiteral("unread")).toList().size()));
     setHoldingsRead(true);
     setHoldingsError({});
     return true;
@@ -614,6 +616,13 @@ QString LiquidationUiBackend::submitBlocker() const
     return isBalanceUnread() ? QStringLiteral("fee_payer_unread") : QStringLiteral("fee_payer_required");
 }
 
+QString LiquidationUiBackend::payerProblem(const QString& payer) const
+{
+    const QString blocker = submitBlocker();
+    return !blocker.isEmpty() || m_walletController->state().feePayerId == payer
+        ? blocker : QStringLiteral("fee_payer_changed");
+}
+
 QString LiquidationUiBackend::chosenPayerProblem() const
 {
     // While the chosen account's balance is unread or too small, the wallet names the best-funded
@@ -654,11 +663,13 @@ QVariantMap LiquidationUiBackend::previewAction(QVariantMap request)
     if (question.isEmpty())
         return errorResult(QStringLiteral("bad_request"));
     const bool test = request.value(QStringLiteral("test")).toBool();
+    // Whose fee the user agrees to. The wallet can name another one while the module answers.
+    const QString payer = m_walletController->state().feePayerId;
     QString blocker;
     if (test) {
         blocker = isOpen() ? QStringLiteral("operation_running") : submitBlocker();
         if (blocker.isEmpty())
-            question[QStringLiteral("feePayerId")] = m_walletController->state().feePayerId;
+            question[QStringLiteral("feePayerId")] = payer;
     }
     auto& module = m_logos->liquidation_module;
     const Timeout timeout(test ? SUBMIT_TIMEOUT_MILLISECONDS : READ_TIMEOUT_MILLISECONDS);
@@ -669,14 +680,16 @@ QVariantMap LiquidationUiBackend::previewAction(QVariantMap request)
         return errorResult(errorOf(result));
     if (!blocker.isEmpty())
         result[QStringLiteral("feeError")] = blocker;
-    // Whose fee the user agrees to.
-    result[QStringLiteral("feePayerId")] = m_walletController->state().feePayerId;
+    result[QStringLiteral("feePayerId")] = payer;
     return result;
 }
 
 QVariantMap LiquidationUiBackend::submit(const QString& kind, const QVariantMap& context)
 {
     const QVariantMap request = context.value(QStringLiteral("request")).toMap();
+    // The nonces were read since the click was checked. The module asks for the balance itself.
+    if (const QString problem = payerProblem(text(request, "feePayerId")); !problem.isEmpty())
+        return errorResult(QStringLiteral("not_sent:") + problem);
     auto& module = m_logos->liquidation_module;
     const Timeout timeout(SUBMIT_TIMEOUT_MILLISECONDS);
     logos::CallError error;
@@ -745,8 +758,8 @@ QVariantMap LiquidationUiBackend::startAction(QVariantMap request)
     }
 
     // The reads above took time. The payer may be unread by now.
-    if (const QString blocker = submitBlocker(); !blocker.isEmpty())
-        return errorResult(blocker);
+    if (const QString problem = payerProblem(payer); !problem.isEmpty())
+        return errorResult(problem);
     QVariantMap submission = question;
     submission.remove(QStringLiteral("rivalPay"));
     submission[QStringLiteral("feePayerId")] = payer;

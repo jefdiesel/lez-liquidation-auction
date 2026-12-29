@@ -238,11 +238,14 @@ pub fn read_overview(chain: &dyn Chain, mut cursor: Cursor) -> LiquidationResult
     let program = parse_id(&cursor.liquidation_program)?;
     let house = read_house(chain, program)?;
     let (owners, lots) = (ids(&cursor.positions)?, ids(&cursor.auctions)?);
-    let mut wanted = Deployment::accounts(&house).to_vec();
-    wanted.extend(owners.iter().chain(&lots));
-    wanted.sort_unstable();
-    wanted.dedup();
-    let snapshot = Snapshot::read(chain, &wanted)?;
+    let mut listed_accounts: Vec<AccountId> = owners.iter().chain(&lots).copied().collect();
+    listed_accounts.sort_unstable();
+    listed_accounts.dedup();
+    let snapshot = Snapshot::read_with(chain, &Deployment::accounts(&house), &listed_accounts)?;
+    let unread = listed_accounts
+        .iter()
+        .filter(|id| !snapshot.has(**id))
+        .count();
     let deployment = Deployment::from_snapshot(program, house, &snapshot)?;
     let host = deployment.house.host_program_id;
 
@@ -287,7 +290,9 @@ pub fn read_overview(chain: &dyn Chain, mut cursor: Cursor) -> LiquidationResult
     let forget = |seen: &mut Seen, program: AccountId| {
         seen.retain(|id, last| {
             *last > snapshot.block
-                || parse_id(id).is_ok_and(|id| !snapshot.state(Actor::new(id, program)).is_empty())
+                || parse_id(id).is_ok_and(|id| {
+                    !snapshot.has(id) || !snapshot.state(Actor::new(id, program)).is_empty()
+                })
         });
     };
     forget(&mut cursor.positions, host);
@@ -299,6 +304,8 @@ pub fn read_overview(chain: &dyn Chain, mut cursor: Cursor) -> LiquidationResult
     let up_to_date = cursor.next_block > snapshot.block;
     let coverage = if !up_to_date {
         "scanning"
+    } else if unread > 0 {
+        "accounts_unread"
     } else if listed == total {
         "complete"
     } else {
@@ -309,6 +316,7 @@ pub fn read_overview(chain: &dyn Chain, mut cursor: Cursor) -> LiquidationResult
         "chainTime": deployment.now.to_string(),
         "scannedTo": cursor.scanned_to(),
         "coverage": coverage,
+        "unread": unread,
         "totalDebt": mul_div_ceil(total, accumulator, FIXED_POINT_ONE).to_string(),
         "unlistedDebt": mul_div_ceil(unlisted, accumulator, FIXED_POINT_ONE).to_string(),
         "positionsWithoutDebt": positions.saturating_sub(with_debt),

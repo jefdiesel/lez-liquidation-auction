@@ -1,7 +1,7 @@
 // The journeys of journeys.mjs where something goes wrong: outages, slow blocks, restarts, a
 // short payer, a frozen protocol and an old price.
 
-export default ({ act, blocks, run, together, sleep, equal, ensure, nonce, nextBlock, group, PART }) => {
+export default ({ act, blocks, run, together, sleep, equal, ensure, nonce, nextBlock, group, PART, REVEAL }) => {
   const signal = (what) => act("signal", what);
   // The auction that stays open for these, and a small bid into it.
   async function smallBid(app, pay = PART / 10n) {
@@ -128,6 +128,8 @@ export default ({ act, blocks, run, together, sleep, equal, ensure, nonce, nextB
       // In the moment the button lets one press, before the rest has been read again.
       const button = await app.reveal("liqBidButton");
       await app.until("the button", () => app.evaluate(button, "enabled"), 180000, 30);
+      // The numbers that came back made the page longer.
+      await app.evaluate(button, REVEAL);
       await app.send("click", { objectId: button });
       await app.until("an answer to the press", async () => (await app.find("liqFlow")) !== null || (await app.find("liqBidRefusal")) !== null, 60000, 50);
       await app.shot("63-pressed-after-it");
@@ -254,6 +256,8 @@ export default ({ act, blocks, run, together, sleep, equal, ensure, nonce, nextB
         return now.state !== "running" && now;
       }, 1000000, 2000);
       equal(flow.state, "unknown", "after the limit");
+      // The bid has waited longer than ten minutes, so the last block is older than that.
+      ensure(/No new block for 1\d minutes/.test(await app.get("liqNoBlocks", "title")), await app.get("liqNoBlocks", "title"));
       await app.look("68-after-the-limit");
       equal((await app.settled(900000)).state, "done", "the bid");
       await landed(app, before, bid);

@@ -21,6 +21,7 @@ ColumnLayout {
     // Null when the network doesn't list it, or not any more.
     property var loan: null
     property var auctions: []
+    property double now: 0
 
     signal back()
     signal auctionRequested(string auctionId)
@@ -30,12 +31,15 @@ ColumnLayout {
     readonly property var overview: backend ? backend.overview : ({})
     readonly property bool old: backend !== null && (T.clean(backend.overviewError) !== "" || T.clean(backend.behindId) !== "")
     readonly property string account: rewardTo.accountId
-    readonly property bool payerKnown: backend !== null && T.clean(backend.feePayerId) !== ""
+    // The chain's time when the network last listed the loan. An auction from before that is of
+    // an earlier liquidation, and says nothing about where the loan went.
+    property string seenAt: ""
+    onLoanChanged: if (loan !== null) seenAt = T.clean(overview.chainTime)
     // The newest auction of this account.
     readonly property var auction: {
         let found = null
         for (const one of auctions)
-            if (one.positionId === positionId && (found === null || T.isLarger(one.openedAt, found.openedAt)))
+            if (one.positionId === positionId && !T.isLarger(seenAt, one.openedAt) && (found === null || T.isLarger(one.openedAt, found.openedAt)))
                 found = one
         return found
     }
@@ -54,11 +58,14 @@ ColumnLayout {
         Layout.fillWidth: true
         Layout.preferredHeight: 240
         visible: root.loan === null
+        readonly property bool unsure: root.auction === null && root.overview.coverage !== "complete"
         kind: root.old ? LogosStateView.Error : LogosStateView.Empty
         title: root.old ? qsTr("This loan couldn't be read") : root.auction !== null ? qsTr("This loan was liquidated") : qsTr("There is no debt on this account any more")
         message: root.old ? qsTr("The app keeps trying.")
             : root.auction !== null ? qsTr("Its collateral went to auction. Only one liquidation of a loan can go through.")
-            : qsTr("It was repaid.")
+            : !unsure ? qsTr("It was repaid.")
+            : root.overview.coverage === "scanning" ? qsTr("It was repaid or liquidated. The app is still reading blocks, and shows the auction here if there is one.")
+            : qsTr("It was repaid, or liquidated in an auction this app can't show.")
         rightActions: [
             LogosButton {
                 objectName: "liqGoToAuction"
@@ -124,6 +131,7 @@ ColumnLayout {
                 : T.clean(root.backend.holdingsError) !== "" && rewardTo.accountId === ""
                     ? qsTr("Your token accounts couldn't be read, so the app doesn't know where the reward can go. It keeps trying.")
                 : root.backend.holdingsRead !== true ? qsTr("Reading your token accounts.")
+                : rewardTo.accountId === "" && root.backend.holdingsUnread > 0 ? T.unreadHoldings(root.backend.holdingsUnread)
                 : rewardTo.accountId === "" ? qsTr("This wallet has no account that holds the collateral token, so there is nowhere to send the reward. Create one with the Token app, then come back.")
                 : ""
 
@@ -139,6 +147,7 @@ ColumnLayout {
                 fieldName: "liqRewardTo"
                 label: qsTr("Send the reward to")
                 holdings: root.backend ? root.backend.collateralHoldings : []
+                unread: root.backend ? root.backend.holdingsUnread : 0
             }
             LiqPreviewer {
                 id: previewer
@@ -186,7 +195,7 @@ ColumnLayout {
                 LiqValue {
                     objectName: "liqDebtAtMost"
                     visible: previewer.preview !== null && T.isLarger(previewer.preview.debtToCoverAtMost, previewer.preview.debtToCover)
-                    label: qsTr("The same if a block takes an hour, at most")
+                    label: qsTr("The same if it takes an hour from now, at most")
                     value: previewer.preview ? T.amount(previewer.preview.debtToCoverAtMost) : ""
                     full: previewer.preview ? T.clean(previewer.preview.debtToCoverAtMost) : ""
                 }
@@ -205,7 +214,8 @@ ColumnLayout {
                 severity: LogosNotice.Info
                 title: qsTr("A slow block could refuse this")
                 message: [codes.indexOf("position_healthy") >= 0 ? qsTr("The loan is so close to the line that it could be safe again by then.") : "",
-                    codes.indexOf("price_stale") >= 0 ? qsTr("The collateral's price may be too old by then, if the feed isn't updated.") : "",
+                    codes.indexOf("price_stale") >= 0 && T.priceIsOver(root.overview, root.now) ? qsTr("Only the next block can still take it: after that the collateral's price is too old, if the feed isn't updated.")
+                    : codes.indexOf("price_stale") >= 0 ? qsTr("The collateral's price may be too old by then, if the feed isn't updated.") : "",
                     qsTr("Then the program refuses it: no tokens move, and the network fee is lost.")].filter(function(part) { return part !== "" }).join(" ")
             }
             LogosText {

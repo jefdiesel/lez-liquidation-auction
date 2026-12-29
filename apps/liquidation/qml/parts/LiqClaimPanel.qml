@@ -25,6 +25,7 @@ LiqCard {
         : T.clean(backend.holdingsError) !== "" && sendTo.accountId === ""
             ? qsTr("Your token accounts couldn't be read, so the app doesn't know where to send it. It keeps trying.")
         : backend.holdingsRead !== true ? qsTr("Reading your token accounts.")
+        : sendTo.accountId === "" && backend.holdingsUnread > 0 ? T.unreadHoldings(backend.holdingsUnread)
         : sendTo.accountId === "" ? qsTr("This wallet has no account that holds the collateral token, so there is nowhere to send it. Create one with the Token app, then come back.")
         : ""
 
@@ -40,6 +41,8 @@ LiqCard {
             : !root.something ? (T.isZero(root.auction.shortfall) ? qsTr("The debt is covered, and nothing is left to claim.")
                 : qsTr("All of the collateral was sold, and it didn't cover the whole debt."))
             : root.mine ? qsTr("The debt is covered. What the auction didn't need is yours. There is no deadline.")
+            : root.backend && root.backend.isWalletOpen && Array.from(root.backend.ownAccounts).length === 0
+                ? qsTr("The debt is covered. Only the owner of the loan can claim the rest: %1. The app doesn't have the accounts of this wallet yet.").arg(root.auction.positionId)
             : root.backend && root.backend.isWalletOpen
                 ? qsTr("The debt is covered. Only the owner of the loan can claim the rest: %1. That account isn't in this wallet.").arg(root.auction.positionId)
                 : qsTr("The debt is covered. Only the owner of the loan can claim the rest: %1. If that is you, connect your wallet.").arg(root.auction.positionId)
@@ -58,6 +61,7 @@ LiqCard {
         fieldName: "liqClaimTo"
         label: qsTr("Send it to")
         holdings: root.backend ? root.backend.collateralHoldings : []
+        unread: root.backend ? root.backend.holdingsUnread : 0
     }
     LiqPreviewer {
         id: previewer

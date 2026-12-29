@@ -108,6 +108,7 @@ Item {
             flow: root.flow
             auction: root.auctionOf(T.clean(root.flow.kind === "liquidate" ? root.flow.auctionId : root.flow.ownerId))
             loanGone: root.flow.kind === "liquidate" && root.loanOf(T.clean(root.flow.ownerId)) === null
+            current: root.overview.block !== undefined && T.clean(root.backend.overviewError) === "" && T.clean(root.backend.behindId) === ""
             onDismissed: root.runtime.watch(root.backend.dismissFlow(), function() {}, function() {})
             onStopRequested: root.runtime.watch(root.backend.stopWaiting(), function() {}, function() {})
         }
@@ -144,6 +145,7 @@ Item {
             positionId: root.positionId
             loan: root.loanOf(root.positionId)
             auctions: root.auctions
+            now: root.now
             onBack: root.showLoan("")
             onAuctionRequested: function(id) { root.showAuction(id) }
             onExplained: function(notice) { page.show(notice) }

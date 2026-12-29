@@ -522,7 +522,7 @@ const journeys = {
 const at = process.argv.indexOf("--");
 const apps = process.argv.slice(2, at).map((spec) => new App(spec));
 const wanted = process.argv.slice(at + 1);
-await import("./journeys-trouble.mjs").then((more) => Object.assign(journeys, more.default({ act, blocks, run, together, sleep, equal, ensure, nonce, nextBlock, group, PART })));
+await import("./journeys-trouble.mjs").then((more) => Object.assign(journeys, more.default({ act, blocks, run, together, sleep, equal, ensure, nonce, nextBlock, group, PART, REVEAL })));
 let failures = 0;
 for (const name of wanted) {
   if (!journeys[name]) { console.log(`no journey ${name}: ${Object.keys(journeys).join(" ")}`); process.exit(2); }

@@ -29,9 +29,9 @@ ColumnLayout {
     readonly property bool old: backend !== null && (T.clean(backend.overviewError) !== "" || T.clean(backend.behindId) !== "")
     readonly property bool open: auction !== null && auction.status === "open"
     readonly property bool mine: auction !== null && backend !== null && Array.from(backend.ownAccounts).indexOf(auction.positionId) >= 0
-    // The chain counts by the time of its last block. Between blocks the app counts on from
-    // there with this device's clock.
-    readonly property double passed: Math.max(0, now - Number(backend ? backend.readAt : 0))
+    // A block prices bids at the time of the one before it. So the next one gives exactly the
+    // last block's price, and only the one after it counts the time that passes until then.
+    readonly property double passed: Math.max(0, now - Number(overview.chainTime))
     readonly property double discount: open ? T.discountAfter(auction, passed) : 0
     readonly property double untilMaximum: open ? Math.max(0, Number(auction.millisecondsToMaximumDiscount) - passed) : 0
 
@@ -51,7 +51,7 @@ ColumnLayout {
         visible: root.auction === null
         kind: LogosStateView.Loading
         title: qsTr("Reading this auction")
-        message: root.old ? qsTr("The network doesn't show it yet. The app keeps trying.") : ""
+        message: root.old || root.overview.coverage === "scanning" ? qsTr("The network doesn't show it yet. The app keeps trying.") : ""
     }
 
     GridLayout {
@@ -84,15 +84,15 @@ ColumnLayout {
             LiqValue {
                 objectName: "liqDiscount"
                 visible: root.open
-                label: qsTr("Discount, about")
-                value: T.percentOf(root.discount)
+                label: qsTr("Discount in the next block")
+                value: root.open ? T.percent(root.auction.discount) : ""
                 strong: true
             }
             LiqValue {
                 objectName: "liqPrice"
                 visible: root.open
-                label: qsTr("Price now, about, in stablecoins per unit")
-                value: root.open ? T.price(T.priceAt(root.auction, root.discount)) : ""
+                label: qsTr("Price in the next block, stablecoins per unit")
+                value: root.open ? T.price(T.fraction(root.auction.price)) : ""
                 strong: true
             }
             LogosText {
@@ -102,14 +102,17 @@ ColumnLayout {
                 wrapMode: Text.WordWrap
                 color: Theme.palette.textSecondary
                 font.pixelSize: Theme.typography.secondaryText
-                text: root.open ? (root.untilMaximum > 0
-                        ? qsTr("The discount grows to %1, in %2.").arg(T.percent(root.auction.maximumDiscount)).arg(T.duration(root.untilMaximum))
-                        : qsTr("The discount is at its maximum."))
-                    + " " + qsTr("At the last block it was %1. The numbers in between are an estimate, and the block your bid lands in decides. The price never goes up.").arg(T.percent(root.auction.discount)) : ""
+                text: !root.open ? ""
+                    : T.isZero(root.auction.millisecondsToMaximumDiscount) ? qsTr("The discount is at its maximum. The price never goes up.")
+                    : qsTr("The discount grows with time, but only blocks count it. If the next one came now, the one after it would give about %1.").arg(T.percentOf(root.discount))
+                        + " " + (root.untilMaximum > 0
+                            ? qsTr("The most is %1, in about %2.").arg(T.percent(root.auction.maximumDiscount)).arg(T.duration(root.untilMaximum))
+                            : qsTr("That is the most."))
+                        + " " + qsTr("The price never goes up.")
             }
             LiqValue {
                 visible: root.open && root.auction.costOfRest !== null && root.auction.costOfRest !== undefined
-                label: qsTr("The rest costs, at the last block")
+                label: qsTr("The rest costs, in the next block")
                 value: visible ? T.amount(root.auction.costOfRest.pay) : ""
                 full: visible ? T.clean(root.auction.costOfRest.pay) : ""
                 unit: qsTr("stablecoins")

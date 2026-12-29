@@ -90,6 +90,8 @@ private:
     QString submitBlocker() const;
     bool isBalanceUnread() const;
     // The same for the account the user chose, which the wallet replaces when it can't pay.
+    // Why `payer` may not pay for a click that is under way, or empty.
+    QString payerProblem(const QString& payer) const;
     QString chosenPayerProblem() const;
     bool isOpen() const;
     QVariantMap submit(const QString& kind, const QVariantMap& context);

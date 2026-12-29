@@ -1,6 +1,9 @@
 //! What the module asks of a chain, and the sequencer's public endpoint as one.
 
-use std::{sync::OnceLock, time::Duration};
+use std::{
+    sync::OnceLock,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use base64::{prelude::BASE64_STANDARD, Engine as _};
 use lee_core::account::{Account, AccountId};
@@ -26,6 +29,44 @@ pub trait Chain {
     fn blocks(&self, first: u64, last: u64) -> LiquidationResult<Vec<Vec<u8>>>;
     /// The accounts of `ids`, in order; the default account for one that doesn't exist.
     fn accounts(&self, ids: &[AccountId]) -> LiquidationResult<Vec<Account>>;
+    /// This device's clock, in milliseconds. While no blocks come, the chain's stands still, and
+    /// the block after the next one is judged by the real time. 0 when there is none to ask.
+    fn device_time(&self) -> u64 {
+        0
+    }
+}
+
+/// [`Chain::accounts`], with `None` for one that can't be read: that one must not hide the others.
+/// If none of them can be, it is the error.
+pub fn readable_accounts(
+    chain: &dyn Chain,
+    ids: &[AccountId],
+) -> LiquidationResult<Vec<Option<Account>>> {
+    match chain.accounts(ids) {
+        Ok(accounts) if accounts.len() == ids.len() => {
+            return Ok(accounts.into_iter().map(Some).collect());
+        }
+        Ok(_) => return Err(BAD_REPLY),
+        // Asking for fewer doesn't bring back a network that doesn't answer.
+        Err(error) if error == UNREACHABLE || ids.len() < 2 => return Err(error),
+        Err(_) => {}
+    }
+    let (first, second) = ids.split_at(ids.len().div_ceil(2));
+    match (
+        readable_accounts(chain, first),
+        readable_accounts(chain, second),
+    ) {
+        (Err(error), Err(_)) => Err(error),
+        (Err(UNREACHABLE), _) | (_, Err(UNREACHABLE)) => Err(UNREACHABLE),
+        (found, other) => {
+            let or_none = |read: LiquidationResult<Vec<Option<Account>>>, count| {
+                read.unwrap_or_else(|_| vec![None; count])
+            };
+            let mut all = or_none(found, first.len());
+            all.extend(or_none(other, second.len()));
+            Ok(all)
+        }
+    }
 }
 
 /// The JSON-RPC endpoint of a sequencer. Credentials in the URL are sent as Basic Auth.
@@ -150,6 +191,14 @@ impl Chain for Rpc {
             found.extend(accounts(&self.post(&json!(batch))?, chunk.len())?);
         }
         Ok(found)
+    }
+
+    fn device_time(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|time| time.as_millis().try_into().ok())
+            .unwrap_or(0)
     }
 }
 

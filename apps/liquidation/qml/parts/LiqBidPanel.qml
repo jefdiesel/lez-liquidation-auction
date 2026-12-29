@@ -31,6 +31,7 @@ LiqCard {
         : holdingsProblem !== "" && (payFrom.accountId === "" || sendTo.accountId === "")
             ? qsTr("Your token accounts couldn't be read, so the app doesn't know what you can use. It keeps trying.")
         : backend.holdingsRead !== true ? qsTr("Reading your token accounts.")
+        : backend.holdingsUnread > 0 && (payFrom.accountId === "" || sendTo.accountId === "") ? T.unreadHoldings(backend.holdingsUnread)
         : payFrom.accountId === "" ? qsTr("This wallet has no account that holds this stablecoin, so there is nothing to bid with.")
         : sendTo.accountId === "" ? qsTr("This wallet has no account that holds the collateral token, so there is nowhere to send what you buy. Create one with the Token app, then come back.")
         : ""
@@ -71,6 +72,7 @@ LiqCard {
         fieldName: "liqPayFrom"
         label: qsTr("Pay from")
         holdings: root.backend ? root.backend.stablecoinHoldings : []
+        unread: root.backend ? root.backend.holdingsUnread : 0
     }
     LiqAccountPicker {
         id: sendTo
@@ -138,7 +140,7 @@ LiqCard {
 
         LiqValue {
             objectName: "liqBidGets"
-            label: qsTr("You get, at the last block's price")
+            label: qsTr("You get, in the next block")
             value: previewer.preview ? T.amount(previewer.preview.collateral) : ""
             full: previewer.preview ? T.clean(previewer.preview.collateral) : ""
             strong: true

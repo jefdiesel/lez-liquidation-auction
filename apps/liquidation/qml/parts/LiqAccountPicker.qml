@@ -14,6 +14,8 @@ LogosFormField {
     // { id, balance }
     property var holdings: []
     property string fieldName: ""
+    // How many of the wallet's accounts couldn't be read.
+    property int unread: 0
     property string chosen: ""
     readonly property var rows: Array.from(holdings || [])
     // By id: rows that come from C++ are new objects each time they are read.
@@ -44,5 +46,15 @@ LogosFormField {
         placeholderText: qsTr("No account")
         Accessible.name: root.label
         onActivated: function(index) { root.chosen = root.rows[index].id }
+    }
+    LogosText {
+        objectName: "liqIncomplete"
+        Layout.fillWidth: true
+        visible: root.unread > 0
+        wrapMode: Text.WordWrap
+        color: Theme.palette.textSecondary
+        font.pixelSize: Theme.typography.secondaryText
+        text: root.unread === 1 ? qsTr("One of your accounts couldn't be read and may be missing here.")
+            : qsTr("%1 of your accounts couldn't be read and may be missing here.").arg(root.unread)
     }
 }
