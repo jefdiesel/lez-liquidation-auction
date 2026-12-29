@@ -46,7 +46,7 @@ ColumnLayout {
             strong: true
         }
         LiqValue {
-            label: qsTr("Loans listed")
+            label: root.backend && root.backend.scan.upToDate === true ? qsTr("Loans listed") : qsTr("Loans found so far")
             value: T.group(root.loans.length)
         }
         LiqValue {

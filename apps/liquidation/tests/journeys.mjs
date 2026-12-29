@@ -14,6 +14,7 @@
 // It ends with 1 if any journey failed, and says which numbers the chain gave.
 
 import { execFile } from "node:child_process";
+import { cpus, loadavg } from "node:os";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -192,6 +193,11 @@ class App {
       const id = await this.find(name);
       return id !== null && (await this.evaluate(id, WHOLE)) === true;
     }, timeout);
+  }
+  async top() {
+    // For a second the page follows a refusal it just showed.
+    await sleep(1200);
+    await this.evaluate(await this.shown("liqPage"), "(function () { contentY = 0; return true; }).call(this)");
   }
   async click(name, timeout) {
     await this.holds(name, "enabled", timeout);
@@ -477,7 +483,8 @@ const journeys = {
     await app.dismiss();
   },
 
-  // Somebody else's bid lands first, in the block that takes the app's. Needs `lot`.
+  // Somebody else's bid lands first, in the block that takes the app's: at one width it takes
+  // everything, at the others a part. Needs `lot`, and ends it.
   async outbid(app) {
     const { big } = app.who;
     await app.auctionPage(big);
@@ -486,11 +493,22 @@ const journeys = {
     const offered = BigInt(await app.get("liqPay", 'text.replace(/,/g, "")'));
     const before = await app.holdings();
     await together(nextBlock);
-    const other = act("bid", app.name, `${app.name}-big`, PART);
+    const everything = app.name === "a";
+    const other = act("bid", app.name, `${app.name}-big`, everything ? offered : PART);
     await sleep(9000);
     await app.click("liqBidButton");
     await other;
-    equal((await app.settled(300000)).state, "done", "the bid");
+    const flow = await app.settled(300000);
+    if (everything) {
+      equal(flow.error, "transaction_reverted", "why");
+      await app.onScreen("liqFlowError");
+      app.say(await app.get("liqFlowError", "message"));
+      const nothing = await app.count(before, 1);
+      ensure(nothing.stablecoins === 0n && nothing.collateral === 0n, "tokens moved");
+      await app.look("41-someone-took-all");
+      return app.dismiss();
+    }
+    equal(flow.state, "done", "the bid");
     const change = await app.count(before, 1);
     app.say(`offered ${offered} for at least ${bid.least}; ${PART} went first; paid ${-change.stablecoins}, got ${change.collateral}`);
     ensure(-change.stablecoins < offered, "paid less than offered");
@@ -519,7 +537,7 @@ for (const name of wanted) {
       console.log(`PASS ${name} ${app.width} (${Math.round((Date.now() - start) / 1000)} s)`);
     } catch (error) {
       ++failures;
-      console.log(`FAIL ${name} ${app.width}: ${error.message}`);
+      console.log(`FAIL ${name} ${app.width}: ${error.message} (load ${loadavg()[0].toFixed(1)} on ${cpus().length} cores)`);
       await app.shot(`FAIL-${name}`).catch(() => {});
       await app.flow().then((flow) => app.say(`flow ${JSON.stringify(flow)}`)).catch(() => {});
     }
@@ -527,8 +545,9 @@ for (const name of wanted) {
     --taking;
     release();
   }));
-  // Not even a journey that failed leaves the network away.
+  // A journey that failed half-way leaves nothing behind that stops the others.
   if (/^outage/.test(name)) await act("signal", "CONT");
+  if (name === "frozen" && failures > 0) await act("unfreeze").catch(() => {});
 }
 for (const app of apps) app.socket?.destroy();
 console.log(failures === 0 ? "ALL PASSED" : `${failures} FAILED`);

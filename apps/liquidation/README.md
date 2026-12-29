@@ -41,3 +41,13 @@ In plain text, in the folder `Logos` of the user's configuration folder: the sha
 nix build .#liquidation-ui
 scripts/test-apps.sh liquidation
 ```
+
+The journeys go through the app in Basecamp itself and count every transaction on the chain: the whole path of an auction, someone else being first, outages, slow blocks, a restart, a short fee payer, a frozen stablecoin and an old price. They need a Basecamp with the QML inspector and what [e2e/README.md](../../e2e/README.md) lists.
+
+```sh
+LEZ_DIR=<logos-execution-zone> WORK_DIR=<empty folder> apps/liquidation/tests/local-chain.sh a b c
+WORK_DIR=<that folder> node apps/liquidation/tests/journeys.mjs a:3921:390x844 b:3922:700x900 c:3923:1280x800 -- start path
+WORK_DIR=<that folder> apps/liquidation/tests/local-chain-act.sh end
+```
+
+The first lines of [journeys.mjs](tests/journeys.mjs) say how to start each Basecamp. `outbid` ends the auction that `lot` opened, so it goes last.

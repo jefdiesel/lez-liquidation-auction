@@ -28,6 +28,36 @@ export default ({ act, blocks, run, together, sleep, equal, ensure, nonce, nextB
   const refusalOf = async (app) => app.get("liqBidRefusal", "message");
 
   return {
+    // Needs a chain with some thousand blocks to read, which can be somebody else's: it sends
+    // nothing and opens no wallet. Ends Basecamp half-way and goes on from there.
+    async firstScan(app) {
+      await app.open();
+      const scan = () => app.state("backend.scan");
+      const half = await app.until("a part to be read", async () => {
+        const now = await scan();
+        return now.upToDate === false && Number(now.scannedTo) - Number(now.startBlock) > 500 && now;
+      }, 120000, 100);
+      await app.shown("liqScanNotice");
+      await app.onScreen("liqScanNotice");
+      if ((await app.find("liqNoLoans")) !== null) equal(await app.get("liqNoLoans", "proven"), false, "no loans at all");
+      equal(await app.find("liqAllListed"), null, "all listed");
+      await app.look("04-first-scan");
+      app.socket?.destroy();
+      await run(process.env.JOURNEY_APP, app.name, "restart");
+      await app.open();
+      const next = await app.until("the scan to go on", async () => {
+        const now = await scan();
+        return Number(now.scannedTo) > 0 && now;
+      }, 120000, 50);
+      app.say(`read to ${half.scannedTo} of ${half.lastBlock} from ${half.startBlock}, after the restart ${next.scannedTo}`);
+      ensure(Number(next.scannedTo) >= Number(half.scannedTo), "it started over");
+      await app.until("all of it", async () => (await scan()).upToDate === true, 1800000, 2000);
+      await app.gone("liqScanNotice");
+      await app.look("05-scanned");
+      const { loans, auctions } = await app.state("({ loans: root.loans.length, auctions: root.auctions.length })");
+      app.say(`${loans} loans, ${auctions} auctions`);
+    },
+
     // An auction of the `big` loan for the journeys below.
     async lot(app) {
       await blocks(app, 15);
@@ -95,12 +125,13 @@ export default ({ act, blocks, run, together, sleep, equal, ensure, nonce, nextB
       await app.auctionPage(app.who.big);
       if (refused) await app.type("liqPay", group(bid.pay));
       await together(() => signal("CONT"));
-      // Right after it: whatever the app says, it never sends what it can't stand for.
+      // In the moment the button lets one press, before the rest has been read again.
       const button = await app.reveal("liqBidButton");
-      const could = await app.evaluate(button, "enabled");
-      if (could) await app.send("click", { objectId: button });
+      await app.until("the button", () => app.evaluate(button, "enabled"), 180000, 30);
+      await app.send("click", { objectId: button });
+      await app.until("an answer to the press", async () => (await app.find("liqFlow")) !== null || (await app.find("liqBidRefusal")) !== null, 60000, 50);
       await app.shot("63-pressed-after-it");
-      app.say(`right after it: ${could ? "pressed" : "the button was off"}`);
+      app.say(`right after it: ${(await app.find("liqFlow")) !== null ? "sent" : await refusalOf(app)}`);
       await app.caughtUp();
       const flow = await app.flow();
       if (flow.state) equal((await app.settled(300000)).state, "done", "the bid");
@@ -117,6 +148,26 @@ export default ({ act, blocks, run, together, sleep, equal, ensure, nonce, nextB
       await app.dismiss();
     },
 
+    // Nobody listens at the network's address, unlike in `outage`, where no answer comes.
+    async outageRefused(app) {
+      const before = await app.holdings();
+      const listed = await app.state("({ loans: root.loans.length, auctions: root.auctions.length })");
+      const back = together(() => act("block-seconds", 15));
+      await app.shown("liqReadError", 120000);
+      for (const [tab, none] of [["liqLoansTab", "liqNoLoans"], ["liqAuctionsTab", "liqNoAuctions"]]) {
+        await app.click(tab);
+        for (const list of ["liqAuctionBack", "liqLoanBack"]) if ((await app.find(list)) !== null) await app.click(list);
+        equal(await app.find(none), null, none);
+      }
+      equal(JSON.stringify(await app.state("({ loans: root.loans.length, auctions: root.auctions.length })")), JSON.stringify(listed), "the lists");
+      ensure((await app.state("backend.stablecoinHoldings")).length > 0, "the holdings are gone");
+      await app.look("59-connection-refused");
+      await back;
+      await app.caughtUp();
+      await app.gone("liqReadError", 60000);
+      await app.count(before, 0);
+    },
+
     // The network goes away once the bid is sent.
     async outageAfterSending(app) {
       await blocks(app, 40);
@@ -131,7 +182,7 @@ export default ({ act, blocks, run, together, sleep, equal, ensure, nonce, nextB
         return now.state === "unknown" && now;
       }, 420000, 1000);
       equal(flow.error, "inclusion_timeout", "why");
-      await app.evaluate(await app.shown("liqPage"), "(function () { contentY = 0; return true; }).call(this)");
+      await app.top();
       await app.onScreen("liqFlowError");
       await app.look("64-sent-then-outage");
       // Nothing more can be sent meanwhile.
@@ -236,9 +287,12 @@ export default ({ act, blocks, run, together, sleep, equal, ensure, nonce, nextB
       if ((await app.get("liqLiquidateButton", "enabled")) === true) {
         await app.click("liqLiquidateButton", 2000).catch(() => {});
         await app.shown("liqLiquidateRefusal", 60000);
+        await app.onScreen("liqLiquidateRefusal");
+        await app.shot("70-pressed-while-frozen");
         app.say(`pressed: ${await app.get("liqLiquidateRefusal", "message")}`);
       }
       await app.shown("liqBlocker", 60000);
+      await app.top();
       await app.onScreen("liqBlocker");
       await app.look("70-frozen");
       await app.until("the button to go off", async () => (await app.get("liqLiquidateButton", "enabled")) === false, 60000);
@@ -259,13 +313,14 @@ export default ({ act, blocks, run, together, sleep, equal, ensure, nonce, nextB
     async stalePrice(app) {
       await blocks(app, 15);
       const loan = app.who.spare;
+      const before = await app.holdings();
       await app.shown("liqBlocker", 1500000);
       await app.loanPage(loan);
+      await app.top();
       await app.onScreen("liqBlocker");
       ensure(/too old/.test(await app.get("liqBlocker", "message")), await app.get("liqBlocker", "message"));
       await app.until("the preview", async () => (await app.get("liqLiquidateButton", "enabled")) === false, 60000);
       await app.look("72-stale-price");
-      const before = await app.holdings();
       await app.count(before, 0);
       await together(() => act("price"));
       await app.gone("liqBlocker", 60000);
