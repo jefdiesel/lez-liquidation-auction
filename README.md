@@ -4,7 +4,12 @@
 
 This is independent work on Logos's `lez-programs`, starting from their commit `22305f1`, for [RFP-014](https://github.com/logos-co/rfp). It is not a Logos release. Everything below this section is their README.
 
-**Status: a first version. Not audited, not for real funds. Tested on local chains, and in [one auction on the public testnet](programs/liquidation/TESTNET.md).**
+![A bid in the app](apps/liquidation/docs/bid.png)
+
+**Status: a first version. Not audited, not for real funds.**
+
+- **The programs:** tested on local chains, and in [one whole auction on the public testnet](programs/liquidation/TESTNET.md), sent from the command line. All the accounts and the price there were ours.
+- **The app:** find loans that can be liquidated, liquidate, bid and claim. Tested in headless Basecamp 0.4.2 on local LEZ v0.4.1 chains, with development-mode proofs, at three window sizes. That includes outages, slow blocks, restarts, someone else being first, a node that is behind and a transaction that names 5,000 made-up accounts. On the public testnet it has only read the loan and the auction; it has not sent a transaction there.
 
 What was added:
 
@@ -15,10 +20,11 @@ What was added:
 - `scripts/configure-liquidation.sh`: checks both programs before they are tied together for good.
 - `modules/liquidation`: a Logos core module that finds the risky loans and the auctions, previews a liquidation, a bid and a claim, and sends them through the wallet. [Its README](modules/liquidation/README.md) says how it finds them and what it can't see.
 - `apps/liquidation`: a Basecamp app on top of it to find loans, liquidate, bid and claim. [Its README](apps/liquidation/README.md) says what it promises, and [app-screens.md](docs/liquidation/app-screens.md) has the plan behind it.
+- `apps/stablecoin` and `modules/stablecoin`: the [stablecoin app](https://github.com/jefdiesel/lez-stablecoin-app) for RFP-033, which has its own repository.
 
-Not built: surplus and debt auctions, private bids, a command line tool and a bot.
+Not built: surplus and debt auctions, a command line tool and a bot. The program takes bids from private accounts, but the app can't send them. The packages are unsigned.
 
-AI agents wrote most of the added code, and a separate AI agent reviewed it.
+AI agents wrote most of the added code, and separate AI agents reviewed it: the programs, and the app up to `fe362ab`. The last code commit, `06b42de`, fixes what that review found. It has been tested, not separately reviewed. These reviews are not an audit.
 
 [DECISIONS.md](programs/liquidation/DECISIONS.md) has the choices, their costs, the known limits and what each test result covers.
 

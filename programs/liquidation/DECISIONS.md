@@ -1,6 +1,6 @@
 # Decisions: liquidation, first version (RFP-014)
 
-One collateral auction, from the liquidation to the owner's claim. This is a first version. It is not audited and not for real funds. Surplus and debt auctions, a core module, an app, a command line tool and a bot are not built. "Tested" means through the real guests in dev mode, in `programs/integration_tests/tests/stablecoin_auction.rs` and `stablecoin_liquidation.rs`; anything else says so. To run them all, with the checks of the compute limit:
+One collateral auction, from the liquidation to the owner's claim. This is a first version. It is not audited and not for real funds. A [core module](../../modules/liquidation/README.md) and an [app](../../apps/liquidation/README.md) use it. Surplus and debt auctions, a command line tool and a bot are not built. "Tested" means through the real guests in dev mode, in `programs/integration_tests/tests/stablecoin_auction.rs` and `stablecoin_liquidation.rs`; anything else says so. To run them all, with the checks of the compute limit:
 
 ```sh
 RISC0_DEV_MODE=1 cargo test -p integration_tests --test stablecoin_auction \
