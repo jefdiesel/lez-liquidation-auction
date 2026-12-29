@@ -57,7 +57,9 @@ struct App {
     QVariantMap agreed(QVariantMap request)
     {
         request[QStringLiteral("earlier")] = int(backend->earlierTransactions().size());
-        request[QStringLiteral("shown")] = backend->previewAction(request);
+        QVariantMap shown = backend->previewAction(request);
+        shown[QStringLiteral("fee")] = QVariantMap { { QStringLiteral("maximum"), QStringLiteral("900") } };
+        request[QStringLiteral("shown")] = shown;
         return request;
     }
     QVariantMap press(const QVariantMap& request) { return backend->startAction(agreed(request)); }
@@ -92,7 +94,9 @@ private slots:
         const QVariantMap sent = modules.chain.accepted.first().request;
         QCOMPARE(text(sent, "minimumCollateral"), QStringLiteral("49"));
         QCOMPARE(text(sent, "feePayerId"), QStringLiteral("payer"));
-        QCOMPARE(sent.size(), 6);
+        QCOMPARE(sent.size(), 7);
+        const QVariantMap agreed { { QStringLiteral("maximumFee"), QStringLiteral("900") } };
+        QCOMPARE(sent.value(QStringLiteral("agreed")).toMap(), agreed);
         QTRY_COMPARE(text(app.backend->outcome(), "stablecoins"), QStringLiteral("-50"));
         QCOMPARE(text(app.backend->outcome(), "collateral"), QStringLiteral("+50"));
         QCOMPARE(app.backend->behindId(), QString());
@@ -139,6 +143,43 @@ private slots:
         QCOMPARE(app.error(), QStringLiteral("transaction_reverted"));
         QCOMPARE(modules.chain.stablecoins, 1000);
         QCOMPARE(modules.chain.accepted.size(), 1);
+    }
+
+    // The module compares these again right before the wallet sends it.
+    void whatWasShownGoesAlongToTheModule()
+    {
+        LogosModules modules;
+        App app(modules);
+        app.ready();
+        QVariantMap request = app.agreed(App::liquidation());
+        QCOMPARE(text(app.backend->startAction(request), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(app.state(), QStringLiteral("done"));
+        const QVariantMap agreed { { QStringLiteral("maximumFee"), QStringLiteral("900") },
+            { QStringLiteral("auctionId"), QStringLiteral("lot0") }, { QStringLiteral("reward"), QStringLiteral("15") } };
+        QCOMPARE(modules.chain.accepted.first().request.value(QStringLiteral("agreed")).toMap(), agreed);
+        // A fee that nobody was shown is not agreed to.
+        request = app.agreed(app.bid(50, 49));
+        QVariantMap shown = request.value(QStringLiteral("shown")).toMap();
+        shown.remove(QStringLiteral("fee"));
+        request[QStringLiteral("shown")] = shown;
+        QCOMPARE(text(app.backend->startAction(request), "error"), QStringLiteral("preview_changed"));
+        QCOMPARE(modules.chain.accepted.size(), 1);
+    }
+
+    void aFeeAboveTheOneShownIsNotPaid()
+    {
+        LogosModules modules;
+        App app(modules);
+        app.ready();
+        for (const char* error : { "fee_rose", "preview_changed" }) {
+            modules.chain.refuseNext = FakeChain::failed(error);
+            QCOMPARE(text(app.press(app.bid(50, 49)), "status"), QStringLiteral("ok"));
+            QTRY_COMPARE(app.state(), QStringLiteral("failed"));
+            QCOMPARE(app.error(), QStringLiteral("not_sent:") + QLatin1String(error));
+        }
+        QCOMPARE(modules.chain.accepted.size(), 0);
+        QCOMPARE(text(app.press(app.bid(50, 49)), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(app.state(), QStringLiteral("done"));
     }
 
     void aLoanSomeoneElseLiquidatedIsNotTriedAgain()
@@ -505,6 +546,53 @@ private slots:
         App app(modules);
         QTRY_COMPARE(app.backend->overview().value(QStringLiteral("loans")).toList().size(), 1);
         QTRY_VERIFY(app.backend->scan().value(QStringLiteral("upToDate")).toBool());
+    }
+
+    void whatWasFoundStaysUpToDateWhenABlockCannotBeRead()
+    {
+        LogosModules modules;
+        App app(modules);
+        app.ready();
+        modules.chain.syncError = QStringLiteral("block_unavailable");
+        modules.chain.block = 140;
+        modules.chain.lotDebt = 33;
+        app.backend->refresh();
+        QTRY_COMPARE(app.backend->overview().value(QStringLiteral("block")).toInt(), 140);
+        QCOMPARE(app.backend->overviewError(), QString());
+        QCOMPARE(text(app.backend->scan(), "scanError"), QStringLiteral("block_unavailable"));
+        QVERIFY(!app.backend->scan().value(QStringLiteral("upToDate")).toBool());
+        // Neither can be read: the numbers are old.
+        modules.chain.down = true;
+        app.backend->refresh();
+        QTRY_COMPARE(app.backend->overviewError(), QStringLiteral("sequencer_unreachable"));
+        QCOMPARE(app.backend->overview().value(QStringLiteral("block")).toInt(), 140);
+        modules.chain.down = false;
+        modules.chain.syncError.clear();
+        app.backend->refresh();
+        QTRY_COMPARE(text(app.backend->scan(), "scanError"), QString());
+        QCOMPARE(app.backend->overviewError(), QString());
+    }
+
+    void aNodeThatIsBehindDoesNotReplaceNewerNumbers()
+    {
+        LogosModules modules;
+        App app(modules);
+        app.ready();
+        modules.chain.oldOverview = modules.chain.overview();
+        modules.chain.oldOverview[QStringLiteral("behind")] = true;
+        modules.chain.block = 140;
+        app.backend->refresh();
+        QTRY_COMPARE(app.backend->overview().value(QStringLiteral("block")).toInt(), 140);
+        modules.chain.overviewIsOld = true;
+        const int before = modules.chain.overviews;
+        app.backend->refresh();
+        QTRY_VERIFY(modules.chain.overviews > before + 1);
+        QCOMPARE(app.backend->overview().value(QStringLiteral("block")).toInt(), 140);
+        QCOMPARE(app.backend->overviewError(), QString());
+        // A network that started over has an earlier block too, and nothing is behind it.
+        modules.chain.oldOverview[QStringLiteral("behind")] = false;
+        app.backend->refresh();
+        QTRY_COMPARE(app.backend->overview().value(QStringLiteral("block")).toInt(), 100);
     }
 
 private:

@@ -1,8 +1,13 @@
 //! Every listed position and auction at one block.
 
-use std::cmp::Reverse;
+use std::{
+    cmp::Reverse,
+    collections::BTreeSet,
+    panic::{catch_unwind, AssertUnwindSafe},
+    time::{Duration, Instant},
+};
 
-use alloy_primitives::U512;
+use alloy_primitives::{U256, U512};
 use lee_core::account::{AccountId, Actor};
 use liquidation_core::{
     auction::{fill_bid, liquidator_reward, Offer},
@@ -11,14 +16,13 @@ use liquidation_core::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use stablecoin_core::{
-    collateralization::collateralization_values,
-    math::{mul_div, mul_div_ceil},
-    Position, StablecoinState, FIXED_POINT_ONE,
+    collateralization::collateralization_values, Position, StablecoinState, FIXED_POINT_ONE,
 };
 
 use crate::{
     chain::{Chain, Rpc},
     deployment::{read_house, Deployment, Snapshot},
+    found::{check, Kind, Read},
     ids::{parse_id, with_ids},
     scan::{Cursor, Seen},
     LiquidationError, LiquidationResult,
@@ -26,6 +30,29 @@ use crate::{
 
 /// `health` of a position exactly at the liquidation ratio.
 const HEALTH_ONE: u64 = 1_000_000_000;
+/// The longest an overview reads accounts.
+const MAXIMUM_SECONDS: u64 = 15;
+/// The most loans, and the most open auctions, that one overview lists.
+const MAXIMUM_ROWS: usize = 200;
+
+/// `a × b / c`, rounded down, in 256 bits: a price can be more than fits in 128. `c` is taken as
+/// one if it is zero.
+pub(crate) fn scaled(a: u128, b: u128, c: u128) -> U256 {
+    U256::from(a)
+        .saturating_mul(U256::from(b))
+        .checked_div(U256::from(c.max(1)))
+        .unwrap_or_default()
+}
+
+/// The stablecoins a normalized debt stands for, rounded up as the engine does. Past 128 bits,
+/// where the engine refuses, it is the largest amount there is.
+fn nominal(normalized: u128, accumulator: u128) -> u128 {
+    U256::from(normalized)
+        .saturating_mul(U256::from(accumulator))
+        .div_ceil(U256::from(FIXED_POINT_ONE))
+        .try_into()
+        .unwrap_or(u128::MAX)
+}
 
 /// A position as the engine would judge it now.
 pub(crate) struct Loan {
@@ -53,11 +80,7 @@ impl Loan {
         });
         Self {
             owner,
-            debt: mul_div_ceil(
-                position.normalized_debt_amount,
-                accumulator,
-                FIXED_POINT_ONE,
-            ),
+            debt: nominal(position.normalized_debt_amount, accumulator),
             health: values.as_ref().and_then(|values| {
                 values
                     .collateral_value
@@ -88,10 +111,9 @@ impl Loan {
     /// The most debt a later block can find, as far as previews look. One unit is for the
     /// rounding of an accrual in between.
     pub fn highest_debt(&self, deployment: &Deployment) -> u128 {
-        mul_div_ceil(
+        nominal(
             self.position.normalized_debt_amount,
             deployment.highest_accumulator(),
-            FIXED_POINT_ONE,
         )
         .saturating_add(1)
     }
@@ -195,13 +217,9 @@ pub(crate) fn auction_json(id: AccountId, auction: &Auction, now: u64) -> Value 
             "millisecondsToMaximumDiscount":
                 milliseconds_to_maximum(auction).saturating_sub(age).to_string(),
             // For display. A bid's own amounts come from its preview.
-            "openingPrice": mul_div(
-                FIXED_POINT_ONE,
-                FIXED_POINT_ONE,
-                auction.starting_price.max(1),
-            )
-            .to_string(),
-            "price": mul_div(kept, FIXED_POINT_ONE, auction.starting_price.max(1)).to_string(),
+            "openingPrice":
+                scaled(FIXED_POINT_ONE, FIXED_POINT_ONE, auction.starting_price).to_string(),
+            "price": scaled(kept, FIXED_POINT_ONE, auction.starting_price).to_string(),
             "costOfRest": everything.map(|fill| json!({
                 "pay": fill.paid.to_string(),
                 "collateral": fill.collateral.to_string(),
@@ -225,46 +243,70 @@ pub fn overview(request: OverviewRequest) -> LiquidationResult {
     read_overview(&Rpc::new(&request.sequencer)?, cursor)
 }
 
-fn ids(seen: &Seen) -> LiquidationResult<Vec<AccountId>> {
-    seen.keys()
-        // The scan also stores what only looks like an account.
-        .filter(|id| id.bytes().any(|byte| byte != b'0'))
-        .map(|id| parse_id(id))
-        .collect()
+/// One row of a list. A state the programs' own functions choke on costs that row and no other.
+fn row<T>(make: impl FnOnce() -> T) -> Option<T> {
+    catch_unwind(AssertUnwindSafe(make)).ok()
+}
+
+/// The first `count` of `ranked` and of `sized` in turn, so that neither many tiny rows nor a few
+/// huge ones take every place.
+fn choose(ranked: &[AccountId], sized: &[AccountId], count: usize) -> BTreeSet<AccountId> {
+    let mut chosen = BTreeSet::new();
+    for id in ranked.iter().zip(sized).flat_map(|(a, b)| [a, b]) {
+        if chosen.len() == count {
+            break;
+        }
+        chosen.insert(*id);
+    }
+    chosen
 }
 
 /// The overview of any chain; [`overview`] is this one on the sequencer's endpoint.
 pub fn read_overview(chain: &dyn Chain, mut cursor: Cursor) -> LiquidationResult {
     let program = parse_id(&cursor.liquidation_program)?;
     let house = read_house(chain, program)?;
-    let (owners, lots) = (ids(&cursor.positions)?, ids(&cursor.auctions)?);
-    let mut listed_accounts: Vec<AccountId> = owners.iter().chain(&lots).copied().collect();
-    listed_accounts.sort_unstable();
-    listed_accounts.dedup();
-    let snapshot = Snapshot::read_with(chain, &Deployment::accounts(&house), &listed_accounts)?;
-    let unread = listed_accounts
-        .iter()
-        .filter(|id| !snapshot.has(**id))
-        .count();
+    let started = Instant::now();
+    // One round, for what the blocks named since the last call. Many more than that wait for
+    // `sync`, and the list doesn't wait for them.
+    if cursor.waiting() > 0 || cursor.unreadable() > 0 {
+        check(chain, &mut cursor, || false)?;
+    }
+    let budget = Duration::from_secs(MAXIMUM_SECONDS);
+    let rows = cursor.rows();
+    let snapshot = Snapshot::read_rows(chain, &Deployment::accounts(&house), &rows, || {
+        started.elapsed() < budget
+    })?;
     let deployment = Deployment::from_snapshot(program, house, &snapshot)?;
     let host = deployment.house.host_program_id;
-
-    let mut loans: Vec<Loan> = owners
+    let mut unread = rows
         .iter()
-        .filter_map(|owner| {
+        .filter(|id| !snapshot.has(**id))
+        .count()
+        .saturating_add(cursor.unreadable());
+
+    let named = |ids: &Seen| -> Vec<(String, AccountId)> {
+        ids.keys()
+            .filter_map(|name| Some((name.clone(), parse_id(name).ok()?)))
+            .collect()
+    };
+    let (owners, lots) = (named(&cursor.positions), named(&cursor.auctions));
+    let mut loans = Vec::new();
+    for (_, owner) in &owners {
+        match row(|| {
             Loan::decode(
                 &deployment,
                 *owner,
                 snapshot.state(Actor::new(*owner, host)),
             )
-        })
-        .collect();
+        }) {
+            Some(loan) => loans.extend(loan),
+            None => unread = unread.saturating_add(1),
+        }
+    }
+    loans.retain(|loan: &Loan| loan.position.normalized_debt_amount > 0);
     let listed = loans.iter().fold(0_u128, |sum, loan| {
         sum.saturating_add(loan.position.normalized_debt_amount)
     });
-    let positions = loans.len();
-    loans.retain(|loan| loan.position.normalized_debt_amount > 0);
-    let with_debt = loans.len();
     loans.sort_by_key(|loan| {
         (
             loan.health.unwrap_or(U512::MAX),
@@ -272,40 +314,94 @@ pub fn read_overview(chain: &dyn Chain, mut cursor: Cursor) -> LiquidationResult
             loan.owner,
         )
     });
+    let found = loans.len();
+    if found > MAXIMUM_ROWS {
+        let ranked: Vec<AccountId> = loans.iter().map(|loan| loan.owner).collect();
+        let mut sized: Vec<&Loan> = loans.iter().collect();
+        sized.sort_by_key(|loan| Reverse(loan.debt));
+        let sized: Vec<AccountId> = sized.into_iter().map(|loan| loan.owner).collect();
+        let chosen = choose(&ranked, &sized, MAXIMUM_ROWS);
+        loans.retain(|loan| chosen.contains(&loan.owner));
+    }
+    let loans_left_out = found.saturating_sub(loans.len());
 
-    let mut auctions: Vec<(AccountId, Auction)> = lots
-        .iter()
-        .filter_map(
-            |id| match borsh::from_slice(snapshot.state(deployment.own(*id))) {
-                Ok(LiquidationState::Auction(auction)) => Some((*id, auction)),
-                _ => None,
-            },
-        )
-        .collect();
-    auctions
-        .sort_by_key(|(id, auction)| (!auction.lot().is_open(), Reverse(auction.opened_at), *id));
-
-    // An account with no state now is read again only after a later block declares it: that is the
-    // only way it can get one.
-    let forget = |seen: &mut Seen, program: AccountId| {
-        seen.retain(|id, last| {
-            *last > snapshot.block
-                || parse_id(id).is_ok_and(|id| {
-                    !snapshot.has(id) || !snapshot.state(Actor::new(id, program)).is_empty()
-                })
-        });
+    let mut auctions: Vec<(AccountId, bool, u64, u128, Value)> = Vec::new();
+    let show = |id: AccountId, auction: &Auction| {
+        row(|| {
+            (
+                id,
+                auction.lot().is_open(),
+                auction.opened_at,
+                auction.remaining_debt(),
+                auction_json(id, auction, deployment.now),
+            )
+        })
     };
-    forget(&mut cursor.positions, host);
-    forget(&mut cursor.auctions, program);
+    for (_, id) in &lots {
+        let Ok(LiquidationState::Auction(auction)) =
+            borsh::from_slice(snapshot.state(deployment.own(*id)))
+        else {
+            continue;
+        };
+        match show(*id, &auction) {
+            Some(shown) => auctions.push(shown),
+            None => unread = unread.saturating_add(1),
+        }
+    }
+    let by_age = |(id, open, opened_at, ..): &(AccountId, bool, u64, u128, Value)| {
+        (!open, Reverse(*opened_at), *id)
+    };
+    auctions.sort_by_key(by_age);
+    let found = auctions.len();
+    if found > MAXIMUM_ROWS {
+        let ranked: Vec<AccountId> = auctions.iter().map(|(id, ..)| *id).collect();
+        let mut sized: Vec<(u128, AccountId)> = auctions
+            .iter()
+            .map(|(id, _, _, debt, _)| (*debt, *id))
+            .collect();
+        sized.sort_unstable_by_key(|(debt, id)| (Reverse(*debt), *id));
+        let sized: Vec<AccountId> = sized.into_iter().map(|(_, id)| id).collect();
+        let chosen = choose(&ranked, &sized, MAXIMUM_ROWS);
+        auctions.retain(|(id, ..)| chosen.contains(id));
+    }
+    let auctions_left_out = found.saturating_sub(auctions.len());
+    auctions.extend(
+        cursor
+            .finished_auctions()
+            .filter_map(|(id, auction)| show(id, &auction)),
+    );
+    auctions.sort_by_key(by_age);
+
+    // What this read shows to be over is not read again for the next one.
+    for (kind, program, ids) in [
+        (Kind::Position, host, &owners),
+        (Kind::Auction, program, &lots),
+    ] {
+        for (name, id) in ids {
+            let read = Read {
+                began: snapshot.block,
+                ended: snapshot.ended,
+                state: snapshot
+                    .has(*id)
+                    .then(|| snapshot.state(Actor::new(*id, program))),
+            };
+            cursor.sort(kind, name, &read);
+        }
+    }
+    cursor.trim();
 
     let total = deployment.engine.fee.total_normalized_debt;
     let unlisted = total.saturating_sub(listed);
     let accumulator = deployment.accumulator();
-    let up_to_date = cursor.next_block > snapshot.block;
-    let coverage = if !up_to_date {
+    let behind = snapshot.block < cursor.scanned_to();
+    let coverage = if cursor.next_block <= snapshot.block {
         "scanning"
     } else if unread > 0 {
         "accounts_unread"
+    } else if cursor.waiting() > 0 {
+        "accounts_unchecked"
+    } else if !snapshot.is_whole() {
+        "several_blocks"
     } else if listed == total {
         "complete"
     } else {
@@ -315,17 +411,17 @@ pub fn read_overview(chain: &dyn Chain, mut cursor: Cursor) -> LiquidationResult
         "block": snapshot.block,
         "chainTime": deployment.now.to_string(),
         "scannedTo": cursor.scanned_to(),
+        "behind": behind,
         "coverage": coverage,
         "unread": unread,
-        "totalDebt": mul_div_ceil(total, accumulator, FIXED_POINT_ONE).to_string(),
-        "unlistedDebt": mul_div_ceil(unlisted, accumulator, FIXED_POINT_ONE).to_string(),
-        "positionsWithoutDebt": positions.saturating_sub(with_debt),
+        "unchecked": cursor.waiting(),
+        "totalDebt": nominal(total, accumulator).to_string(),
+        "unlistedDebt": nominal(unlisted, accumulator).to_string(),
+        "loansLeftOut": loans_left_out,
+        "auctionsLeftOut": auctions_left_out,
         "deployment": deployment.json(),
         "loans": loans.iter().map(|loan| loan.json(&deployment)).collect::<Vec<_>>(),
-        "auctions": auctions
-            .iter()
-            .map(|(id, auction)| auction_json(*id, auction, deployment.now))
-            .collect::<Vec<_>>(),
+        "auctions": auctions.into_iter().map(|(.., shown)| shown).collect::<Vec<_>>(),
         "cursor": cursor,
     }))
 }
@@ -372,6 +468,49 @@ mod tests {
             assert_eq!(at(time), auction.discount.maximum_discount);
             assert!(at(time - 1) < auction.discount.maximum_discount);
         }
+    }
+
+    /// A stablecoin of 18 decimals and a collateral of 6: 10^12 of one for one of the other.
+    #[test]
+    fn an_auction_at_any_price_the_program_takes_is_shown() {
+        for exponent in [38_u32, 27, 16, 15, 14, 12, 1, 0] {
+            let mut lot = auction(DiscountSchedule {
+                initial_discount: FIXED_POINT_ONE / 50,
+                discount_per_millisecond: 1,
+                maximum_discount: FIXED_POINT_ONE / 10,
+            });
+            lot.starting_price = 10_u128.pow(exponent);
+            let shown = auction_json(AccountId::new([9; 32]), &lot, 1_000);
+            let price = shown["openingPrice"].as_str().expect("a price");
+            let exact = if exponent > 54 {
+                "0".into()
+            } else {
+                format!("1{}", "0".repeat(54 - exponent as usize))
+            };
+            assert_eq!(price, exact, "at 1e{exponent}");
+        }
+    }
+
+    #[test]
+    fn a_row_that_cannot_be_made_costs_nothing_but_itself() {
+        let mut lot = auction(DiscountSchedule {
+            initial_discount: 1,
+            discount_per_millisecond: 1,
+            maximum_discount: FIXED_POINT_ONE / 10,
+        });
+        lot.collateral_sold = lot.collateral_seized + 1;
+        assert!(row(|| auction_json(AccountId::new([9; 32]), &lot, 1_000)).is_none());
+        assert_eq!(row(|| 1), Some(1));
+    }
+
+    #[test]
+    fn a_long_list_keeps_the_riskiest_and_the_largest() {
+        let id = |n: u8| AccountId::new([n; 32]);
+        let ranked: Vec<AccountId> = (1..=100).map(id).collect();
+        let sized: Vec<AccountId> = (1..=100).rev().map(id).collect();
+        let chosen = choose(&ranked, &sized, 10);
+        assert_eq!(chosen.len(), 10);
+        assert!((1..=5).chain(96..=100).all(|n| chosen.contains(&id(n))));
     }
 
     #[test]

@@ -22,7 +22,7 @@ use token_core::{TokenHolding, TokenState};
 use twap_oracle_core::{OraclePrice, OracleState};
 
 use crate::{
-    chain::{readable_accounts, Chain, Rpc, UNREACHABLE},
+    chain::{readable_accounts, Chain, Rpc, ACCOUNTS_PER_ROUND, UNREACHABLE},
     ids::{parse_id, with_ids},
     LiquidationError, LiquidationResult,
 };
@@ -36,52 +36,86 @@ const MAXIMUM_DEVICE_LEAD_MILLISECONDS: u64 = 24 * 60 * 60 * 1_000;
 
 /// Accounts read while no block was added, so that amounts of different accounts add up.
 pub(crate) struct Snapshot {
+    /// No account was read before this block.
     pub block: u64,
+    /// The last block when the reading ended. The same one, unless it is [`Self::read_rows`]'s.
+    pub ended: u64,
     device_time: u64,
     accounts: BTreeMap<AccountId, Account>,
 }
 
+/// How often a read starts again because a block came meanwhile.
+const TRIES: usize = 4;
+
 impl Snapshot {
     pub fn read(chain: &dyn Chain, ids: &[AccountId]) -> LiquidationResult<Self> {
-        Self::read_with(chain, ids, &[])
-    }
-
-    /// `ids`, and those of `others` that can be read.
-    pub fn read_with(
-        chain: &dyn Chain,
-        ids: &[AccountId],
-        others: &[AccountId],
-    ) -> LiquidationResult<Self> {
         let mut before = chain.last_block()?;
-        for _ in 0..4 {
+        for _ in 0..TRIES {
             let accounts = chain.accounts(ids)?;
-            let more = if others.is_empty() {
-                Vec::new()
-            } else {
-                // `ids` were just read, so an error is about these accounts, unless the network
-                // has gone since.
-                match readable_accounts(chain, others) {
-                    Err(error) if error != UNREACHABLE => vec![None; others.len()],
-                    read => read?,
-                }
-            };
             let block = chain.last_block()?;
             if block == before {
                 return Ok(Self {
                     block,
+                    ended: block,
                     device_time: chain.device_time(),
-                    accounts: others
-                        .iter()
-                        .copied()
-                        .zip(more)
-                        .filter_map(|(id, account)| Some((id, account?)))
-                        .chain(ids.iter().copied().zip(accounts))
-                        .collect(),
+                    accounts: ids.iter().copied().zip(accounts).collect(),
                 });
             }
             before = block;
         }
         Err(LiquidationError("chain_moved_while_reading"))
+    }
+
+    /// `ids`, and as many of `rows` as can be read while `more` allows, the first ones first. Any
+    /// number of rows gives a result: if blocks keep coming, one that is from several of them.
+    pub fn read_rows(
+        chain: &dyn Chain,
+        ids: &[AccountId],
+        rows: &[AccountId],
+        mut more: impl FnMut() -> bool,
+    ) -> LiquidationResult<Self> {
+        let mut tries = 1;
+        loop {
+            let block = chain.last_block()?;
+            let known = chain.accounts(ids)?;
+            let mut accounts = BTreeMap::new();
+            let mut in_time = true;
+            for round in rows.chunks(ACCOUNTS_PER_ROUND) {
+                in_time = in_time && more();
+                if !in_time {
+                    break;
+                }
+                // `ids` were just read, so an error is about these accounts, unless the network
+                // has gone since.
+                match readable_accounts(chain, round) {
+                    Ok(read) => accounts.extend(
+                        round
+                            .iter()
+                            .copied()
+                            .zip(read)
+                            .filter_map(|(id, account)| Some((id, account?))),
+                    ),
+                    Err(UNREACHABLE) => return Err(UNREACHABLE),
+                    Err(_) => {}
+                }
+            }
+            accounts.extend(ids.iter().copied().zip(known));
+            let ended = chain.last_block()?;
+            if ended == block || tries == TRIES || !in_time || !more() {
+                return Ok(Self {
+                    block,
+                    ended,
+                    device_time: chain.device_time(),
+                    accounts,
+                });
+            }
+            tries += 1;
+        }
+    }
+
+    /// Whether every account is from the same block.
+    pub fn is_whole(&self) -> bool {
+        self.block == self.ended
     }
 
     pub fn has(&self, id: AccountId) -> bool {

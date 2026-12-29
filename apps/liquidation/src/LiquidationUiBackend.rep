@@ -45,13 +45,14 @@ class LiquidationUiBackend
     SLOT(bool setFeePayer(QString accountId))
 
     // liquidation_module.overview(), empty until the first read: block, chainTime, coverage,
-    // totalDebt, unlistedDebt, deployment, loans and auctions, all from one block.
+    // totalDebt, unlistedDebt, deployment, loans and auctions, from one block where that works.
     PROP(QVariantMap overview READONLY)
     // Why the last read failed, or empty. The overview is then the last good one.
     PROP(QString overviewError READONLY)
     // When the overview was read, in milliseconds by this device's clock.
     PROP(QString readAt READONLY)
-    // How far the blocks are read: { startBlock, scannedTo, lastBlock, upToDate, scanError }.
+    // How far the blocks are read: { startBlock, scannedTo, lastBlock, upToDate, behind, unchecked,
+    // scanError }. The error is of the blocks alone; the overview has its own.
     PROP(QVariantMap scan READONLY)
     // The wallet's public accounts in base58, as loans and auctions name theirs.
     PROP(QStringList ownAccounts READONLY)
@@ -79,7 +80,8 @@ class LiquidationUiBackend
     // The running or last action: { kind, ownerId, auctionId, state, steps, error, reason,
     // canStopWaiting, … }. kind is liquidate, bid or claim; ownerId the loan or the auction.
     PROP(QVariantMap flow READONLY)
-    // How the accounts of the last settled action changed since it was started:
+    // How the balances of the last settled action's accounts changed since it was started, by
+    // that action or anything else:
     // { ownerId, stablecoins, collateral }, signed amounts. Empty while that isn't known.
     PROP(QVariantMap outcome READONLY)
 
@@ -90,9 +92,10 @@ class LiquidationUiBackend
     // gives the fee.
     SLOT(QVariantMap previewAction(QVariantMap request))
     // Sends it, after another preview; progress is in `flow`. `shown` is the preview the user
-    // agreed to and `earlier` how many earlier transactions were shown. A bid is bound by its
-    // minimum. A liquidation or a claim that would now give less is not sent, and the error is
-    // preview_changed with the new one as `preview`.
+    // agreed to, with its `fee`, and `earlier` how many earlier transactions were shown. No more
+    // than the maximum in `fee` is ever paid. A bid is bound by its minimum. A liquidation or a
+    // claim that would now give less is not sent, and the error is preview_changed with the new
+    // one as `preview`.
     SLOT(QVariantMap startAction(QVariantMap request))
     SLOT(void dismissFlow())
     SLOT(void stopWaiting())

@@ -19,7 +19,12 @@ const BAD_REPLY: LiquidationError = LiquidationError("sequencer_bad_reply");
 
 /// jsonrpsee's code for a response over its size limit.
 const RESPONSE_TOO_BIG: i64 = -32_008;
-const ACCOUNTS_PER_REQUEST: usize = 25;
+const ACCOUNTS_PER_REQUEST: usize = 100;
+const REQUESTS_AT_ONCE: usize = 4;
+
+/// How many accounts to ask a chain for in one call when there are many: few enough to look at the
+/// clock in between.
+pub const ACCOUNTS_PER_ROUND: usize = ACCOUNTS_PER_REQUEST * REQUESTS_AT_ONCE;
 
 /// Reads of a chain. Tests run the module against an in-process chain through it.
 pub trait Chain {
@@ -121,6 +126,21 @@ impl Rpc {
         response.text().map_err(|_| UNREACHABLE)
     }
 
+    fn batch(&self, ids: &[AccountId]) -> LiquidationResult<Vec<Account>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let calls: Vec<Value> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                json!({"jsonrpc": "2.0", "id": i, "method": "getAccount",
+                       "params": [id.to_string()]})
+            })
+            .collect();
+        accounts(&self.post(&json!(calls))?, ids.len())
+    }
+
     fn call(&self, method: &str, params: Value) -> LiquidationResult<Box<RawValue>> {
         let body = json!({"jsonrpc": "2.0", "id": 0, "method": method, "params": params});
         result(serde_json::from_str(&self.post(&body)?).map_err(|_| BAD_REPLY)?)
@@ -179,16 +199,24 @@ impl Chain for Rpc {
 
     fn accounts(&self, ids: &[AccountId]) -> LiquidationResult<Vec<Account>> {
         let mut found = Vec::with_capacity(ids.len());
-        for chunk in ids.chunks(ACCOUNTS_PER_REQUEST) {
-            let batch: Vec<Value> = chunk
-                .iter()
-                .enumerate()
-                .map(|(i, id)| {
-                    json!({"jsonrpc": "2.0", "id": i, "method": "getAccount",
-                           "params": [id.to_string()]})
-                })
-                .collect();
-            found.extend(accounts(&self.post(&json!(batch))?, chunk.len())?);
+        for round in ids.chunks(ACCOUNTS_PER_ROUND) {
+            let mut requests = round.chunks(ACCOUNTS_PER_REQUEST);
+            let first = requests.next().unwrap_or_default();
+            let replies = std::thread::scope(|scope| {
+                let others: Vec<_> = requests
+                    .map(|chunk| scope.spawn(|| self.batch(chunk)))
+                    .collect();
+                let mut replies = vec![self.batch(first)];
+                replies.extend(others.into_iter().map(|request| {
+                    request
+                        .join()
+                        .unwrap_or(Err(LiquidationError("backend_error")))
+                }));
+                replies
+            });
+            for reply in replies {
+                found.extend(reply?);
+            }
         }
         Ok(found)
     }

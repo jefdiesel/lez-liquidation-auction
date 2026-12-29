@@ -46,6 +46,9 @@ ColumnLayout {
         target: root.backend
         function onFeePayerIdChanged() { root.startError = "" }
     }
+    // Something was different from what was shown when it was about to be sent. Ask for all of it.
+    readonly property string flowState: backend ? T.clean(backend.flow.state) : ""
+    onFlowStateChanged: if (flowState === "failed" && root.previewer && T.clean(backend.flow.error).indexOf("not_sent:") === 0) root.previewer.retry(null)
     onObjectionChanged: if (objection !== "" && visible && follow && missing === "") explained(notice)
     onStartErrorChanged: if (startError !== "") explained(notice)
 
@@ -75,6 +78,13 @@ ColumnLayout {
         value: visible ? T.amount(root.previewer.fee.expected) : ""
         full: visible ? T.clean(root.previewer.fee.expected) : ""
     }
+    LiqValue {
+        objectName: root.name + "FeeMaximum"
+        visible: root.previewer !== null && root.previewer.fee !== null
+        label: qsTr("Network fee, at most")
+        value: visible ? T.amount(root.previewer.fee.maximum) : ""
+        full: visible ? T.clean(root.previewer.fee.maximum) : ""
+    }
     LogosText {
         Layout.fillWidth: true
         visible: root.previewer !== null && root.previewer.fee !== null
@@ -85,7 +95,7 @@ ColumnLayout {
     }
     LogosText {
         Layout.fillWidth: true
-        visible: root.previewer !== null && root.previewer.estimating
+        visible: root.previewer !== null && root.previewer.estimating && !root.previewer.tested
         color: Theme.palette.textSecondary
         font.pixelSize: Theme.typography.secondaryText
         wrapMode: Text.WordWrap

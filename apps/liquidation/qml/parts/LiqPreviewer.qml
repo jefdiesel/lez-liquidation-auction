@@ -34,6 +34,10 @@ QtObject {
         : T.objection(preview) !== "" ? T.objection(preview) : feeError !== "" ? T.explain(feeError, feeReason) : ""
 
     property int serial: 0
+    // The fee goes up and down with the blocks: which one the wallet's answer is from, and when.
+    property string testedFor: ""
+    property double testedAt: 0
+    readonly property bool sending: backend !== null && (backend.flow.state === "running" || backend.flow.state === "unknown")
 
     onRequestChanged: {
         ++root.serial
@@ -67,9 +71,31 @@ QtObject {
         onTriggered: root.ask(false)
     }
 
+    // A run of the programs keeps the wallet busy for a moment, so not with every fast block.
+    property Timer rerun: Timer {
+        interval: 8000
+        onTriggered: root.ask(false)
+    }
+
+    // Whether the wallet's answer is missing, or from an earlier block.
+    function mustTest() {
+        if (!root.testing || root.estimating)
+            return false
+        if (!root.tested || root.feeError !== "")
+            return true
+        if (root.testedFor === root.revision || root.sending)
+            return false
+        if (Date.now() - root.testedAt >= root.rerun.interval)
+            return true
+        if (!root.rerun.running)
+            root.rerun.start()
+        return false
+    }
+
     function ask(test) {
         const asked = root.request
         const serial = root.serial
+        const revision = root.revision
         if (!asked || !root.backend || !root.runtime)
             return
         if (test)
@@ -94,11 +120,15 @@ QtObject {
             root.preview = result
             if (test) {
                 root.tested = true
+                root.testedFor = revision
+                root.testedAt = Date.now()
                 root.refusedByTest = result.accepted !== true
                 root.fee = result.fee || null
                 root.feeError = T.clean(result.feeError)
                 root.feeReason = T.clean(result.feeErrorMessage)
-            } else if (root.testing && !root.estimating && result.accepted === true && (!root.tested || root.feeError !== "")) {
+                if (revision !== root.revision)
+                    again.restart()
+            } else if (result.accepted === true && root.mustTest()) {
                 root.ask(true)
             }
         }, function() {
@@ -112,7 +142,7 @@ QtObject {
 
     // What startAction takes: the request, and what the user saw when they agreed.
     function agreed() {
-        return Object.assign({}, root.answered, { shown: root.preview, earlier: Array.from(root.backend.earlierTransactions).length })
+        return Object.assign({}, root.answered, { shown: Object.assign({}, root.preview, { fee: root.fee }), earlier: Array.from(root.backend.earlierTransactions).length })
     }
 
     // After startAction sent nothing: its own answer, if it gave one, in place of the one shown.

@@ -51,7 +51,8 @@ ColumnLayout {
         visible: root.auction === null
         kind: LogosStateView.Loading
         title: qsTr("Reading this auction")
-        message: root.old || root.overview.coverage === "scanning" ? qsTr("The network doesn't show it yet. The app keeps trying.") : ""
+        message: root.old || root.overview.coverage === "scanning" ? qsTr("The network doesn't show it yet. The app keeps trying.")
+            : Number(root.overview.auctionsLeftOut || 0) > 0 ? qsTr("It may be among the auctions that aren't listed.") : ""
     }
 
     GridLayout {

@@ -160,11 +160,11 @@ private:
     std::optional<std::string> previous_;
 };
 
-json dryRun(const char* revert_reason) {
+json dryRun(const char* revert_reason, const char* held = "2000000") {
     return {{"success", revert_reason == nullptr},
             {"is_dry_run", true},
             {"dry_run", {{"fee_at_head", "1400000"},
-                         {"reserve_at_head", "2000000"},
+                         {"reserve_at_head", held},
                          {"revert_reason", revert_reason == nullptr ? json() : json(revert_reason)}}},
             {"fee", {{"max_fee", "4000000"}}}};
 }
@@ -381,6 +381,72 @@ LOGOS_TEST(a_bid_is_signed_by_its_holding_and_needs_a_minimum) {
         LOGOS_ASSERT_EQ(static_cast<bool>(sent.grants[i]), sent.accounts[i] == fixture::BIDDER_HEX);
     // What was sent is what the wallet ran first.
     LOGOS_ASSERT(f.wallet().dry_runs.back().message == sent.message);
+}
+
+LOGOS_TEST(no_more_is_signed_for_than_the_fee_that_was_agreed_to) {
+    Fixture f;
+    const auto limit = [&] { return json::parse(f.wallet().submissions.back().fee_params); };
+    // Without an agreement it is what the module's own run gave.
+    LOGOS_ASSERT_EQ(f.module.placeBid(f.bid()).at("transactionId"), json(TX));
+    LOGOS_ASSERT(limit() == json({{"max_fee", "4000000"}}));
+    LOGOS_ASSERT(f.wallet().dry_runs.back().fee_params.empty());
+    // The fee was lower when the user saw it. It is still enough.
+    auto request = f.bid();
+    request["agreed"] = {{"maximumFee", "3000000"}};
+    LOGOS_ASSERT_EQ(f.module.placeBid(request).at("transactionId"), json(TX));
+    LOGOS_ASSERT(limit() == json({{"max_fee", "3000000"}}));
+    // Now the network would hold more than that.
+    f.wallet().dry_run_reply = dryRun(nullptr, "3000001").dump();
+    f.wallet().balance = "9000000";
+    auto refused = f.module.placeBid(request);
+    LOGOS_ASSERT_EQ(refused.at("status"), json("error"));
+    LOGOS_ASSERT_EQ(refused.at("error"), json("fee_rose"));
+    LOGOS_ASSERT_EQ(refused.at("accepted"), json(false));
+    LOGOS_ASSERT_EQ(refused.at("fee").at("held"), json("3000001"));
+    LOGOS_ASSERT_EQ(f.wallet().submissions.size(), std::size_t{2});
+    for (const auto* bad : {"", "1.5", "-1", "0x10"}) {
+        request["agreed"] = {{"maximumFee", bad}};
+        LOGOS_ASSERT_EQ(f.module.placeBid(request).at("error"), json("bad_request"));
+    }
+    request["agreed"] = {{"unknown", "1"}};
+    LOGOS_ASSERT_EQ(f.module.placeBid(request).at("error"), json("bad_request"));
+    LOGOS_ASSERT_EQ(f.wallet().submissions.size(), std::size_t{2});
+}
+
+LOGOS_TEST(a_liquidation_that_changed_since_it_was_agreed_to_is_not_sent) {
+    Fixture f;
+    const auto shown = f.module.previewLiquidate(f.liquidation());
+    LOGOS_ASSERT_EQ(shown.at("accepted"), json(true));
+    const auto agreed = [&](const char* name, const json& value) {
+        auto request = f.liquidation();
+        request["agreed"] = {{"auctionId", shown.at("auctionId")}, {"reward", shown.at("reward")}};
+        request["agreed"][name] = value;
+        return f.module.liquidate(request);
+    };
+    for (const auto& changed : {agreed("reward", "150000001"), agreed("auctionId", fixture::HOUSE)}) {
+        LOGOS_ASSERT_EQ(changed.at("error"), json("preview_changed"));
+        LOGOS_ASSERT_EQ(changed.at("reward"), json("150000000"));
+    }
+    LOGOS_ASSERT(f.wallet().submissions.empty());
+    LOGOS_ASSERT_EQ(agreed("reward", "150000000").at("transactionId"), json(TX));
+    LOGOS_ASSERT_EQ(agreed("reward", "99999999").at("transactionId"), json(TX));
+}
+
+LOGOS_TEST(many_accounts_are_read_in_parts_and_none_is_mixed_up) {
+    Fixture f;
+    json ids = json::array();
+    for (int i = 1; i <= 950; ++i) {
+        auto id = std::to_string(i);
+        ids.push_back(std::string(64 - id.size(), 'c') + id);
+    }
+    ids[0] = fixture::REWARD;
+    ids[947] = fixture::BIDDER;
+    const auto read = f.module.tokenHoldings({{"accountIds", ids}});
+    LOGOS_ASSERT_EQ(read.at("status"), json("ok"));
+    LOGOS_ASSERT_EQ(read.at("stablecoins").size(), std::size_t{1});
+    LOGOS_ASSERT_EQ(read.at("stablecoins").at(0).at("id"), json(fixture::BIDDER));
+    LOGOS_ASSERT_EQ(read.at("collateral").at(0).at("id"), json(fixture::REWARD));
+    LOGOS_ASSERT(read.at("unreadAccounts").empty());
 }
 
 LOGOS_TEST(nothing_is_sent_for_an_account_the_wallet_does_not_hold) {

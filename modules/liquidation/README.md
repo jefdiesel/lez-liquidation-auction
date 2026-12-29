@@ -24,14 +24,16 @@ For the deployment on Logos's public testnet: program `6yBK3JRxATvSmQfEqoiniEa1z
 
 The endpoint can't list accounts, and it has no index by program. So the module reads the blocks.
 
-A public account's state changes only in a transaction that declares the account and the program next to each other, private transactions included. `sync` reads every block from the start block on and keeps each account that a transaction declares with the stablecoin program or the liquidation program. It does not decode the transactions: it takes the 32 bytes before each occurrence of the program's id, which finds every declared account and some byte strings that are not accounts. `overview` then reads the state of each one. Only an account that holds a position is listed, so a false match costs a read and nothing else.
+A public account's state changes only in a transaction that declares the account and the program next to each other, private transactions included. `sync` reads every block from the start block on and keeps each account that a transaction declares with the stablecoin program or the liquidation program. It does not decode the transactions: it takes the 32 bytes before each occurrence of the program's id, which finds every declared account and some byte strings that are not accounts. Each of them is then read once, on its own and apart from the list, and what holds no position and no auction is dropped. `overview` reads the rest again every time.
 
 **The list checks itself.** The engine stores the sum of all debt, in the same units as each position. The module adds up the debt of the positions it found and compares:
 
 | `coverage` | Meaning |
 | --- | --- |
 | `scanning` | Blocks are left to read. The list may be incomplete. |
-| `complete` | The debt of the listed positions is all the debt there is. |
+| `accounts_unchecked` | Every block was read, but `unchecked` of the accounts they name were not looked at yet. |
+| `several_blocks` | There were too many accounts to read between two blocks. Each row is right for its own block, but the sum can't be checked. |
+| `complete` | The debt of the positions found is all the debt there is. |
 | `accounts_unread` | Every block since the start block was read, but `unread` of the accounts found couldn't be. Their loans or auctions are missing until they can. |
 | `debt_unlisted` | Every block since the start block was read, and `unlistedDebt` of the debt is in positions that are not listed. |
 
@@ -44,7 +46,11 @@ What it can't see:
 
 The endpoint is trusted: it could leave out blocks, accounts or the engine's state. The module checks that the blocks are numbered and linked to each other, not who signed them.
 
-**Cost.** The module reads everything on the chain, not only this stablecoin's transactions. On the public testnet in December 2026 that was about 150 MB and two to three minutes for each day of chain history, once. The position in the chain is saved in the module's data directory, so a restart continues there. A wallet that opens after a month away has gigabytes to read. A public indexer would replace this, and there is none today.
+**What someone can do to the list.** A transaction can name thousands of accounts that don't exist next to the stablecoin program. The sequencer takes that: on a local chain one that named 5,000 cost 7.0 million in fees, about 520 more for each name, where one that named 10 cost 4.4 million. Each costs one read, up to 400 at a time, and is then forgotten; it doesn't hold up the loans and auctions already found, but new ones may be listed later while many wait. With more than 10,000 waiting, `sync` reads no further blocks until they are looked at. A block has room for about 16,000 names, so somebody who fills block after block can hold back what is new for as long as they pay for it. `unchecked` and `scannedTo` show it. Real positions stay: someone who opens thousands of tiny loans, with collateral for each, makes every overview slower, until it is `several_blocks` or leaves some out for that time (`unread`). An overview lists at most 200 loans, the ones closest to liquidation and the largest, and 200 auctions that aren't finished; `loansLeftOut` and `auctionsLeftOut` count the others. Of the finished auctions it keeps the newest 50. They never change, so they aren't read again, and neither are positions without debt until a transaction names them. A row that can't be worked out is counted in `unread` and doesn't take the others with it.
+
+**When the node is behind or the chain changes.** The module keeps the hashes of some blocks it read: the newest 16, and older ones further and further apart. If the last block has a lower number than one already read, it waits and says `behind`. Only when a block has another hash than before does it go back, to the newest one that still matches.
+
+**Cost.** The module reads everything on the chain, not only this stablecoin's transactions. On the public testnet in December 2026 that was about 150 MB and two to three minutes for each day of chain history, once. The position in the chain and the accounts found are saved in the module's data directory, in `liquidation-scan.json`, so a restart continues there. All of it is public data from the chain. A wallet that opens after a month away has gigabytes to read. A public indexer would replace this, and there is none today.
 
 ## Methods
 
@@ -54,15 +60,15 @@ Every reply has `status` and `error`: `ok` and an empty string, or `error` and a
 | --- | --- |
 | `programInfo()` | `programIdHex`: the configured liquidation program, without asking the network. |
 | `deployment()` | `block`, `chainTime` and `deployment`: the addresses, the auction's settings, the liquidation and borrowing ratios, the feed's price with its `timestamp` and `expiresAt`, and `blockers`: why no position can be liquidated now. |
-| `sync({seconds?})` | Reads blocks for about that long (default 8 s) and returns `scannedTo`, `lastBlock`, `upToDate` and `scanError`. Call it until `upToDate`, then every so often. |
-| `overview()` | `block`, `chainTime`, `coverage`, `totalDebt`, `unlistedDebt`, `positionsWithoutDebt`, `unread`, `deployment`, `loans` and `auctions`, all from one block. |
+| `sync({seconds?})` | Reads blocks for about that long (default 8 s) and looks at the accounts they name. Returns `scannedTo`, `lastBlock`, `upToDate`, `behind`, `unchecked` and `scanError`. Call it until `upToDate` with nothing `unchecked`, then every so often. |
+| `overview()` | `block`, `chainTime`, `coverage`, `totalDebt`, `unlistedDebt`, `unread`, `unchecked`, `behind`, `loansLeftOut`, `auctionsLeftOut`, `deployment`, `loans` and `auctions`, from one block unless `coverage` says otherwise. |
 | `previewLiquidate({positionId, rewardToId, feePayerId?})` | `collateralSeized`, `reward`, `collateralForSale`, `debtToCover`, `startingPrice`, `nonce` and the `auctionId` it would open. For a block up to `laterMilliseconds` from now, by the chain's clock or this device's, whichever is ahead (this device's by a day at most): `debtToCoverAtMost`, and `laterRefusals`, what could refuse it by then although nothing does now. Both hold if a stability fee or redemption price that has stopped starts again meanwhile. |
 | `previewBid({auctionId, bidderId, pay, collateralToId, minimumCollateral?, changeToId?, rivalPay?, feePayerId?})` | `paid`, `collateral`, `change`, `minimumCollateral`, `suggestedMinimum`, `auction`, and `afterRival`: the same bid after someone else's of `rivalPay`. |
 | `previewClaim({auctionId, toId, feePayerId?})` | `collateral` and the `ownerId` that signs. |
 | `transactionStatus({transactionId})` | `transactionStatus`: `pending`, `applied` or `reverted`, and `feePaid`. Pending is also the answer for a transaction the sequencer does not know. |
 | `accountNonces({accountIds})` | `nonces` by the ids they were asked for, and the chain's `block`. A transaction is good for one nonce of each signer, so these tell when it can't be waiting any more. |
 | `tokenHoldings({accountIds})` | `collateral` and `stablecoins`: which of the accounts hold these tokens, with `id` and `balance`, the largest first. `unreadAccounts` names the accounts that couldn't be read; any other that is left out holds neither. If none can be read, the call fails. |
-| `liquidate`, `placeBid`, `claimCollateral` | The same requests, with `feePayerId`, sent. The reply is the preview it was sent with, and `transactionId`. `placeBid` needs `minimumCollateral`. |
+| `liquidate`, `placeBid`, `claimCollateral` | The same requests, with `feePayerId`, sent. The reply is the preview it was sent with, and `transactionId`. `placeBid` needs `minimumCollateral`. `agreed` is optional: what the user saw, see [Sending](#sending). |
 
 A loan has `collateral`, `debt`, `collateralizationRatio`, `estimatedReward`, `liquidatable` and `health`: how far its ratio is above the line, where 1000000000 is exactly at the line and less can be liquidated. Loans are sorted by it, riskiest first. `health` is null when the engine takes no liquidations from this program. `liquidatable` is about the loan alone: check `blockers` as well, which stop every liquidation, for example a stale price or a frozen engine.
 
@@ -91,9 +97,11 @@ If another bid lands first, there is less left. The bid then buys what is left a
 
 The wallet must hold the fee payer and whoever signs: the bidder's holding for a bid, the position's owner for a claim. A liquidation needs only the payer. The deployed programs run in the wallet first, and a refused transaction is not sent: the reply has `error: "refused"` and the reasons.
 
+`agreed` can have `auctionId`, `reward`, `collateral` and `maximumFee`, as they were in the preview the user saw. They are compared with the last run, right before the wallet is asked to send. If it would open another auction or give less, the reply is `preview_changed`, with the new preview. If the network now holds a higher fee than `maximumFee`, it is `fee_rose`. Nothing is sent in either case. The transaction is signed for `maximumFee` at the most, or for the `maximum` of that last run when none was agreed to, and the network can't take more than what was signed.
+
 `transactionId` means the wallet handed the transaction over, not that it is on the chain. `submission_unknown` means the transaction may or may not be on its way: no answer came from the wallet, or an error that can come after the sequencer took it. Ask `accountNonces` and `transactionStatus` before sending again. `wallet_submission_failed` means that it was not sent, and `reason` has the wallet's words. A payer that is short when it is submitted is `refused` with `fee_payer_short`, by the module or by the sequencer; the sequencer also says so when the fee price rose since the preview. A payer whose balance can't be read is `fee_payer_unread`, and nothing is sent.
 
-Other errors: `config_missing`, `invalid_start_block`, `sequencer_unknown`, `sequencer_not_configured`, `invalid_sequencer_url`, `sequencer_unreachable`, `sequencer_bad_reply`, `response_too_big`, `block_unavailable`, `start_block_ahead_of_chain`, `chain_moved_while_reading` (try again), `not_scanned_yet`, `not_initialized`, `auction_not_found`, `too_many_auctions`, `invalid_house_data`, `invalid_engine_data`, `invalid_clock`, `invalid_account_id`, `invalid_transaction_id`, `invalid_amount`, `bad_request`, `invalid_fee_payer`, `fee_payer_unread`, `minimum_missing`, `account_not_in_wallet`, `wallet_unavailable`, `dry_run_failed` and `backend_error`.
+Other errors: `config_missing`, `invalid_start_block`, `sequencer_unknown`, `sequencer_not_configured`, `invalid_sequencer_url`, `sequencer_unreachable`, `sequencer_bad_reply`, `response_too_big`, `block_unavailable`, `start_block_ahead_of_chain`, `chain_moved_while_reading` (try again), `not_scanned_yet`, `not_initialized`, `auction_not_found`, `too_many_auctions`, `invalid_house_data`, `invalid_engine_data`, `invalid_clock`, `invalid_account_id`, `invalid_transaction_id`, `invalid_amount`, `bad_request`, `invalid_fee_payer`, `fee_payer_unread`, `minimum_missing`, `preview_changed`, `fee_rose`, `account_not_in_wallet`, `wallet_unavailable`, `dry_run_failed` and `backend_error`.
 
 ## Where the arithmetic comes from
 

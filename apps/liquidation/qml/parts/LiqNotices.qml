@@ -21,7 +21,10 @@ ColumnLayout {
     readonly property var deployment: overview.deployment || ({})
     readonly property string error: backend ? T.clean(backend.overviewError) : ""
     readonly property var scan: backend ? backend.scan : ({})
-    readonly property bool scanning: scan.lastBlock !== undefined && scan.upToDate !== true
+    readonly property string scanError: T.clean(scan.scanError)
+    // The node that answers now has not seen all that was read before.
+    readonly property bool behind: scan.behind === true
+    readonly property bool scanning: scan.lastBlock !== undefined && scan.upToDate !== true && scanError === "" && !behind
     readonly property var blockers: deployment.blockers || []
     readonly property var price: deployment.price || null
     // Blocks can take ten minutes and more.
@@ -73,6 +76,38 @@ ColumnLayout {
         severity: LogosNotice.Warning
         title: qsTr("%1 of the listed accounts couldn't be read").arg(T.group(root.overview.unread))
         message: qsTr("Their loans or auctions are missing here. The app keeps trying.")
+    }
+    LogosNotice {
+        objectName: "liqScanError"
+        Layout.fillWidth: true
+        shown: root.loaded && root.error === "" && root.scanError !== ""
+        severity: LogosNotice.Warning
+        title: qsTr("The blocks after %1 can't be read").arg(T.group(root.scan.scannedTo))
+        message: qsTr("The loans and auctions listed here are up to date. New ones are missing until the blocks can be read.") + " " + T.explain(root.scanError)
+    }
+    LogosNotice {
+        objectName: "liqNodeBehind"
+        Layout.fillWidth: true
+        shown: root.behind && root.loaded && root.error === ""
+        severity: LogosNotice.Warning
+        title: qsTr("The network's node is behind: it is at block %1").arg(T.group(root.scan.lastBlock))
+        message: qsTr("This app has already read up to block %1. It keeps what it found and goes on when the node has caught up.").arg(T.group(root.scan.scannedTo))
+    }
+    LogosNotice {
+        objectName: "liqUnchecked"
+        Layout.fillWidth: true
+        shown: root.loaded && !root.scanning && Number(root.overview.unchecked || 0) > 0
+        severity: LogosNotice.Info
+        title: qsTr("Looking at %1 more accounts").arg(T.group(root.overview.unchecked))
+        message: qsTr("The newest blocks name them. Loans and auctions opened just now may be missing until the app has read them all.")
+    }
+    LogosNotice {
+        objectName: "liqSeveralBlocks"
+        Layout.fillWidth: true
+        shown: root.loaded && root.overview.coverage === "several_blocks"
+        severity: LogosNotice.Info
+        title: qsTr("These numbers are from more than one block")
+        message: qsTr("There are too many loans and auctions to read them all between two blocks. Each is right for its own block, but the app can't check that they add up to all the debt.")
     }
     LogosNotice {
         objectName: "liqScanNotice"

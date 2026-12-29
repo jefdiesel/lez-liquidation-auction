@@ -6,7 +6,7 @@ import Logos.Controls
 
 import "LiqText.js" as T
 
-// What the last settled action did to the accounts it used, and whether the pages show it yet.
+// How the accounts of the last settled action changed since, and whether the pages show it yet.
 ColumnLayout {
     id: root
 
@@ -32,7 +32,7 @@ ColumnLayout {
     LiqCard {
         objectName: "liqOutcome"
         visible: root.shown
-        title: qsTr("What it changed")
+        title: qsTr("Your balances since you pressed the button")
 
         LiqValue {
             objectName: "liqOutcomePaid"
@@ -47,6 +47,13 @@ ColumnLayout {
             label: qsTr("Collateral in the account you chose")
             value: T.signed(root.outcome.collateral)
             full: T.clean(root.outcome.collateral)
+        }
+        LogosText {
+            Layout.fillWidth: true
+            wrapMode: Text.WordWrap
+            color: Theme.palette.textSecondary
+            font.pixelSize: Theme.typography.secondaryText
+            text: qsTr("Anything else that went in or out of these accounts since then is counted too.")
         }
     }
 }

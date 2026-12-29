@@ -24,6 +24,8 @@ mod harness;
 #[path = "stablecoin/liquidation_harness.rs"]
 mod liquidation_harness;
 
+use std::cell::RefCell;
+
 use harness::*;
 use integration_tests::{account, assert_refused, key, tick, TestSigner};
 use lee::{error::LeeError, PublicExecutionContext};
@@ -31,7 +33,7 @@ use lee_core::{
     account::{Account, AccountId, Actor},
     program::TransactionEvent,
 };
-use liquidation_core::Message as LiquidationMessage;
+use liquidation_core::{LiquidationState, Message as LiquidationMessage};
 use liquidation_ffi::{
     advance, bid, chain::Chain, claim, ids::parse_id, liquidate, read_holdings, read_overview, Bid,
     Cursor, LiquidationResult,
@@ -44,6 +46,7 @@ use liquidation_harness::{
 use program_revert::{INSUFFICIENT_BALANCE, INVALID_INPUT};
 use serde_json::Value;
 use stablecoin_core::StablecoinState;
+use token_core::{TokenHolding, TokenState};
 use twap_oracle_core::{OraclePrice, OracleState};
 
 /// The world as the sequencer would show it, with one block for each entry of `declared`.
@@ -593,6 +596,53 @@ fn a_bid_that_comes_second_gets_what_was_said() {
     }
 }
 
+/// A stablecoin with 18 decimals and a collateral with 6: a stablecoin's smallest unit buys far
+/// less than one of the collateral, and the price the other way round doesn't fit in 128 bits.
+#[test]
+fn an_auction_at_a_tiny_price_takes_bids() {
+    let (mut world, user, _, bidder) = open_auction();
+    let id = auction_id(liquidation_id(), user.id(), 0);
+    let token_program = world.token;
+    let purse = account(&bidder.stable);
+    let (definition_id, plenty) = (holding(&world, purse).definition_id, 10_u128.pow(20));
+    for exponent in [15, 14, 12] {
+        let mut lot = auction(&world, liquidation_id(), user.id(), 0).expect("it is there");
+        lot.starting_price = 10_u128.pow(exponent);
+        lot.debt_to_cover = plenty;
+        set_state(
+            &mut world,
+            Actor::new(id, liquidation_id()),
+            LiquidationState::Auction(lot).encode(),
+        );
+        let mut token = definition(&world, definition_id);
+        token.total_supply = plenty;
+        set_state(
+            &mut world,
+            Actor::new(definition_id, token_program),
+            TokenState::Definition(token).encode(),
+        );
+        let rich = TokenHolding {
+            definition_id,
+            balance: plenty,
+        };
+        set_state(
+            &mut world,
+            Actor::new(purse, token_program),
+            TokenState::Holding(rich).encode(),
+        );
+
+        // 1,000 units of collateral, before the discount.
+        let preview = preview_bid(&world, &offer(&user, &bidder, 10_u128.pow(30 - exponent)));
+        assert_eq!(preview["accepted"], true, "{preview}");
+        let gets = amount(&preview["collateral"]);
+        assert!((1_000..1_200).contains(&gets), "{gets}");
+        let before = holding_balance(&world, account(&bidder.collateral));
+        send_plan(&mut world, &preview, &[&bidder.stable]).expect("the bid settles");
+        let after = holding_balance(&world, account(&bidder.collateral));
+        assert_eq!(after - before, gets, "at 1e{exponent}");
+    }
+}
+
 #[test]
 fn every_reason_a_bid_is_refused_for_is_the_chains() {
     let (mut world, user, lender, bidder) = open_auction();
@@ -697,6 +747,15 @@ fn set_stablecoin_state(world: &mut World, id: AccountId, state: &StablecoinStat
     world.state = std::mem::take(&mut world.state).with_public_accounts([(id, account)]);
 }
 
+fn set_state(world: &mut World, actor: Actor, state: Vec<u8>) {
+    let changed = world
+        .state
+        .get_account_by_id(actor.account_id)
+        .with_actor_state(actor.program_account_id, state.into());
+    world.state =
+        std::mem::take(&mut world.state).with_public_accounts([(actor.account_id, changed)]);
+}
+
 /// Nobody accrued for a month, so the fee has stopped. While a liquidation waits, anyone's accrual
 /// starts it again: the debt it then finds is more than the preview's, but not more than its bound.
 #[test]
@@ -733,12 +792,15 @@ impl Chain for Paused<'_> {
     fn last_block(&self) -> LiquidationResult<u64> {
         self.0.last_block()
     }
+
     fn blocks(&self, first: u64, last: u64) -> LiquidationResult<Vec<Vec<u8>>> {
         self.0.blocks(first, last)
     }
+
     fn accounts(&self, ids: &[AccountId]) -> LiquidationResult<Vec<Account>> {
         self.0.accounts(ids)
     }
+
     fn device_time(&self) -> u64 {
         self.1
     }
@@ -853,9 +915,11 @@ fn holdings_are_found_by_token_and_a_failed_read_is_not_an_empty_one() {
         fn last_block(&self) -> LiquidationResult<u64> {
             self.0.last_block()
         }
+
         fn blocks(&self, first: u64, last: u64) -> LiquidationResult<Vec<Vec<u8>>> {
             self.0.blocks(first, last)
         }
+
         fn accounts(&self, ids: &[AccountId]) -> LiquidationResult<Vec<Account>> {
             if ids.len() == 1 {
                 self.0.accounts(ids)
@@ -900,9 +964,11 @@ impl Chain for Broken<'_> {
     fn last_block(&self) -> LiquidationResult<u64> {
         self.0.last_block()
     }
+
     fn blocks(&self, first: u64, last: u64) -> LiquidationResult<Vec<Vec<u8>>> {
         self.0.blocks(first, last)
     }
+
     fn accounts(&self, ids: &[AccountId]) -> LiquidationResult<Vec<Account>> {
         if ids.iter().any(|id| self.1.contains(id)) {
             return Err(liquidation_ffi::LiquidationError("sequencer_bad_reply"));
@@ -966,4 +1032,195 @@ fn one_loan_that_cannot_be_read_is_counted_and_not_forgotten() {
     let view = read_overview(&healthy, cursor).expect("both read");
     assert_eq!(view["unread"], 0);
     assert_eq!(view["loans"].as_array().map(Vec::len), Some(2));
+}
+
+/// Records which accounts were asked for. After every so many of them, another block is there.
+struct Moving<'a> {
+    shown: Shown<'a>,
+    per_block: usize,
+    asked: RefCell<Vec<AccountId>>,
+}
+
+impl<'a> Moving<'a> {
+    fn new(shown: Shown<'a>, per_block: usize) -> Self {
+        Self {
+            shown,
+            per_block,
+            asked: RefCell::default(),
+        }
+    }
+}
+
+impl Chain for Moving<'_> {
+    fn last_block(&self) -> LiquidationResult<u64> {
+        let more = self.asked.borrow().len() / self.per_block;
+        Ok(self.shown.last_block()? + u64::try_from(more).expect("few blocks"))
+    }
+
+    fn blocks(&self, first: u64, last: u64) -> LiquidationResult<Vec<Vec<u8>>> {
+        self.shown.blocks(first, last)
+    }
+
+    fn accounts(&self, ids: &[AccountId]) -> LiquidationResult<Vec<Account>> {
+        self.asked.borrow_mut().extend(ids);
+        self.shown.accounts(ids)
+    }
+}
+
+/// What `world` declares, scanned.
+fn scanned(world: &World, declared: &[&[Actor]]) -> Cursor {
+    let mut cursor = Cursor::new(liquidation_id(), world.stablecoin, 1);
+    advance(&Shown::new(world, declared), &mut cursor, || true).expect("the scan runs");
+    cursor
+}
+
+fn cursor_of(view: &Value) -> Cursor {
+    serde_json::from_value(view["cursor"].clone()).expect("a cursor")
+}
+
+fn owners(view: &Value) -> Vec<&str> {
+    let loans = view["loans"].as_array().expect("loans");
+    loans
+        .iter()
+        .map(|loan| loan["positionId"].as_str().expect("an id"))
+        .collect()
+}
+
+/// For the price of the bytes, anyone can name thousands of accounts next to the program. They
+/// must not keep the loans from being read, now or later.
+#[test]
+fn thousands_of_made_up_accounts_hide_no_loan() {
+    let (world, user, lender, _) = scene();
+    let made_up: Vec<Actor> = (0_u32..5_000)
+        .map(|n| {
+            let mut bytes = [0x55; 32];
+            bytes[..4].copy_from_slice(&n.to_le_bytes());
+            stablecoin(&world, AccountId::new(bytes))
+        })
+        .collect();
+    let first = [stablecoin(&world, user.id())];
+    let last = [stablecoin(&world, lender.id())];
+    let declared: [&[Actor]; 3] = [&first, &made_up, &last];
+    let chain = || Moving::new(Shown::new(&world, &declared), 1_000);
+
+    // The loan from before them is there at once, and the list says what it doesn't know.
+    let view = read_overview(&chain(), scanned(&world, &declared)).expect("the overview reads");
+    assert_eq!(owners(&view), [user.id().to_string()]);
+    assert_eq!(view["coverage"], "accounts_unchecked");
+    assert_eq!(view["unchecked"], 5_002 - 400);
+
+    // Each overview gets further, whatever becomes of the ones before it.
+    let mut view = view;
+    for _ in 0..12 {
+        view = read_overview(&chain(), cursor_of(&view)).expect("the overview reads");
+    }
+    assert_eq!(view["coverage"], "complete");
+    assert_eq!(
+        owners(&view),
+        [user.id(), lender.id()].map(|id| id.to_string())
+    );
+    // Nothing of them is left to read.
+    let quiet = chain();
+    read_overview(&quiet, cursor_of(&view)).expect("the overview reads");
+    let asked = quiet.asked.borrow();
+    assert!(asked.len() < 10, "{} accounts", asked.len());
+}
+
+/// With more loans than can be read between two blocks there is still a list.
+#[test]
+fn a_list_too_long_for_one_block_is_from_several() {
+    let (world, user, lender, _) = scene();
+    let declared = [
+        stablecoin(&world, user.id()),
+        stablecoin(&world, lender.id()),
+    ];
+    // Every account it asks for takes a block.
+    let chain = Moving::new(Shown::new(&world, &[&declared]), 1);
+    let view = read_overview(&chain, scanned(&world, &[&declared]));
+    let view = view.expect("the overview reads");
+    assert_eq!(owners(&view).len(), 2);
+    assert_eq!(view["unread"], 0);
+    assert_ne!(view["coverage"], "complete");
+}
+
+/// Positions without debt and finished auctions pile up over the years. Only a block that names
+/// one again is a reason to read it again.
+#[test]
+fn what_is_over_is_not_read_for_every_overview() {
+    let (mut world, user, _, bidder) = open_auction();
+    let saver = harness::user(&mut world, 60, 1_000_000);
+    open_position(&mut world, &saver, 1_000_000).expect("it opens");
+    let id = auction_id(liquidation_id(), user.id(), 0);
+    let keys = [&bidder.stable, &user.owner];
+    let everything = offer(&user, &bidder, FUNDS);
+    let preview = preview_bid(&world, &everything);
+    send_plan(&mut world, &preview, &keys).expect("the bid settles");
+    let left = claim(&shown(&world), liquidation_id(), id, user.collateral_id());
+    let left = left.expect("the preview reads");
+    send_plan(&mut world, &left, &keys).expect("the owner claims");
+
+    let named = [
+        stablecoin(&world, saver.id()),
+        Actor::new(id, liquidation_id()),
+    ];
+    let first = overview(&world, &[&named]);
+    assert_eq!(first["auctions"][0]["status"], "finished");
+    let chain = Moving::new(Shown::new(&world, &[&named]), usize::MAX);
+    let second = read_overview(&chain, cursor_of(&first)).expect("the overview reads");
+    assert_eq!(second["auctions"], first["auctions"]);
+    assert_eq!(second["loans"], first["loans"]);
+    for gone in [saver.id(), id] {
+        assert!(
+            !chain.asked.borrow().contains(&gone),
+            "{gone} was read again"
+        );
+    }
+
+    // The saver borrows after all.
+    generate(&mut world, &saver, 1_000).expect("it borrows");
+    let blocks: [&[Actor]; 2] = [&named, &named[..1]];
+    let chain = Shown::new(&world, &blocks);
+    let mut cursor = cursor_of(&second);
+    advance(&chain, &mut cursor, || true).expect("the scan runs");
+    let third = read_overview(&chain, cursor).expect("the overview reads");
+    assert_eq!(owners(&third), [saver.id().to_string()]);
+}
+
+/// A node that is behind has not seen the loan yet. That is no reason to forget it.
+#[test]
+fn an_account_that_a_node_behind_has_not_seen_is_asked_for_again() {
+    /// Has one block, from before this account had anything in it.
+    struct Behind<'a>(Shown<'a>, AccountId);
+    impl Chain for Behind<'_> {
+        fn last_block(&self) -> LiquidationResult<u64> {
+            Ok(1)
+        }
+
+        fn blocks(&self, first: u64, last: u64) -> LiquidationResult<Vec<Vec<u8>>> {
+            self.0.blocks(first, last)
+        }
+
+        fn accounts(&self, ids: &[AccountId]) -> LiquidationResult<Vec<Account>> {
+            let mut accounts = self.0.accounts(ids)?;
+            for (id, account) in ids.iter().zip(&mut accounts) {
+                if *id == self.1 {
+                    *account = Account::default();
+                }
+            }
+            Ok(accounts)
+        }
+    }
+    let (world, user, lender, _) = scene();
+    let blocks: [&[Actor]; 2] = [
+        &[stablecoin(&world, user.id())],
+        &[stablecoin(&world, lender.id())],
+    ];
+    let behind = Behind(Shown::new(&world, &blocks), lender.id());
+    let view = read_overview(&behind, scanned(&world, &blocks)).expect("the overview reads");
+    assert_eq!(view["behind"], true);
+    assert_eq!(owners(&view), [user.id().to_string()]);
+    let chain = Shown::new(&world, &blocks);
+    let view = read_overview(&chain, cursor_of(&view)).expect("the overview reads");
+    assert_eq!(view["behind"], false);
+    assert_eq!(owners(&view).len(), 2);
 }

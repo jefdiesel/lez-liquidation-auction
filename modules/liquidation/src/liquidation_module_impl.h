@@ -63,7 +63,8 @@ private:
     bool walletHolds(const std::vector<std::string>& account_ids);
     LogosMap preview(Operation operation, const LogosMap& request);
     LogosMap submit(Operation operation, const LogosMap& request);
-    LogosMap sendPlan(const LogosMap& plan, const std::string& payer, bool dry_run);
+    LogosMap sendPlan(const LogosMap& plan, const std::string& payer, bool dry_run,
+                      const std::string& maximum_fee = {});
     // Throws when the balance can't be read.
     bool payerIsShort(const std::string& payer, const std::string& held);
     void addDryRun(LogosMap& preview, const LogosMap& plan, const std::string& payer);

@@ -56,6 +56,10 @@ struct FakeChain {
     bool down = false;
     int block = 100;
     int scanLeft = 0;
+    // Why the next blocks can't be read.
+    QString syncError;
+    // How often the overview was asked for.
+    int overviews = 0;
     // The overview shows the chain as it was when this was set.
     bool overviewIsOld = false;
     QVariantMap oldOverview;
@@ -190,6 +194,7 @@ struct FakeLiquidationModule {
     QVariantMap sync(const QVariantMap&, Error = nullptr, Timeout = Timeout())
     {
         if (chain->down) return FakeChain::failed("sequencer_unreachable");
+        if (!chain->syncError.isEmpty()) return FakeChain::failed(chain->syncError.toLatin1().constData());
         const bool done = chain->scanLeft == 0;
         if (!done) --chain->scanLeft;
         return FakeChain::ok({ { QStringLiteral("upToDate"), done }, { QStringLiteral("lastBlock"), chain->block },
@@ -198,6 +203,7 @@ struct FakeLiquidationModule {
     QVariantMap overview(Error = nullptr, Timeout = Timeout())
     {
         if (chain->down) return FakeChain::failed("sequencer_unreachable");
+        ++chain->overviews;
         const QVariantMap answer = chain->overviewIsOld ? chain->oldOverview : chain->overview();
         if (chain->duringOverview) std::exchange(chain->duringOverview, {})();
         return answer;

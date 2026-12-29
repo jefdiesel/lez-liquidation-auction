@@ -96,6 +96,76 @@ export default ({ act, blocks, run, together, sleep, equal, ensure, nonce, nextB
       await app.type("liqPay", "");
     },
 
+    // Somebody names thousands of accounts next to the stablecoin's program. The app reads through
+    // a node as far away as a public one, so it can't read them all between two blocks. Needs
+    // FAR_PORT for local-chain.sh, as `behind` does.
+    async flood(app) {
+      await blocks(app, 15);
+      await app.caughtUp();
+      const seen = () => app.state(`({ loans: root.loans.length, auctions: root.auctions.length, error: backend.overviewError,
+        block: Number(root.overview.block), coverage: root.overview.coverage, unchecked: Number(root.overview.unchecked || 0), readAt: Number(backend.readAt) })`);
+      const before = await seen();
+      ensure(before.loans > 0, "no loans");
+      await together(async () => {
+        await act("far", "0", "400");
+        await act("flood", process.env.FLOOD ?? "5000");
+      });
+      let most = 0;
+      let oldest = 0;
+      const started = Date.now();
+      // Six blocks and more, and until all of them have been looked at.
+      for (let last = before; Date.now() - started < 600000; last = await seen()) {
+        equal(last.error, "", "an error");
+        equal(last.loans, before.loans, "loans");
+        equal(last.auctions, before.auctions, "auctions");
+        oldest = Math.max(oldest, Date.now() - last.readAt);
+        if (last.unchecked > most) {
+          if (most === 0) {
+            await app.shown("liqUnchecked");
+            await app.look("90-flood");
+          }
+          most = last.unchecked;
+        }
+        if (last.block >= before.block + 6 && last.unchecked === 0 && last.coverage === "complete") break;
+        await sleep(500);
+      }
+      const after = await seen();
+      app.say(`${most} accounts waited at the most, the list was never older than ${Math.round(oldest / 1000)} s, after ${Math.round((Date.now() - started) / 1000)} s: ${JSON.stringify(after)}`);
+      equal(after.coverage, "complete", "coverage");
+      ensure(oldest < 60000, `the list was ${oldest} ms old`);
+      ensure(most > 1000, "no flood");
+      await app.look("91-after-the-flood");
+      await together(() => act("far", "0", "0"));
+    },
+
+    // The node that answers falls 40 blocks behind and catches up again.
+    async behind(app) {
+      await blocks(app, 4);
+      await app.caughtUp();
+      await app.until("45 blocks", async () => Number(await app.state("root.overview.block")) > 45, 600000);
+      await together(() => act("far", "0", "0"));
+      const scan = () => app.state("backend.scan");
+      const before = { block: Number(await app.state("root.overview.block")), loans: await app.state("root.loans.length") };
+      await together(() => act("far", "40", "0"));
+      await app.shown("liqNodeBehind", 60000);
+      const during = await scan();
+      ensure(Number(during.scannedTo) >= before.block, `it forgot what it read: ${during.scannedTo}, before ${before.block}`);
+      ensure(Number(during.lastBlock) < Number(during.scannedTo), "the node isn't behind");
+      ensure(Number(await app.state("root.overview.block")) >= before.block, "older numbers took the place of newer ones");
+      equal(await app.state("root.loans.length"), before.loans, "loans");
+      await app.look("92-node-behind");
+      await app.until("the numbers to be called old", async () => (await app.state("backend.overviewError")) === "node_behind", 90000);
+      await app.shown("liqReadError");
+      await app.look("93-node-behind-for-long");
+      await together(() => act("far", "0", "0"));
+      await app.caughtUp();
+      const after = await scan();
+      app.say(`read to ${before.block}, while the node said ${during.lastBlock} still at ${during.scannedTo}, then on to ${after.scannedTo}`);
+      equal(await app.state("root.loans.length"), before.loans, "loans");
+      equal(await app.find("liqNodeBehind"), null, "still behind");
+      await blocks(app, 15);
+    },
+
     // The network goes away under a bid that is ready, and comes back under a press.
     async outage(app) {
       await blocks(app, 15);
@@ -114,12 +184,8 @@ export default ({ act, blocks, run, together, sleep, equal, ensure, nonce, nextB
       await app.shot("60-pressed-in-an-outage");
       await app.shown("liqReadError", 200000);
       await app.look("61-outage");
-      await app.click("liqAuctionBack");
-      equal(await app.find("liqNoAuctions"), null, "no auctions");
-      await app.shown("liqAuctionRow");
-      await app.click("liqLoansTab");
-      equal(await app.find("liqNoLoans"), null, "no loans");
-      await app.shown("liqLoanRow");
+      await app.auctionsList();
+      await app.loansList();
       await app.look("62-outage-loans");
       ensure((await app.state("backend.stablecoinHoldings")).length > 0, "the holdings are gone");
       await app.auctionPage(app.who.big);
@@ -156,11 +222,8 @@ export default ({ act, blocks, run, together, sleep, equal, ensure, nonce, nextB
       const listed = await app.state("({ loans: root.loans.length, auctions: root.auctions.length })");
       const back = together(() => act("block-seconds", 15));
       await app.shown("liqReadError", 120000);
-      for (const [tab, none] of [["liqLoansTab", "liqNoLoans"], ["liqAuctionsTab", "liqNoAuctions"]]) {
-        await app.click(tab);
-        for (const list of ["liqAuctionBack", "liqLoanBack"]) if ((await app.find(list)) !== null) await app.click(list);
-        equal(await app.find(none), null, none);
-      }
+      await app.loansList();
+      await app.auctionsList();
       equal(JSON.stringify(await app.state("({ loans: root.loans.length, auctions: root.auctions.length })")), JSON.stringify(listed), "the lists");
       ensure((await app.state("backend.stablecoinHoldings")).length > 0, "the holdings are gone");
       await app.look("59-connection-refused");
@@ -355,7 +418,12 @@ export default ({ act, blocks, run, together, sleep, equal, ensure, nonce, nextB
       await app.until("the preview", async () => (await app.get("liqLiquidateButton", "enabled")) === false, 60000);
       await app.look("72-stale-price");
       await app.count(before, 0);
-      await together(() => act("price"));
+      // A record is as old as the block before its own. After the long wait for that one the
+      // oracle would call it stale.
+      await together(async () => {
+        await nextBlock();
+        await act("price");
+      });
       await app.gone("liqBlocker", 60000);
       await app.holds("liqLiquidateButton", "enabled", 120000);
       await app.click("liqLiquidateButton");

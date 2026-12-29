@@ -10,6 +10,7 @@
 pub mod chain;
 mod deployment;
 mod ffi;
+mod found;
 pub mod ids;
 mod overview;
 mod plan;
@@ -20,6 +21,7 @@ mod scan;
 use std::fmt;
 
 pub use deployment::{deployment, DeploymentRequest};
+pub use found::check;
 pub use overview::{overview, read_overview, OverviewRequest};
 pub use preview::{
     bid, claim, liquidate, preview_bid, preview_claim, preview_liquidate, Bid, BidRequest,

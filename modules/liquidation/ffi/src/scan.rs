@@ -4,7 +4,7 @@
 //! the program) in its public context, private transactions included. Every block is public, so the
 //! 32 bytes in front of each occurrence of a program's id cover every account that ever held a
 //! state of that program. Occurrences that are not actors only add accounts with no such state,
-//! which reading the account shows.
+//! which reading the account shows: `found.rs`.
 //!
 //! A private account is never declared: only commitments of it are in a block. Its position is not
 //! found here; `overview` shows the debt that no listed position accounts for.
@@ -22,16 +22,20 @@ use serde_json::{json, Value};
 use crate::{
     chain::{Chain, Rpc, TOO_BIG},
     deployment::read_house,
+    found::{check, Kind, Unchecked},
     ids::{hex_id, parse_id},
     LiquidationError, LiquidationResult,
 };
 
 const BROKEN_BLOCK: LiquidationError = LiquidationError("block_unavailable");
 const MAXIMUM_RANGE: u64 = 512;
-const ANCHORS: usize = 32;
+/// The newest anchors are all kept, older ones ever further apart, and the first one always.
+const NEWEST_ANCHORS: usize = 16;
+/// With so many accounts to look at first, no more blocks are read.
+const MAXIMUM_WAITING: usize = 10_000;
 const DEFAULT_SECONDS: u64 = 8;
 
-/// Accounts seen with a program, each with the last block that declared it. By hex id.
+/// Accounts named with a program, each with the last block that declared it. By hex id.
 pub type Seen = BTreeMap<String, u64>;
 
 /// How far the blocks were read, and what was in them.
@@ -45,10 +49,23 @@ pub struct Cursor {
     pub next_block: u64,
     /// Ids and hashes of read blocks, to notice a chain that changed.
     anchors: Vec<(u64, String)>,
-    /// Accounts that may hold a position.
+    /// Loans: every overview reads these.
     pub positions: Seen,
-    /// Accounts that may hold an auction.
+    /// Auctions with something left to sell or to claim, the same.
     pub auctions: Seen,
+    /// Accounts named for a position or an auction that were not read yet.
+    #[serde(default)]
+    pub(crate) unchecked: [Unchecked; 2],
+    /// Positions without debt, finished auctions and closed accounts, each with the block it was
+    /// seen in. Only a block that names one again makes it worth another read.
+    #[serde(default)]
+    pub(crate) settled: [Seen; 2],
+    /// The newest finished auctions, as they will always be.
+    #[serde(default)]
+    pub(crate) finished: BTreeMap<String, String>,
+    /// How large each listed debt or auction is, in bits.
+    #[serde(default)]
+    pub(crate) sizes: BTreeMap<String, u32>,
 }
 
 impl Cursor {
@@ -73,22 +90,49 @@ impl Cursor {
         }
     }
 
-    /// Back to the anchor before the last one, or to the start.
-    fn rewind(&mut self) {
-        self.anchors.pop();
-        match self.anchors.last() {
-            Some((id, _)) => self.next_block = id.saturating_add(1),
-            None => {
-                self.next_block = self.start_block;
-                // Another chain altogether, such as a testnet that was reset.
-                self.positions.clear();
-                self.auctions.clear();
+    /// Back to the newest anchor the chain still has, or to the start. `false` if that is the
+    /// newest one there is.
+    fn rewind(&mut self, chain: &dyn Chain, head: u64) -> LiquidationResult<bool> {
+        let mut kept = self.anchors.len();
+        while let Some((id, hash)) = kept.checked_sub(1).and_then(|last| self.anchors.get(last)) {
+            if *id <= head && has_block(chain, *id, hash)? {
+                break;
+            }
+            kept = kept.saturating_sub(1);
+        }
+        if kept == self.anchors.len() {
+            return Ok(false);
+        }
+        self.anchors.truncate(kept);
+        if let Some((id, _)) = self.anchors.last() {
+            self.next_block = id.saturating_add(1);
+            self.unsettle(*id);
+        } else {
+            // Another chain altogether, such as a testnet that was reset.
+            self.next_block = self.start_block;
+            self.forget_everything();
+        }
+        Ok(true)
+    }
+
+    fn anchor(&mut self, id: u64, hash: String) {
+        self.anchors.push((id, hash));
+        // One goes if the gap it leaves is at most an eighth of the way to the newest block.
+        let mut at = self.anchors.len().saturating_sub(NEWEST_ANCHORS);
+        while at > 1 {
+            at -= 1;
+            if let Some([(older, _), _, (newer, _)]) = self.anchors.get(at - 1..at + 2) {
+                if newer.saturating_sub(*older) <= id.saturating_sub(*newer) / 8 {
+                    self.anchors.remove(at);
+                }
             }
         }
     }
 
     fn read(&mut self, first: u64, blocks: &[Vec<u8>], programs: &[AccountId; 2]) -> Outcome {
         let mut previous = self.anchors.last().map(|(_, hash)| hash.clone());
+        // The first block of all is an anchor too: any later head can be held against it.
+        let mut start = None;
         let mut found = Vec::new();
         for (id, bytes) in (first..).zip(blocks) {
             let Some(header) = Header::parse(bytes) else {
@@ -100,28 +144,26 @@ impl Cursor {
             if previous.is_some_and(|hash| hash != header.previous) {
                 return Outcome::ChainChanged;
             }
+            if self.anchors.is_empty() && id == first {
+                start = Some(header.hash.clone());
+            }
             previous = Some(header.hash);
-            for (which, program) in programs.iter().enumerate() {
-                found.extend(accounts_before(bytes, *program).map(|account| (which, account, id)));
+            for (kind, program) in [Kind::Position, Kind::Auction].iter().zip(programs) {
+                found.extend(accounts_before(bytes, *program).map(|account| (*kind, account, id)));
             }
         }
         let Some(hash) = previous else {
             return Outcome::Broken;
         };
-        for (which, account, id) in found {
-            let seen = if which == 0 {
-                &mut self.positions
-            } else {
-                &mut self.auctions
-            };
-            seen.insert(account, id);
+        for (kind, account, id) in found {
+            self.name(kind, account, id);
         }
         let count = u64::try_from(blocks.len()).unwrap_or(u64::MAX);
         self.next_block = first.saturating_add(count);
-        self.anchors.push((self.next_block.saturating_sub(1), hash));
-        if self.anchors.len() > ANCHORS {
-            self.anchors.remove(0);
+        if let Some(start) = start.filter(|_| count > 1) {
+            self.anchor(first, start);
         }
+        self.anchor(self.next_block.saturating_sub(1), hash);
         Outcome::Read
     }
 }
@@ -172,9 +214,23 @@ fn accounts_before(block: &[u8], program: AccountId) -> impl Iterator<Item = Str
     })
 }
 
+fn has_block(chain: &dyn Chain, id: u64, hash: &str) -> LiquidationResult<bool> {
+    match chain.blocks(id, id)?.as_slice() {
+        [block] => Header::parse(block)
+            .filter(|header| header.id == id)
+            .map(|header| header.hash == hash)
+            .ok_or(BROKEN_BLOCK),
+        _ => Err(BROKEN_BLOCK),
+    }
+}
+
 /// Reads blocks up to the chain's last one while `more` allows, and returns that last block. At
-/// least one range is read, so repeated calls always finish. The cursor stays usable when this
-/// fails: it only moves over blocks that were read whole.
+/// least one range is read, unless there are too many accounts to look at first, so repeated calls
+/// with [`crate::check`] in between always finish. The cursor stays usable when this fails: it only
+/// moves over blocks that were read whole.
+///
+/// A last block before the ones already read is the answer of a node that is behind. Only a block
+/// that is another one than before says that the chain itself went back.
 pub fn advance(
     chain: &dyn Chain,
     cursor: &mut Cursor,
@@ -189,11 +245,17 @@ pub fn advance(
         parse_id(&cursor.stablecoin_program)?,
         parse_id(&cursor.liquidation_program)?,
     ];
-    while cursor.anchors.last().is_some_and(|(id, _)| *id > head) {
-        cursor.rewind();
+    if cursor.next_block > head.saturating_add(1) {
+        let known = cursor.anchors.iter().rev().find(|(id, _)| *id <= head);
+        match known {
+            Some((id, hash)) if !has_block(chain, *id, hash)? => {
+                cursor.rewind(chain, head)?;
+            }
+            _ => return Ok(head),
+        }
     }
     let mut range = 16;
-    while cursor.next_block <= head {
+    while cursor.next_block <= head && cursor.waiting() < MAXIMUM_WAITING {
         let first = cursor.next_block;
         let last = first.saturating_add(range).saturating_sub(1).min(head);
         match chain.blocks(first, last) {
@@ -205,7 +267,12 @@ pub fn advance(
                 match cursor.read(first, &blocks, &programs) {
                     Outcome::Read => range = range.saturating_mul(2).min(MAXIMUM_RANGE),
                     Outcome::ChainChanged if cursor.anchors.is_empty() => return Err(BROKEN_BLOCK),
-                    Outcome::ChainChanged => cursor.rewind(),
+                    Outcome::ChainChanged => {
+                        // Its blocks don't follow each other, or this node has yet others.
+                        if !cursor.rewind(chain, head)? {
+                            return Err(BROKEN_BLOCK);
+                        }
+                    }
                     Outcome::Broken => return Err(BROKEN_BLOCK),
                 }
             }
@@ -233,7 +300,7 @@ pub struct SyncRequest {
     /// What the previous call returned, `null` for the first.
     #[serde(default)]
     pub cursor: Option<Value>,
-    /// About how long to read before returning. 8 by default.
+    /// About how long to read blocks before returning, and then accounts they name. 8 by default.
     #[serde(default)]
     pub seconds: Option<u64>,
 }
@@ -257,19 +324,26 @@ pub fn sync(request: SyncRequest) -> LiquidationResult {
         None => fresh(read_house(&chain, program)?.host_program_id),
     };
     let budget = Duration::from_secs(request.seconds.unwrap_or(DEFAULT_SECONDS));
+    let before = cursor.clone();
     let started = Instant::now();
-    let before = cursor.next_block;
-    let outcome = advance(&chain, &mut cursor, || started.elapsed() < budget);
-    let (head, error) = match outcome {
-        Ok(head) => (head, ""),
-        Err(error) if cursor.next_block == before => return Err(error),
-        Err(error) => (0, error.0),
+    let read = advance(&chain, &mut cursor, || started.elapsed() < budget);
+    let started = Instant::now();
+    // The accounts are worth a try also when a block can't be read.
+    let checked = check(&chain, &mut cursor, || started.elapsed() < budget);
+    let (head, error) = match (read, checked) {
+        (Ok(head), Ok(())) => (head, ""),
+        (Err(error), _) | (_, Err(error)) if cursor == before => return Err(error),
+        (Ok(head), Err(error)) => (head, error.0),
+        (Err(error), _) => (cursor.scanned_to(), error.0),
     };
+    let behind = head < cursor.scanned_to();
     Ok(json!({
         "startBlock": cursor.start_block,
         "scannedTo": cursor.scanned_to(),
         "lastBlock": head,
-        "upToDate": error.is_empty() && cursor.next_block > head,
+        "upToDate": error.is_empty() && !behind && cursor.next_block > head,
+        "behind": behind,
+        "unchecked": cursor.waiting(),
         "scanError": error,
         "cursor": cursor,
     }))
@@ -359,7 +433,7 @@ mod tests {
         }
 
         fn accounts(&self, _: &[AccountId]) -> LiquidationResult<Vec<Account>> {
-            unreachable!("the scan reads no account")
+            unreachable!("the scan of the blocks reads no account")
         }
     }
 
@@ -369,6 +443,14 @@ mod tests {
 
     fn cursor() -> Cursor {
         Cursor::new(LIQUIDATION, STABLECOIN, 1)
+    }
+
+    /// What the blocks named and nobody read yet, with the last block that named it.
+    fn named(cursor: &Cursor, kind: usize) -> Seen {
+        cursor.unchecked[kind]
+            .iter()
+            .map(|(id, (_, last, _))| (id.clone(), *last))
+            .collect()
     }
 
     fn all(chain: &Blocks, cursor: &mut Cursor) -> LiquidationResult<u64> {
@@ -384,8 +466,8 @@ mod tests {
         chain.declare(51, Actor::new(id(3), id(9)));
         let mut cursor = cursor();
         assert_eq!(all(&chain, &mut cursor), Ok(100));
-        assert_eq!(cursor.positions, Seen::from([(hex_id(id(1)), 90)]));
-        assert_eq!(cursor.auctions, Seen::from([(hex_id(id(2)), 50)]));
+        assert_eq!(named(&cursor, 0), Seen::from([(hex_id(id(1)), 90)]));
+        assert_eq!(named(&cursor, 1), Seen::from([(hex_id(id(2)), 50)]));
         assert_eq!(cursor.scanned_to(), 100);
         // Every block was asked for once.
         let requests = chain.requests.borrow();
@@ -402,7 +484,7 @@ mod tests {
         }
         let mut cursor = cursor();
         assert_eq!(all(&chain, &mut cursor), Ok(40));
-        assert_eq!(cursor.positions.len(), 40);
+        assert_eq!(cursor.waiting(), 40);
     }
 
     #[test]
@@ -441,7 +523,7 @@ mod tests {
         chain.head.set(31);
         assert_eq!(all(&chain, &mut cursor), Ok(31));
         assert_eq!(cursor.scanned_to(), 31);
-        assert_eq!(cursor.positions, Seen::from([(hex_id(id(5)), 26)]));
+        assert_eq!(named(&cursor, 0), Seen::from([(hex_id(id(5)), 26)]));
     }
 
     #[test]
@@ -456,8 +538,115 @@ mod tests {
         chain.declare(2, Actor::new(id(6), STABLECOIN));
         chain.head.set(5);
         assert_eq!(all(&chain, &mut cursor), Ok(5));
-        assert_eq!(cursor.positions, Seen::from([(hex_id(id(6)), 2)]));
+        assert_eq!(named(&cursor, 0), Seen::from([(hex_id(id(6)), 2)]));
         assert_eq!(cursor.scanned_to(), 5);
+    }
+
+    #[test]
+    fn a_node_that_is_behind_costs_nothing_that_was_found() {
+        for (behind, per_sync) in [
+            (1, 1),
+            (5, 1),
+            (31, 1),
+            (33, 1),
+            (900, 1),
+            (1_000, 7),
+            (1_099, 100),
+        ] {
+            let chain = Blocks::new(1_000);
+            chain.declare(60, Actor::new(id(1), STABLECOIN));
+            let mut cursor = cursor();
+            all(&chain, &mut cursor).expect("the first scan");
+            for head in (1_001..=1_100).filter(|head| head % per_sync == 0) {
+                chain.head.set(head);
+                all(&chain, &mut cursor).expect("a later scan");
+            }
+            let before = cursor.clone();
+            chain.head.set(1_100 - behind);
+            chain.requests.borrow_mut().clear();
+            assert_eq!(all(&chain, &mut cursor), Ok(1_100 - behind));
+            assert!(cursor == before, "{behind} blocks behind");
+            // One block tells it from a chain that went back.
+            assert!(chain.requests.borrow().iter().all(|(a, b)| a == b));
+            assert!(chain.requests.borrow().len() <= 1);
+            chain.head.set(1_103);
+            assert_eq!(all(&chain, &mut cursor), Ok(1_103));
+            assert_eq!(
+                chain.requests.borrow().last(),
+                Some(&(before.next_block, 1_103))
+            );
+        }
+    }
+
+    #[test]
+    fn an_old_fork_is_found_from_the_anchors_that_are_left() {
+        let chain = Blocks::new(1);
+        let mut cursor = cursor();
+        for head in 1..=3_000 {
+            chain.head.set(head);
+            all(&chain, &mut cursor).expect("a scan");
+        }
+        assert!(cursor.anchors.len() < 90, "{}", cursor.anchors.len());
+        assert_eq!(cursor.anchors.first().map(|(id, _)| *id), Some(1));
+        // However far back it is, at most about an eighth more than what changed is read again.
+        for back in [3_u64, 100, 1_000, 2_900] {
+            let mut cursor = cursor.clone();
+            chain.fork.set(1);
+            chain.forked_at.set(3_000 - back);
+            chain.head.set(3_001);
+            chain.requests.borrow_mut().clear();
+            assert_eq!(all(&chain, &mut cursor), Ok(3_001));
+            let read = chain.requests.borrow();
+            let first = read.iter().filter(|(a, b)| a < b).map(|(a, _)| *a);
+            let lowest = first.min().expect("blocks were read again");
+            assert!(lowest <= 3_000 - back);
+            assert!(
+                lowest + back * 5 / 4 + 20 > 3_000 - back,
+                "{lowest}, {back}"
+            );
+        }
+    }
+
+    /// A cursor saved before the accounts were read apart from the overview.
+    #[test]
+    fn an_older_cursor_is_continued() {
+        let saved = json!({
+            "liquidationProgram": hex_id(LIQUIDATION), "stablecoinProgram": hex_id(STABLECOIN),
+            "startBlock": 1, "nextBlock": 101,
+            "anchors": [[100, hex::encode(Blocks::new(1).hash(100))]],
+            "positions": {hex_id(id(1)): 90}, "auctions": {hex_id(id(2)): 50},
+        });
+        let mut cursor: Cursor = serde_json::from_value(saved).expect("it decodes");
+        let chain = Blocks::new(120);
+        assert_eq!(all(&chain, &mut cursor), Ok(120));
+        assert_eq!(chain.requests.borrow().as_slice(), [(101, 116), (117, 120)]);
+        assert_eq!(cursor.positions, Seen::from([(hex_id(id(1)), 90)]));
+        // With no anchor low enough to tell, it waits.
+        chain.head.set(60);
+        assert_eq!(all(&chain, &mut cursor), Ok(60));
+        assert_eq!(cursor.scanned_to(), 120);
+    }
+
+    #[test]
+    fn no_more_blocks_are_read_while_too_many_accounts_wait() {
+        let chain = Blocks::new(60);
+        for block in 1..=60_u8 {
+            for n in 0..500_u32 {
+                let mut bytes = [block; 32];
+                bytes[..4].copy_from_slice(&n.to_le_bytes());
+                chain.declare(
+                    u64::from(block),
+                    Actor::new(AccountId::new(bytes), STABLECOIN),
+                );
+            }
+        }
+        let mut cursor = cursor();
+        assert_eq!(all(&chain, &mut cursor), Ok(60));
+        assert_eq!(cursor.scanned_to(), 48);
+        assert!(cursor.waiting() >= 24_000);
+        cursor.unchecked[0].clear();
+        assert_eq!(all(&chain, &mut cursor), Ok(60));
+        assert_eq!(cursor.scanned_to(), 60);
     }
 
     #[test]

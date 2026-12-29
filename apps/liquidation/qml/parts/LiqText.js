@@ -262,7 +262,9 @@ function explain(code, reason) {
         return clean(reason) !== "" ? qsTr("The wallet did not send it: %1").arg(clean(reason))
             : qsTr("The wallet did not send it, and gave no reason.")
     case "preview_changed":
-        return qsTr("Something changed since you saw this. Nothing was sent. Look at the new numbers, then press the button again.")
+        return qsTr("Something changed since you saw this. Look at the new numbers, then press the button again.")
+    case "fee_rose":
+        return qsTr("The network fee went up past the most that was shown. Look at the new fee, then press the button again.")
     // The transaction.
     case "transaction_reverted":
         return qsTr("It was in a block, but the program refused it by then. Nothing else happened: no tokens moved, and only the network fee is gone.")
@@ -329,6 +331,8 @@ function explain(code, reason) {
         return qsTr("The block to start reading at isn't one of this network's. Check LIQUIDATION_START_BLOCK and restart Basecamp.")
     case "not_initialized":
         return qsTr("The liquidation program hasn't been set up on this network.")
+    case "node_behind":
+        return qsTr("The network's node is behind and only has older numbers than these. The app keeps trying.")
     case "not_scanned_yet": return qsTr("The blocks haven't been read yet.")
     case "too_many_auctions": return qsTr("This loan has been liquidated more often than the app can follow.")
     default: return qsTr("Something went wrong (%1).").arg(text)
@@ -359,6 +363,6 @@ function refusal(result) {
     // The texts of these are for reading as well, and don't say it.
     var reads = ["backend_error", "account_read_failed", "sequencer_unreachable", "sequencer_bad_reply",
         "response_too_big", "block_unavailable", "chain_moved_while_reading", "wallet_unavailable", "bad_request",
-        "fee_payer_unread", "fee_payer_changed", "fee_payer_required", "fee_payer_short"]
+        "fee_payer_unread", "fee_payer_changed", "preview_changed", "fee_rose", "fee_payer_required", "fee_payer_short"]
     return (reads.indexOf(code) >= 0 ? qsTr("Nothing was sent.") + " " : "") + explain(code, result.reason)
 }

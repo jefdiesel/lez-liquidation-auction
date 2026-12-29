@@ -50,6 +50,11 @@ overview() {
   module_call sync 'json:{}' >/dev/null
   module_call overview | jq -r ".result | $1"
 }
+# agreed <request> <jq object filter>: the request with what the user saw, out of the last preview.
+agreed() {
+  echo "json:$(jq -c --argjson preview "$preview" '$preview.result as $p | . + {agreed: '"$2"'}' \
+    <<<"${1#json:}")"
+}
 # value <jq filter>: a value of the last preview.
 value() { jq -r ".result | $1" <<<"$preview"; }
 
@@ -76,7 +81,11 @@ wait_secs=900 eventually "dan can be liquidated" true \
   overview '.loans[] | select(.positionId == "'"$dan_id"'") | .liquidatable'
 preview="$(module_call previewLiquidate "$liquidation_request")"
 check "the preview has a fee: $(value .fee.expected)" "$(value '.fee.expected // 0') > 0"
-module_send liquidate "$liquidation_request"
+module_refused fee_rose liquidate "$(agreed "$liquidation_request" '{maximumFee: "1"}')"
+module_refused preview_changed liquidate \
+  "$(agreed "$liquidation_request" '{auctionId: $p.auctionId, reward: "\($p.reward)0"}')"
+module_send liquidate "$(agreed "$liquidation_request" \
+  '{auctionId: $p.auctionId, reward: $p.reward, maximumFee: $p.fee.maximum}')"
 eventually "the auction is listed" "$auction open" overview '.auctions[0] | "\(.auctionId) \(.status)"'
 check_auction
 expect "the collateral seized is the preview's" "$auction@liquidation" .Auction.collateral_seized \
@@ -95,7 +104,8 @@ module_refused minimum_missing placeBid "$(bid_request "$alice" 400000000)"
 module_refused refused placeBid "$(bid_request "$alice" 400000000 "$COLLATERAL")"
 preview="$(module_call previewBid "$(bid_request "$alice" 400000000)")"
 minimum="$(value .suggestedMinimum)"
-module_send placeBid "$(bid_request "$alice" 400000000 "$minimum")"
+module_send placeBid "$(agreed "$(bid_request "$alice" 400000000 "$minimum")" \
+  '{maximumFee: $p.fee.maximum}')"
 eventually "alice's bid covers 400000000" 400000000 overview '.auctions[0].debtCovered'
 check_auction
 first="$(balance "$alice")"
@@ -112,7 +122,8 @@ echo "# Claim"
 claim_request="$(request '{auctionId: $auction, toId: $dan, feePayerId: $payer}')"
 preview="$(module_call previewClaim "$claim_request")"
 dan_before="$(balance "$dan")"
-module_send claimCollateral "$claim_request"
+module_send claimCollateral "$(agreed "$claim_request" \
+  '{auctionId: $p.auctionId, collateral: $p.collateral, maximumFee: $p.fee.maximum}')"
 eventually "nothing is left" finished overview '.auctions[0].status'
 expect "dan has the preview's rest" "$dan@token" .Holding.balance \
   "$((dan_before + $(value .collateral)))"

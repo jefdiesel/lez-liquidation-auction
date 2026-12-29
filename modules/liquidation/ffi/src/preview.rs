@@ -18,7 +18,7 @@ use crate::{
     chain::{Chain, Rpc},
     deployment::{read_house, Deployment, Refusal, Snapshot, LATER_MILLISECONDS},
     ids::{parse_amount, parse_id, with_ids},
-    overview::{auction_json, discount_now, Loan},
+    overview::{auction_json, discount_now, scaled, Loan},
     plan::{self, attach, BidPlan},
     LiquidationError, LiquidationResult,
 };
@@ -307,7 +307,8 @@ fn suggested_minimum(fill: Fill, pay: u128) -> u128 {
         return 0;
     }
     // The minimum is for the whole of `pay`, the fill may be for less.
-    let whole = stablecoin_core::math::mul_div(fill.collateral, pay, fill.paid);
+    // Past 128 bits it is an offer that no holding can pay, and the preview says so.
+    let whole = u128::try_from(scaled(fill.collateral, pay, fill.paid)).unwrap_or(u128::MAX);
     whole.saturating_sub(whole.div_ceil(1_000))
 }
 
@@ -524,6 +525,17 @@ mod tests {
     use liquidation_core::auction::ONE;
 
     use super::*;
+
+    #[test]
+    fn an_absurd_offer_still_gets_a_minimum() {
+        for pay in [3 * 10_u128.pow(38), u128::MAX] {
+            let fill = Fill {
+                paid: 1_000,
+                collateral: 5_000,
+            };
+            assert!(suggested_minimum(fill, pay) > pay / 2);
+        }
+    }
 
     /// A bid cut short by the debt always passes at the suggested minimum, and one cut short by the
     /// collateral when it pays 1,000 units or more.

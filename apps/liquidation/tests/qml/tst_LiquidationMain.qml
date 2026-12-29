@@ -194,10 +194,14 @@ Item {
             for (const loan of view.loans) loan.collateral = "123456789012345678901234"
             // Every notice about time and accounts at once.
             view.unread = 12
+            view.unchecked = 4600
+            view.coverage = "several_blocks"
+            view.loansLeftOut = view.auctionsLeftOut = 12345
             view.chainTime = String(Date.now() - 1200000)
             view.deployment.price = { timestamp: String(Date.now() - 22000000) }
             fake.holdingsUnread = 2
             fake.overview = view
+            fake.scan = { scannedTo: 1234567, lastBlock: 1234500, upToDate: false, behind: true, scanError: "block_unavailable" }
             fake.earlierTransactions = [{ kind: "bid", ownerId: "openLotAccount0001", transactionId: "abc", mayBeIncluded: false }]
             open(data.width)
             const visit = [function() {}, function() { app.showLoan("riskyOwnerAccount1") }, function() { app.showAuction("") },
@@ -215,6 +219,7 @@ Item {
                 }
                 check(page.contentItem)
                 verify(shown("liqPriceOver") && shown("liqAccountsUnread") && shown("liqNoBlocks"))
+                verify(shown("liqScanError") && shown("liqNodeBehind") && shown("liqUnchecked") && shown("liqSeveralBlocks") && !shown("liqScanNotice"))
             }
         }
 
@@ -234,6 +239,7 @@ Item {
             return [
                 { tag: "proven", coverage: "complete", error: "", loans: "Nobody owes anything", auctions: "No auctions yet" },
                 { tag: "still reading", coverage: "scanning", error: "", loans: "No loans found so far", auctions: "No auctions found so far" },
+                { tag: "looking at accounts", coverage: "accounts_unchecked", error: "", loans: "No loans found so far", auctions: "No auctions found so far" },
                 { tag: "an outage", coverage: "complete", error: "sequencer_unreachable", loans: "The app can't tell whether there are loans", auctions: "The app can't tell whether there are auctions" },
                 { tag: "debt elsewhere", coverage: "debt_unlisted", error: "", loans: "No loan this app can list", auctions: "No auctions yet" },
             ]
@@ -378,6 +384,63 @@ Item {
             compare(shown("liqMinimum").text, "127000")
             press("liqBidButton")
             compare(fake.started.minimumCollateral, "127000")
+        }
+
+        function test_the_most_a_fee_can_be_is_shown_and_agreed_to() {
+            bidPage()
+            shown("liqPay").text = "100000"
+            tryVerify(function() { return shown("liqBidButton").enabled })
+            compare(shown("liqBidFeeMaximum").full, "4000000")
+            // It goes up with the blocks, and the page follows without turning the button off.
+            fake.respond = function(request) { return request.test ? { fee: { expected: "1500000", held: "2100000", maximum: "4200000" } } : {} }
+            fake.overview = fake.view(101)
+            tryVerify(function() {
+                verify(shown("liqBidButton").enabled)
+                return shown("liqBidFeeMaximum").full === "4200000"
+            }, 12000)
+            press("liqBidButton")
+            compare(fake.started.shown.fee.maximum, "4200000")
+        }
+
+        function test_a_fee_that_rose_past_it_is_asked_for_again() {
+            bidPage()
+            shown("liqPay").text = "100000"
+            tryVerify(function() { return shown("liqBidButton").enabled })
+            fake.respond = function(request) { return request.test ? { fee: { expected: "1500000", held: "2100000", maximum: "4200000" } } : {} }
+            fake.flow = { kind: "bid", ownerId: "openLotAccount0001", state: "running", steps: [] }
+            wait(50)
+            fake.flow = { kind: "bid", ownerId: "openLotAccount0001", state: "failed", error: "not_sent:fee_rose", reason: "", steps: [{ name: "bid", status: "failed" }] }
+            tryVerify(function() { return shown("liqBidFeeMaximum") !== null && shown("liqBidFeeMaximum").full === "4200000" }, 2000)
+        }
+
+        function test_blocks_that_cannot_be_read_leave_the_list_as_it_is() {
+            fake.scan = { scannedTo: 90, lastBlock: 90, upToDate: false, scanError: "block_unavailable" }
+            open()
+            verify(shown("liqScanError").title.indexOf("90") > 0)
+            verify(!shown("liqReadError") && !shown("liqScanNotice"))
+            compare(find("liqLoanRow", true).length, 2)
+            fake.overview = Object.assign(fake.view(101), { auctions: [] })
+            app.showAuction("")
+            wait(30)
+            compare(shown("liqNoAuctions").title, "No auctions found so far")
+        }
+
+        function test_a_loan_that_is_left_out_is_not_called_repaid_data() {
+            return [{ tag: "left out", left: { loansLeftOut: 3 } }, { tag: "unread", left: { unread: 1, coverage: "accounts_unread" } }]
+        }
+        function test_a_loan_that_is_left_out_is_not_called_repaid(data) {
+            open()
+            verify(shown("liqAllListed"))
+            press("liqLoanOpen")
+            const view = fake.view(101)
+            view.loans = [view.loans[1]]
+            fake.overview = Object.assign(view, data.left)
+            wait(30)
+            compare(shown("liqLoanGone").title, "This loan isn't on the list now")
+            app.showLoan("")
+            wait(30)
+            compare(shown("liqAllListed"), null)
+            compare(shown("liqLoansLeftOut") !== null, data.tag === "left out")
         }
 
         function test_what_happens_if_someone_bids_first() {

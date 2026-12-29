@@ -16,6 +16,7 @@ struct TestLezCore {
         std::vector<std::uint8_t> message;
         std::string payer;
         std::vector<std::string> programs;
+        std::string fee_params;
     };
     std::map<std::string, std::string> base58_ids;
     nlohmann::json inventory = nlohmann::json::array();
@@ -44,8 +45,9 @@ struct TestLezCore {
                                                 const std::vector<std::uint8_t>& message,
                                                 const std::string& payer,
                                                 const std::vector<std::string>& programs,
-                                                const std::string&, bool dry_run, logos::CallError*) {
-        (dry_run ? dry_runs : submissions).push_back({ids, root, grants, message, payer, programs});
+                                                const std::string& fee_params, bool dry_run,
+                                                logos::CallError*) {
+        (dry_run ? dry_runs : submissions).push_back({ids, root, grants, message, payer, programs, fee_params});
         return dry_run ? dry_run_reply : reply;
     }
 };

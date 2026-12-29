@@ -19,10 +19,14 @@ Not in it: debt and surplus auctions, private bids, a bot, a command line tool, 
 
 - Nothing is sent twice. Before it sends, the app writes a note with the signers' nonces, and it sends nothing else until that transaction is settled, also after a restart. Waiting is not a failure, however long a block takes.
 - A bid goes out with exactly the least collateral that was on the screen. The discount only grows, so a slow block can't break it. If someone bids first, the bid buys what is left at that rate or better, or does nothing and costs the network fee.
-- A liquidation is checked again at the click. It is sent only if it still opens the same auction for at least the same reward, and is paid by the fee payer that was shown. After that the borrower can still repay or add collateral, or someone else can liquidate the loan first. The program then refuses it, and the network fee is lost. The page says so above the button.
+- The page shows the most the network fee can be, and the transaction is signed for no more than that. If the fee rose past it before the click, nothing is sent and the page shows the new one.
+- A liquidation is checked again at the click, and by the module right before the wallet sends it. It is sent only if it still opens the same auction for at least the same reward, and is paid by the fee payer that was shown. After that the borrower can still repay or add collateral, or someone else can liquidate the loan first. The program then refuses it, and the network fee is lost. The page says so above the button.
 - An answer that failed is never shown as an empty one: no "no loans", "no auctions" or "no account" without a read that worked.
 - If the chosen fee payer's balance can't be read or is too small, nothing is sent. The app doesn't switch to another account, also not while a click is being checked: just before sending it compares the payer again.
 - If some of the wallet's accounts can't be read, the others can be used, and the app says that the list may be incomplete. It then never says that an account is missing.
+- After an action the app shows how the balances of its accounts changed since the button was pressed. Anything else that went in or out of them meanwhile is counted too, and the page says so.
+- If the next blocks can't be read, the loans and auctions already found are still kept up to date, and the page says that new ones are missing. If the node is behind, newer numbers are not replaced by older ones.
+- With very many loans or auctions the list is a part of them, and the page says how many are missing from it.
 - While no blocks come, the chain's clock stands still. The app says when the last block is ten minutes old, and measures the age of the collateral's price and the hour a slow block may take by this device's clock.
 
 ## Settings
@@ -37,6 +41,8 @@ Not in it: debt and surplus auctions, private bids, a bot, a command line tool, 
 
 In plain text, in the folder `Logos` of the user's configuration folder: the shared wallet's settings in `LiquidationUI`, and in `LiquidationUI.transactions` a note about the transaction that isn't settled yet and about those the user stopped waiting for. A note has the action, the accounts, the amounts, the transaction id, the signers' nonces and the time. It links public accounts to this device; no key or password is in it. It is removed when the transaction is settled. A damaged file is kept under another name.
 
+The module keeps its own file, `liquidation-scan.json`, in the data folder that Basecamp gives it: how far it has read the chain, and the accounts it found there. That is public data, and the same for everybody who uses the same stablecoin. Without it the module reads the chain from the start block again.
+
 ## Build and test
 
 ```sh
@@ -44,7 +50,7 @@ nix build .#liquidation-ui
 scripts/test-apps.sh liquidation
 ```
 
-The journeys go through the app in Basecamp itself and count every transaction on the chain: the whole path of an auction, someone else being first, outages, slow blocks, a restart, a short fee payer, a frozen stablecoin and an old price. They need a Basecamp with the QML inspector and what [e2e/README.md](../../e2e/README.md) lists.
+The journeys go through the app in Basecamp itself and count every transaction on the chain: the whole path of an auction, someone else being first, outages, slow blocks, thousands of made-up accounts, a node that is behind, a restart, a short fee payer, a frozen stablecoin and an old price. They need a Basecamp with the QML inspector and what [e2e/README.md](../../e2e/README.md) lists.
 
 ```sh
 LEZ_DIR=<logos-execution-zone> WORK_DIR=<empty folder> apps/liquidation/tests/local-chain.sh a b c
@@ -52,4 +58,4 @@ WORK_DIR=<that folder> node apps/liquidation/tests/journeys.mjs a:3921:390x844 b
 WORK_DIR=<that folder> apps/liquidation/tests/local-chain-act.sh end
 ```
 
-The first lines of [journeys.mjs](tests/journeys.mjs) say how to start each Basecamp. `outbid` ends the auction that `lot` opened, so it goes last.
+The first lines of [journeys.mjs](tests/journeys.mjs) say how to start each Basecamp. `outbid` ends the auction that `lot` opened, so it goes last. `flood` and `behind` need `FAR_PORT=<a free port>` for `local-chain.sh`: the app then reads the chain through [far-node.mjs](tests/far-node.mjs).

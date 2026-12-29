@@ -54,6 +54,16 @@ bool isHex64(const std::string& value) {
     return value.size() == 64 && value.find_first_not_of("0123456789abcdef") == std::string::npos;
 }
 
+bool isAmount(const std::string& value) {
+    return !value.empty() && value.find_first_not_of("0123456789") == std::string::npos
+        && (value == "0" || value.front() != '0');
+}
+
+// Of decimal strings without leading zeros, the longer one is the larger.
+bool isLess(const std::string& a, const std::string& b) {
+    return a.size() != b.size() ? a.size() < b.size() : a < b;
+}
+
 LogosMap publicError(const std::string& error) {
     return {{"status", "error"}, {"error", error}};
 }
@@ -81,6 +91,30 @@ LogosMap guarded(Operation&& operation) noexcept {
 json payerShort() {
     return json::array(
         {{{"code", "fee_payer_short"}, {"message", "the fee payer has less than the fee that is held, or the fee price rose"}}});
+}
+
+// What was agreed to, out of a request: { auctionId, reward, collateral, maximumFee }, each as the
+// preview had it, and each only if it matters.
+json takeAgreed(json& request) {
+    json agreed = request.value("agreed", json::object());
+    request.erase("agreed");
+    if (!agreed.is_object()) throw Failure("bad_request");
+    for (const auto& [name, value] : agreed.items()) {
+        const bool amount = name == "reward" || name == "collateral" || name == "maximumFee";
+        if (!value.is_string() || (amount ? !isAmount(value.get<std::string>()) : name != "auctionId"))
+            throw Failure("bad_request");
+    }
+    return agreed;
+}
+
+// Whether the transaction would do something else than was agreed to, or less.
+bool isWorse(const json& checked, const json& agreed) {
+    if (agreed.contains("auctionId") && jsonString(checked, "auctionId") != jsonString(agreed, "auctionId"))
+        return true;
+    for (const auto* gain : {"reward", "collateral"})
+        if (agreed.contains(gain) && isLess(jsonString(checked, gain), jsonString(agreed, gain)))
+            return true;
+    return false;
 }
 
 // What a submission came to that has no transaction id. Only an error known to come before the
@@ -247,6 +281,7 @@ LogosMap LiquidationModuleImpl::submit(Operation operation, const LogosMap& requ
         if (payer.empty()) throw Failure("invalid_fee_payer");
         json input = request;
         input.erase("feePayerId");
+        const json agreed = takeAgreed(input);
         input.update(settings(true));
         json checked = callFfi(operation, input);
         const json plan = checked.at("plan");
@@ -272,7 +307,22 @@ LogosMap LiquidationModuleImpl::submit(Operation operation, const LogosMap& requ
             checked["error"] = "refused";
             return checked;
         }
-        const json reply = sendPlan(plan, payer, false);
+        const auto refuse = [&](const char* error) {
+            checked["accepted"] = false;
+            checked["status"] = "error";
+            checked["error"] = error;
+            return checked;
+        };
+        if (isWorse(checked, agreed)) return refuse("preview_changed");
+        // The network takes no more than the maximum the transaction is signed with. That is what
+        // was agreed to, or else what this run gave.
+        const auto maximum = jsonString(agreed.contains("maximumFee") ? agreed : checked.at("fee"),
+                                        agreed.contains("maximumFee") ? "maximumFee" : "maximum");
+        const auto rose = [&] {
+            return checked.at("fee").is_object() && isLess(maximum, jsonString(checked.at("fee"), "held"));
+        };
+        if (rose()) return refuse("fee_rose");
+        const json reply = sendPlan(plan, payer, false, maximum);
         const auto hash = jsonString(reply, "tx_hash");
         const auto success = reply.find("success");
         if (success == reply.end() || !success->is_boolean() || !success->get<bool>() || !isHex64(hash)) {
@@ -290,11 +340,11 @@ LogosMap LiquidationModuleImpl::submit(Operation operation, const LogosMap& requ
                 return checked;
             }
             if (error == "fee_payer_short") {
-                checked["accepted"] = false;
+                // The sequencer has one answer for both. Another run says what the fee is now.
+                addDryRun(checked, plan, payer);
+                if (rose()) return refuse("fee_rose");
                 checked["refusals"] = payerShort();
-                checked["status"] = "error";
-                checked["error"] = "refused";
-                return checked;
+                return refuse("refused");
             }
             auto failure = publicError(error);
             failure["reason"] = jsonString(reply, "error");
@@ -345,14 +395,16 @@ LogosMap LiquidationModuleImpl::tokenHoldings(const LogosMap& request) {
 }
 
 LogosMap LiquidationModuleImpl::sendPlan(const LogosMap& plan, const std::string& payer,
-                                         bool dry_run) {
+                                         bool dry_run, const std::string& maximum_fee) {
     logos::CallError call_error;
+    // Without a gas limit beside it the wallet still runs the programs before it sends.
+    const std::string fee = maximum_fee.empty() ? "" : json{{"max_fee", maximum_fee}}.dump();
     const auto reply = modules().lez_core.send_generic_public_transaction(
         plan.at("accountIds").get<std::vector<std::string>>(),
         plan.at("rootMention").get<std::uint64_t>(),
         plan.at("signingRequirements").get<std::vector<bool>>(),
         plan.at("message").get<std::vector<std::uint8_t>>(), payer,
-        plan.at("actorProgramIds").get<std::vector<std::string>>(), "", dry_run, &call_error);
+        plan.at("actorProgramIds").get<std::vector<std::string>>(), fee, dry_run, &call_error);
     if (!call_error.ok()) return json::object();
     const json document = json::parse(reply, nullptr, false);
     return document.is_object() ? document : json::object();
@@ -378,6 +430,13 @@ void LiquidationModuleImpl::addDryRun(LogosMap& preview, const LogosMap& plan,
     preview["fee"] = {{"expected", jsonString(report, "fee_at_head")},
                       {"held", jsonString(report, "reserve_at_head")},
                       {"maximum", jsonString(reply.value("fee", json()), "max_fee")}};
+    for (const auto* part : {"expected", "held", "maximum"}) {
+        if (!reason.empty() || isAmount(jsonString(preview["fee"], part))) continue;
+        preview["fee"] = nullptr;
+        preview["feeError"] = "dry_run_failed";
+        preview["feeErrorMessage"] = "the wallet gave no fee";
+        return;
+    }
     if (reason.empty()) {
         try {
             if (payerIsShort(payer, jsonString(report, "reserve_at_head"))) {
@@ -410,8 +469,7 @@ bool LiquidationModuleImpl::payerIsShort(const std::string& payer, const std::st
     if (!call_error.ok() || balance.empty()
         || balance.find_first_not_of("0123456789") != std::string::npos)
         throw Failure("fee_payer_unread");
-    // Decimal strings without leading zeros: the longer one is the larger.
-    return balance.size() != held.size() ? balance.size() < held.size() : balance < held;
+    return isLess(balance, held);
 }
 
 std::string LiquidationModuleImpl::normalizeAccountId(const std::string& id) {

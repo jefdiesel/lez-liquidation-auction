@@ -28,6 +28,8 @@ constexpr int RECORDS_MILLISECONDS = 2000;
 // How many reads may miss a settled transaction before the app stops waiting for one that has it.
 constexpr int AWAITED_TRIES = 10;
 constexpr int AWAITED_MILLISECONDS = 2000;
+// Another node may be a few blocks behind. Not worth a word until the numbers get old.
+constexpr qint64 BEHIND_MILLISECONDS = 30000;
 constexpr int READ_TIMEOUT_MILLISECONDS = 120000;
 // Longer than the module can take for one submission: the reads, one run of the programs, and
 // the wallet's own run before it sends.
@@ -345,23 +347,28 @@ void LiquidationUiBackend::read()
     const QVariantMap scanned
         = m_logos->liquidation_module.sync({ { QStringLiteral("seconds"), SCAN_SECONDS } }, nullptr, timeout);
     const QString failure = errorOf(scanned);
-    const bool upToDate = scanned.value(QStringLiteral("upToDate")).toBool();
-    bool shown = false;
-    if (!failure.isEmpty()) {
-        // Keep the last good numbers; the error says that they may be old.
-        setOverviewError(failure);
-    } else {
+    // Nothing is left to read, or to look at of what the blocks name.
+    const bool upToDate = scanned.value(QStringLiteral("upToDate")).toBool()
+        && scanned.value(QStringLiteral("unchecked")).toInt() == 0;
+    if (failure.isEmpty()) {
         setScan(scanned);
-        const qint64 now = QDateTime::currentMSecsSinceEpoch();
-        const qint64 passed = now - m_overviewAt;
-        if (upToDate || m_overviewAt == 0 || passed < 0 || passed > LIST_MILLISECONDS) {
-            shown = readOverview();
-            // Not before the wallet's own snapshot is there, or its first answer is empty.
-            if (shown && m_walletController->state().canSubmit() && (upToDate || !holdingsRead() || !m_awaited.isEmpty())) {
-                if (readHoldings() && !m_readAgain) {
-                    showOutcome();
-                    checkEarlier();
-                }
+    } else if (QVariantMap stopped = scan(); !stopped.isEmpty()) {
+        stopped[QStringLiteral("upToDate")] = false;
+        stopped[QStringLiteral("scanError")] = failure;
+        setScan(stopped);
+    }
+    const qint64 passed = QDateTime::currentMSecsSinceEpoch() - m_overviewAt;
+    // The loans and auctions found before can be read also when a block can't.
+    if (upToDate || !failure.isEmpty() || m_overviewAt == 0 || passed < 0 || passed > LIST_MILLISECONDS) {
+        const bool shown = readOverview();
+        if (!failure.isEmpty() && !overviewError().isEmpty())
+            setOverviewError(failure);
+        // Not before the wallet's own snapshot is there, or its first answer is empty.
+        if (shown && m_walletController->state().canSubmit()
+            && (upToDate || !failure.isEmpty() || !holdingsRead() || !m_awaited.isEmpty())) {
+            if (readHoldings() && !m_readAgain) {
+                showOutcome();
+                checkEarlier();
             }
         }
     }
@@ -373,7 +380,7 @@ void LiquidationUiBackend::read()
     m_reading = false;
     m_readTimer.start(m_readAgain ? 0
         : !failure.isEmpty()      ? readMilliseconds
-        : !upToDate && text(scanned, "scanError").isEmpty() ? 50
+        : !upToDate && text(scanned, "scanError").isEmpty() && !scanned.value(QStringLiteral("behind")).toBool() ? 50
         : !m_awaited.isEmpty() && !behindExpired()          ? qMin(AWAITED_MILLISECONDS, readMilliseconds)
                                   : readMilliseconds);
 }
@@ -386,10 +393,17 @@ bool LiquidationUiBackend::readOverview()
         = m_logos->liquidation_module.overview(nullptr, Timeout(READ_TIMEOUT_MILLISECONDS));
     if (asked != m_refreshes)
         return false;
+    const int block = view.value(QStringLiteral("block")).toInt();
+    // From a node that is behind: the numbers shown are newer. On a network that started over
+    // the scan has started over too, and nothing is behind it.
+    if (isOk(view) && block < m_overviewBlock && view.value(QStringLiteral("behind")).toBool()) {
+        const qint64 age = QDateTime::currentMSecsSinceEpoch() - readAt().toLongLong();
+        setOverviewError(age > BEHIND_MILLISECONDS ? QStringLiteral("node_behind") : QString());
+        return false;
+    }
     setOverviewError(errorOf(view));
     if (!isOk(view))
         return false;
-    const int block = view.value(QStringLiteral("block")).toInt();
     m_overviewAt = QDateTime::currentMSecsSinceEpoch();
     m_overviewBlock = block;
     if (past > 0 && block >= past) {
@@ -704,6 +718,8 @@ QVariantMap LiquidationUiBackend::submit(const QString& kind, const QVariantMap&
         const QVariantMap refusal = result.value(QStringLiteral("refusals")).toList().value(0).toMap();
         return errorResult(QStringLiteral("not_sent:") + text(refusal, "code"), text(refusal, "message"));
     }
+    if (const QString error = text(result, "error"); error == QStringLiteral("preview_changed") || error == QStringLiteral("fee_rose"))
+        return errorResult(QStringLiteral("not_sent:") + error);
     if (text(result, "error") == QStringLiteral("dry_run_failed"))
         return errorResult(QStringLiteral("dry_run_failed"), text(result, "feeErrorMessage"));
     return result;
@@ -750,7 +766,8 @@ QVariantMap LiquidationUiBackend::startAction(QVariantMap request)
     const bool worse = action != BID
         && (isLess(text(preview, gain), text(shown, gain)) || text(preview, "auctionId") != text(shown, "auctionId"));
     const QString payer = text(preview, "feePayerId");
-    if (shown.isEmpty() || worse || payer != text(shown, "feePayerId") || !preview.value(QStringLiteral("accepted")).toBool()) {
+    const QString maximumFee = text(shown.value(QStringLiteral("fee")).toMap(), "maximum");
+    if (maximumFee.isEmpty() || worse || payer != text(shown, "feePayerId") || !preview.value(QStringLiteral("accepted")).toBool()) {
         QVariantMap result = errorResult(QStringLiteral("preview_changed"));
         result[QStringLiteral("preview")] = preview;
         refresh();
@@ -763,6 +780,14 @@ QVariantMap LiquidationUiBackend::startAction(QVariantMap request)
     QVariantMap submission = question;
     submission.remove(QStringLiteral("rivalPay"));
     submission[QStringLiteral("feePayerId")] = payer;
+    // The module compares once more, right before the wallet sends it, and has it signed for no
+    // more than this fee.
+    QVariantMap agreed { { QStringLiteral("maximumFee"), maximumFee } };
+    if (action != BID) {
+        agreed[QStringLiteral("auctionId")] = text(shown, "auctionId");
+        agreed[QLatin1String(gain)] = text(shown, gain);
+    }
+    submission[QStringLiteral("agreed")] = agreed;
     // Whoever signs: each of their nonces moves when it is included.
     QVariantList signers { payer };
     if (const QString signer = action == BID ? text(question, "bidderId") : text(preview, "ownerId");

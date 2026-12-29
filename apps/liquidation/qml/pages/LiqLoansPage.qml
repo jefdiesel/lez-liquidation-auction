@@ -65,10 +65,19 @@ ColumnLayout {
         LogosNotice {
             objectName: "liqAllListed"
             Layout.fillWidth: true
-            shown: root.overview.coverage === "complete" && root.loans.length > 0
+            shown: root.overview.coverage === "complete" && root.loans.length > 0 && Number(root.overview.loansLeftOut || 0) === 0
             severity: LogosNotice.Success
             message: qsTr("The debt of the listed loans adds up to all the debt there is.")
         }
+    }
+
+    LogosNotice {
+        objectName: "liqLoansLeftOut"
+        Layout.fillWidth: true
+        shown: Number(root.overview.loansLeftOut || 0) > 0
+        severity: LogosNotice.Info
+        title: qsTr("%1 more loans aren't listed").arg(T.group(root.overview.loansLeftOut))
+        message: qsTr("The list has the ones closest to liquidation and the largest ones.")
     }
 
     LogosTextField {
@@ -154,6 +163,7 @@ ColumnLayout {
             : root.loaded && root.error !== "" ? qsTr("The network doesn't answer.")
             : root.loaded && root.overview.coverage === "debt_unlisted" ? ""
             : root.loaded && root.overview.coverage === "accounts_unread" ? qsTr("The app keeps asking for the accounts it couldn't read.")
+            : root.loaded && root.overview.coverage !== "scanning" ? qsTr("The app is still reading what the newest blocks name.")
             : qsTr("The first time, the app reads every block to find them.")
     }
 }

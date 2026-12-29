@@ -16,7 +16,8 @@
 # minutes after the start. Amounts have 17 digits, as tokens with many decimals have.
 #
 # BLOCK_SECONDS (default 15) is the time between blocks once all is set up, and
-# MAXIMUM_PRICE_AGE_MS how old the collateral's price may be.
+# MAXIMUM_PRICE_AGE_MS how old the collateral's price may be. With FAR_PORT the app reads the chain
+# through far-node.mjs on that port.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -155,10 +156,15 @@ WORK_DIR="$WORK_DIR" "$REPO_ROOT/apps/liquidation/tests/local-chain-act.sh" bloc
   done
   echo "all whale $(id_of whale)"
 } | jq -Rn '[inputs / " "] | reduce .[] as [$app, $name, $id] ({}; .[$app][$name] = $id)' >"$WORK_DIR/accounts.json"
+if [ -n "${FAR_PORT:-}" ]; then
+  setsid nohup node "$REPO_ROOT/apps/liquidation/tests/far-node.mjs" "$FAR_PORT" "$SEQUENCER_PORT" "$WORK_DIR/far.json" \
+    >"$WORK_DIR/logs/far-node.log" 2>&1 </dev/null &
+  echo $! >"$WORK_DIR/far.pid"
+fi
 cat >"$WORK_DIR/basecamp.env" <<ENV
 LIQUIDATION_PROGRAM_ID=$liquidation
 LIQUIDATION_START_BLOCK=${start_block:-1}
-LIQUIDATION_SEQUENCER_RPC_URL=http://127.0.0.1:$SEQUENCER_PORT
+LIQUIDATION_SEQUENCER_RPC_URL=http://127.0.0.1:${FAR_PORT:-$SEQUENCER_PORT}
 RISC0_DEV_MODE=1
 ENV
 echo "TOKEN_PROGRAM_ID=$token" >"$WORK_DIR/journeys.env"

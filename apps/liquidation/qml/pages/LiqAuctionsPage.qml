@@ -24,7 +24,8 @@ ColumnLayout {
     readonly property var overview: backend ? backend.overview : ({})
     readonly property bool loaded: overview.block !== undefined
     readonly property string error: backend ? T.clean(backend.overviewError) : ""
-    readonly property bool scanned: loaded && overview.coverage !== "scanning" && overview.coverage !== "accounts_unread"
+    readonly property bool scanned: loaded && ["scanning", "accounts_unread", "accounts_unchecked"].indexOf(overview.coverage) < 0
+        && T.clean(backend.scan.scanError) === ""
         && T.clean(backend.behindId) === ""
     readonly property var own: backend ? Array.from(backend.ownAccounts) : []
     readonly property var rows: {
@@ -43,6 +44,15 @@ ColumnLayout {
         text: qsTr("Auctions")
         font.pixelSize: Theme.typography.panelTitleText
         font.weight: Theme.typography.weightBold
+    }
+
+    LogosNotice {
+        objectName: "liqAuctionsLeftOut"
+        Layout.fillWidth: true
+        shown: Number(root.overview.auctionsLeftOut || 0) > 0
+        severity: LogosNotice.Info
+        title: qsTr("%1 more auctions aren't listed").arg(T.group(root.overview.auctionsLeftOut))
+        message: qsTr("The list has the newest ones and the ones with the most debt left.")
     }
 
     LogosCardGrid {

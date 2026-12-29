@@ -256,6 +256,21 @@ class App {
     const root = await this.shown("liquidationApp");
     await this.evaluate(root, `(function () { showLoan(${JSON.stringify(id)}); return true; }).call(this)`);
   }
+  // The whole list, whatever the journey before left open: the tab goes back to its last page, and
+  // the list keeps its filter.
+  async loansList() {
+    await this.click("liqLoansTab");
+    if ((await this.find("liqLoanBack")) !== null) await this.click("liqLoanBack");
+    await this.type("liqFilter", "");
+    await this.shown("liqLoanRow");
+    equal(await this.find("liqNoLoans"), null, "no loans");
+  }
+  async auctionsList() {
+    await this.click("liqAuctionsTab");
+    if ((await this.find("liqAuctionBack")) !== null) await this.click("liqAuctionBack");
+    await this.shown("liqAuctionRow");
+    equal(await this.find("liqNoAuctions"), null, "no auctions");
+  }
   async auctionPage(loan) {
     const auction = await this.until("the auction to be listed", async () =>
       (await this.state("root.auctions")).find((one) => one.positionId === loan), 120000);
@@ -377,7 +392,6 @@ const journeys = {
     await app.type("liqFilter", own);
     await app.look("10-one-loan");
     await app.click("liqLoanOpen");
-    await app.type("liqFilter", "").catch(() => {});
     await app.holds("liqLiquidateButton", "enabled", 120000);
     await app.holds("liqRewardTo", "displayText.length === 11");
     await app.look("11-liquidate");

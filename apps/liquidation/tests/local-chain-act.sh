@@ -7,6 +7,8 @@
 #     WORK_DIR=<the chain's> local-chain-act.sh freeze | unfreeze | price
 #     WORK_DIR=<the chain's> local-chain-act.sh drain <app>                 empties its pay-short
 #     WORK_DIR=<the chain's> local-chain-act.sh fund <account id> <amount>
+#     WORK_DIR=<the chain's> local-chain-act.sh flood <accounts>            names that many that don't exist
+#     WORK_DIR=<the chain's> local-chain-act.sh far <blocks> <milliseconds> how far behind and how slow far-node.mjs is
 #     WORK_DIR=<the chain's> local-chain-act.sh signal STOP|CONT            the network goes and comes back
 #     WORK_DIR=<the chain's> local-chain-act.sh block-seconds <seconds>     restarts it with this block time
 #     WORK_DIR=<the chain's> local-chain-act.sh end                         stops it for good
@@ -44,7 +46,10 @@ action="$1"
 shift
 case "$action" in
   signal) kill "-$1" "$(pid_of)" ;;
-  end) stop_sequencer ;;
+  end)
+    stop_sequencer
+    far="$(cat "$WORK_DIR/far.pid" 2>/dev/null || true)"
+    [ -z "$far" ] || ! grep -qaF "$WORK_DIR/far.json" "/proc/$far/cmdline" 2>/dev/null || kill "$far" ;;
   block-seconds)
     stop_sequencer
     jq --arg time "$1s" '.block_create_timeout = $time
@@ -87,6 +92,21 @@ case "$action" in
       record-tick --window-duration "$WINDOW_MS"
     tx "publish the price" 0 --program twap_oracle send --root "$tick" "${actors[@]}" \
       --actor "$feed@twap_oracle" -- publish-price --window-duration "$WINDOW_MS" ;;
+  flood)
+    # One transaction that names as many accounts that don't exist next to the stablecoin program.
+    # It records the price, which needs none of them.
+    FEE_PAYER="$(id_of lq-keeper)"
+    tick="$(field current_tick_account "$(example twap_oracle_pdas "$twap_oracle" "$source" key "$WINDOW_MS")")"
+    mapfile -t made_up < <(node -e '
+      const letters = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+      for (let n = 0; n < Number(process.argv[1]); ++n) {
+        let value = BigInt("0x55" + require("crypto").randomBytes(31).toString("hex")), id = "";
+        for (; value > 0n; value /= 58n) id = letters[Number(value % 58n)] + id;
+        console.log("--actor\n" + id + "@stablecoin");
+      }' "$1")
+    tx "name $1 accounts" 0 --program twap_oracle send --root "$tick" --no-auto-actors --actor "$clock" \
+      --actor "$observations@twap_oracle" "${made_up[@]}" -- record-tick --window-duration "$WINDOW_MS" ;;
+  far) echo "{\"behind\": $1, \"delay\": $2}" >"$WORK_DIR/far.json" ;;
   drain)
     keeper_id="$(id_of lq-keeper)" LEE_WALLET_HOME_DIR="$WORK_DIR/app-$1"
     # What stays, with the part of the fee that comes back, is less than any fee.
