@@ -1,9 +1,8 @@
 // The journeys of journeys.mjs where something goes wrong: outages, slow blocks, restarts, a
 // short payer, a frozen protocol and an old price.
 
-export default ({ act, run, together, sleep, equal, ensure, nonce, nextBlock, group, PART }) => {
+export default ({ act, blocks, run, together, sleep, equal, ensure, nonce, nextBlock, group, PART }) => {
   const signal = (what) => act("signal", what);
-  const slower = (seconds) => together(() => act("block-seconds", seconds));
   // The auction that stays open for these, and a small bid into it.
   async function smallBid(app, pay = PART / 10n) {
     await app.auctionPage(app.who.big);
@@ -31,6 +30,7 @@ export default ({ act, run, together, sleep, equal, ensure, nonce, nextBlock, gr
   return {
     // An auction of the `big` loan for the journeys below.
     async lot(app) {
+      await blocks(app, 15);
       await app.liquidatable(app.who.big);
       await act("liquidate", `${app.name}-big`);
       await app.auctionPage(app.who.big);
@@ -41,6 +41,7 @@ export default ({ act, run, together, sleep, equal, ensure, nonce, nextBlock, gr
     // The chosen fee payer runs out while the bid is on the screen: nothing is sent, also not
     // from another account.
     async shortPayer(app) {
+      await blocks(app, 15);
       await choosePayer(app, app.who["pay-short"]);
       const bid = await smallBid(app);
       const before = await app.holdings();
@@ -67,6 +68,7 @@ export default ({ act, run, together, sleep, equal, ensure, nonce, nextBlock, gr
 
     // The network goes away under a bid that is ready, and comes back under a press.
     async outage(app) {
+      await blocks(app, 15);
       const bid = await smallBid(app);
       const before = await app.holdings();
       await together(() => signal("STOP"));
@@ -117,8 +119,7 @@ export default ({ act, run, together, sleep, equal, ensure, nonce, nextBlock, gr
 
     // The network goes away once the bid is sent.
     async outageAfterSending(app) {
-      await slower(40);
-      await app.caughtUp();
+      await blocks(app, 40);
       const bid = await smallBid(app);
       const before = await app.holdings();
       await together(nextBlock);
@@ -139,14 +140,11 @@ export default ({ act, run, together, sleep, equal, ensure, nonce, nextBlock, gr
       equal((await app.settled(300000)).state, "done", "the bid");
       await landed(app, before, bid);
       await app.dismiss();
-      await slower(15);
-      await app.caughtUp();
     },
 
     // Basecamp ends while the bid waits for a block, and starts again.
     async restart(app) {
-      await slower(150);
-      await app.caughtUp();
+      await blocks(app, 150);
       const bid = await smallBid(app);
       const before = await app.holdings();
       await together(nextBlock);
@@ -170,15 +168,12 @@ export default ({ act, run, together, sleep, equal, ensure, nonce, nextBlock, gr
       await landed(app, before, bid);
       await app.look("66-settled-after-a-restart");
       await app.dismiss();
-      await slower(15);
-      await app.caughtUp();
     },
 
     // A block that takes seven minutes, with somebody else's bid before it: still a wait, and
     // the least the user saw holds.
     async slowBlock(app) {
-      await slower(420);
-      await app.caughtUp();
+      await blocks(app, 420);
       const bid = await smallBid(app);
       const before = await app.holdings();
       const other = act("bid", app.name, `${app.name}-big`, PART / 10n);
@@ -194,14 +189,11 @@ export default ({ act, run, together, sleep, equal, ensure, nonce, nextBlock, gr
       await other;
       app.say(`at least ${bid.least}, got ${change.collateral}`);
       await app.dismiss();
-      await slower(15);
-      await app.caughtUp();
     },
 
     // A block after the fifteen minutes the app waits before it says that it doesn't know.
     async afterTheLimit(app) {
-      await slower(1100);
-      await app.caughtUp();
+      await blocks(app, 1100);
       const bid = await smallBid(app);
       const before = await app.holdings();
       await app.click("liqBidButton");
@@ -215,14 +207,11 @@ export default ({ act, run, together, sleep, equal, ensure, nonce, nextBlock, gr
       equal((await app.settled(900000)).state, "done", "the bid");
       await landed(app, before, bid);
       await app.dismiss();
-      await slower(15);
-      await app.caughtUp();
     },
 
     // Stops waiting, is told about it before the next bid, and that one comes on top.
     async stopWaiting(app) {
-      await slower(420);
-      await app.caughtUp();
+      await blocks(app, 420);
       const bid = await smallBid(app);
       const before = await app.holdings();
       await app.click("liqBidButton");
@@ -234,12 +223,11 @@ export default ({ act, run, together, sleep, equal, ensure, nonce, nextBlock, gr
       await app.until("it to land", async () => (await app.holdings()).sent > before.sent, 600000, 3000);
       await app.gone("liqEarlierNotice", 120000);
       await landed(app, before, bid);
-      await slower(15);
-      await app.caughtUp();
     },
 
     // Nobody can liquidate while the stablecoin is frozen. Bids go on.
     async frozen(app) {
+      await blocks(app, 15);
       const loan = app.who.spare;
       await app.loanPage(loan);
       await app.holds("liqLiquidateButton", "enabled", 120000);
@@ -269,6 +257,7 @@ export default ({ act, run, together, sleep, equal, ensure, nonce, nextBlock, gr
 
     // Needs a chain with PRICE_AGE_MS: waits until the price is too old, and for a new one.
     async stalePrice(app) {
+      await blocks(app, 15);
       const loan = app.who.spare;
       await app.shown("liqBlocker", 1500000);
       await app.loanPage(loan);

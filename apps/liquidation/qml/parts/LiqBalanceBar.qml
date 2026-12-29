@@ -18,7 +18,7 @@ ColumnLayout {
 
     LiqValue {
         label: root.label
-        value: qsTr("%1 of %2").arg(T.amount(root.remaining)).arg(T.amount(root.whole))
+        value: T.amount(root.remaining)
         full: root.remaining
         strong: true
     }
@@ -35,5 +35,12 @@ ColumnLayout {
             width: Math.max(parent.height, parent.width * T.share(root.remaining, root.whole))
             color: Theme.palette.primary
         }
+    }
+    LogosText {
+        Layout.fillWidth: true
+        wrapMode: Text.WordWrap
+        color: Theme.palette.textSecondary
+        font.pixelSize: Theme.typography.secondaryText
+        text: qsTr("of %1").arg(T.breakable(T.amount(root.whole)))
     }
 }

@@ -131,7 +131,9 @@ function standing(loan) {
     var above = distance(loan)
     if (isNaN(above))
         return qsTr("No ratio to compare")
-    // At the line itself a loan can't be liquidated.
+    // At the line itself a loan can't be liquidated. Closer than the two digits show, it has no number.
+    if (above !== 0 && Math.abs(above) < 0.00005)
+        return above < 0 ? qsTr("Just below the line") : qsTr("Just above the line")
     if (above < 0)
         return qsTr("%1 below the line").arg(percentOf(-above))
     return above > 10 ? qsTr("Far above the line") : qsTr("%1 above the line").arg(percentOf(above))

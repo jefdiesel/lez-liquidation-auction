@@ -345,6 +345,7 @@ Item {
             shown("liqPay").text = "100,000"
             tryVerify(function() { return shown("liqBidButton").enabled })
             compare(shown("liqMinimum").text, "127,872")
+            compare(shown("liqPayFrom").displayText.slice(0, 6), "purseA")
             // The price moves on, the minimum doesn't.
             fake.respond = function() { return { suggestedMinimum: "129000", collateral: "129200" } }
             fake.overview = fake.view(101)
@@ -496,6 +497,8 @@ Item {
             compare(T.signed("-1234"), "−1,234")
             verify(T.isLarger("10", "9") && !T.isLarger("9", "10") && !T.isLarger("0010", "10"))
             compare(T.standing({ health: "990000000" }), "1% below the line")
+            compare(T.standing({ health: "999999000" }), "Just below the line")
+            compare(T.standing({ health: "1000001000" }), "Just above the line")
             verify(T.explain("fee_payer_short").indexOf("doesn't hold enough") > 0 && T.explain("fee_payer_short").indexOf("went up") > 0)
             compare(T.standing({ health: null }), "No ratio to compare")
             verify(T.explain("not_sent:fee_payer_short").indexOf("Nothing was sent") === 0)

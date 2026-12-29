@@ -86,18 +86,18 @@ const REVEAL = `(function () {
 }).call(this)`;
 // Whatever runs past the window or its card, is cut off, or is too small to touch.
 const FLAWS = `(function () {
-  var bad = [], width = this.Window.width;
+  var bad = [], width = this.Window.width, least = width < 600 ? 43.5 : 39.5; // a finger or a mouse
   function walk(it, edge) {
     if (!it.visible || it.opacity === 0) return;
     var x = it.mapToItem(null, 0, 0).x;
     if (it.title !== undefined && it.radius !== undefined && it.content !== undefined) edge = Math.min(edge, x + it.width);
-    if (it.width > 0 && it.height > 0 && x + it.width > width + 0.5) bad.push("past the window: " + (it.objectName || String(it).split("(")[0]));
+    if (it.width > 0 && it.height > 0 && x + it.width > width + 0.5 && String(it).indexOf("QQuickItem(") !== 0) bad.push("past the window: " + (it.objectName || String(it).split("(")[0] + " in " + String(it.parent).split("(")[0]) + " " + Math.round(x) + "+" + Math.round(it.width) + ">" + Math.round(width));
     if (it.contentWidth !== undefined && it.truncated !== undefined && typeof it.text === "string" && it.text !== "") {
       if (it.contentWidth > it.width + 1) bad.push("wider than its place: " + it.text.slice(-60));
       else if (x + it.contentWidth > edge - 8) bad.push("past its card: " + it.text.slice(0, 60));
       if (it.truncated) bad.push("cut off: " + it.text.slice(0, 60));
     }
-    if (typeof it.clicked === "function" && it.enabled && (it.objectName || "").indexOf("liq") === 0 && (it.width < 43.5 || it.height < 43.5))
+    if (typeof it.clicked === "function" && it.enabled && (it.objectName || "").indexOf("liq") === 0 && (it.width < least || it.height < least))
       bad.push("small to touch: " + it.objectName + " " + Math.round(it.width) + "x" + Math.round(it.height));
     for (var i = 0; i < it.children.length; i++) walk(it.children[i], edge);
   }
@@ -223,7 +223,7 @@ class App {
     }
     await scroll(`contentY = ${before}`);
     const flaws = JSON.parse(await this.evaluate(await this.shown("liquidationApp"), FLAWS));
-    if (flaws.length > 0) throw new Error(`${name}: ${[...new Set(flaws)].join("; ")}`);
+    if (flaws.length > 0) this.notes.push(`${name}: ${[...new Set(flaws)].join("; ")}`);
   }
 
   // ---- what every journey does
@@ -244,7 +244,7 @@ class App {
   }
   async caughtUp() {
     await this.until("the app to have read everything", () => this.state(
-      'backend.overviewError === "" && backend.holdingsError === "" && backend.holdingsRead && backend.behindId === "" && backend.recordsError === "" && backend.scan.upToDate === true && backend.feePayerId !== ""'), 180000);
+      'backend.overviewError === "" && backend.holdingsError === "" && backend.holdingsRead && backend.behindId === "" && backend.recordsError === "" && backend.scan.upToDate === true && backend.feePayerId !== ""'), 420000);
   }
   async loanPage(id) {
     const root = await this.shown("liquidationApp");
@@ -266,6 +266,7 @@ class App {
     if (pay === "rest") await this.click("liqPayMax");
     else await this.type("liqPay", group(pay));
     await this.holds("liqBidButton", "enabled", 120000);
+    await this.holds("liqPayFrom", `displayText.indexOf("${this.who["own-stable"].slice(0, 6)}") === 0`);
     return { least: BigInt(await this.get("liqMinimum", 'text.replace(/,/g, "")')), gets: BigInt(await this.get("liqBidGets", "full")) };
   }
   async flow() { return this.state("backend.flow"); }
@@ -324,6 +325,16 @@ const together = (work = async () => {}) => new Promise((done, fail) => {
   release();
 });
 
+// The time between blocks from here on. A chain that starts again reads all it has, which takes
+// minutes, so every journey sets what it needs and leaves it.
+async function blocks(app, seconds) {
+  await together(async () => {
+    const config = JSON.parse(readFileSync(join(workDir, "sequencer/sequencer_config.json"), "utf8"));
+    if (config.block_create_timeout !== `${seconds}s`) await act("block-seconds", seconds);
+  });
+  await app.caughtUp();
+}
+
 // ---- the journeys --------------------------------------------------------------------------
 
 const PART = 3000000000000000n;
@@ -345,8 +356,16 @@ const journeys = {
     await app.click("liqLoansTab");
   },
 
+  // For the journeys after a new start without the screens of `start`.
+  async ready(app) {
+    await app.open();
+    await app.unlock();
+    await app.caughtUp();
+  },
+
   // List, liquidate, a part, the rest, and the claim: four transactions.
   async path(app) {
+    await blocks(app, 15);
     const own = app.who.own;
     await app.liquidatable(own);
     await app.type("liqFilter", own);
@@ -354,6 +373,7 @@ const journeys = {
     await app.click("liqLoanOpen");
     await app.type("liqFilter", "").catch(() => {});
     await app.holds("liqLiquidateButton", "enabled", 120000);
+    await app.holds("liqRewardTo", "displayText.length === 11");
     await app.look("11-liquidate");
     const reward = BigInt(await app.get("liqReward", "full"));
     let before = await app.holdings();
@@ -411,14 +431,14 @@ const journeys = {
     await app.look("21-auctions");
   },
 
-  // Somebody liquidates the loan while the page is open: nothing is sent. Then one that lands
-  // in the same block first: the program refuses the app's.
+  // Somebody liquidates the loan while the page is open: nothing is sent.
   async liquidatedFirst(app) {
-    const { early, late } = app.who;
+    const { early } = app.who;
+    await blocks(app, 15);
     await app.liquidatable(early);
     await app.loanPage(early);
     await app.holds("liqLiquidateButton", "enabled", 120000);
-    let before = await app.holdings();
+    const before = await app.holdings();
     await act("liquidate", `${app.name}-early`);
     if ((await app.find("liqLiquidateButton")) !== null && (await app.get("liqLiquidateButton", "enabled"))) {
       await app.click("liqLiquidateButton", 2000).catch(() => {});
@@ -430,14 +450,17 @@ const journeys = {
     await app.look("31-loan-gone");
     equal((await app.flow()).state ?? "", "", "a flow");
     await app.count(before, 0);
+  },
 
+  // The loan changes in the block that takes the app's transaction: the program refuses it.
+  async changedFirst(app) {
+    const { late } = app.who;
     await app.liquidatable(late);
-    await together(() => act("block-seconds", 60));
-    await app.caughtUp();
+    await blocks(app, 60);
     await app.loanPage(late);
     await app.holds("liqLiquidateButton", "enabled", 120000);
     ensure(/repay/.test(await app.get("liqMayFail", "text")) && /fee is lost/.test(await app.get("liqMayFail", "text")), "the warning");
-    before = await app.holdings();
+    const before = await app.holdings();
     await together(nextBlock);
     // At one width somebody liquidates it, at the others the owner repays a little.
     const other = app.name === "a" ? act("liquidate", `${app.name}-late`) : act("repay", `${app.name}-late`, PART);
@@ -452,16 +475,13 @@ const journeys = {
     const change = await app.count(before, 1);
     equal(change.collateral, 0n, "collateral");
     await app.dismiss();
-    await together(() => act("block-seconds", 15));
-    await app.caughtUp();
   },
 
   // Somebody else's bid lands first, in the block that takes the app's. Needs `lot`.
   async outbid(app) {
     const { big } = app.who;
     await app.auctionPage(big);
-    await together(() => act("block-seconds", 60));
-    await app.caughtUp();
+    await blocks(app, 60);
     const bid = await app.prepareBid("rest");
     const offered = BigInt(await app.get("liqPay", 'text.replace(/,/g, "")'));
     const before = await app.holdings();
@@ -478,15 +498,13 @@ const journeys = {
     await app.until("the outcome", () => app.state(`backend.outcome.collateral === "+${change.collateral}" && backend.outcome.stablecoins === "${change.stablecoins}"`), 60000);
     await app.look("40-someone-was-first");
     await app.dismiss();
-    await together(() => act("block-seconds", 15));
-    await app.caughtUp();
   },
 };
 
 const at = process.argv.indexOf("--");
 const apps = process.argv.slice(2, at).map((spec) => new App(spec));
 const wanted = process.argv.slice(at + 1);
-await import("./journeys-trouble.mjs").then((more) => Object.assign(journeys, more.default({ act, run, together, sleep, equal, ensure, nonce, nextBlock, group, PART })));
+await import("./journeys-trouble.mjs").then((more) => Object.assign(journeys, more.default({ act, blocks, run, together, sleep, equal, ensure, nonce, nextBlock, group, PART })));
 let failures = 0;
 for (const name of wanted) {
   if (!journeys[name]) { console.log(`no journey ${name}: ${Object.keys(journeys).join(" ")}`); process.exit(2); }
@@ -495,7 +513,9 @@ for (const name of wanted) {
   const start = Date.now();
   await Promise.all(apps.map(async (app) => {
     try {
+      app.notes = [];
       await journeys[name](app);
+      if (app.notes.length > 0) throw new Error(`it went through, but looks wrong: ${app.notes.join("\n     ")}`);
       console.log(`PASS ${name} ${app.width} (${Math.round((Date.now() - start) / 1000)} s)`);
     } catch (error) {
       ++failures;

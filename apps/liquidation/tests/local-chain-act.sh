@@ -47,14 +47,16 @@ case "$action" in
   end) stop_sequencer ;;
   block-seconds)
     stop_sequencer
-    jq --arg time "$1s" '.block_create_timeout = $time' "$home/sequencer_config.json" >"$home/next.json"
+    jq --arg time "$1s" '.block_create_timeout = $time
+      | .genesis.channel_params.posting_timeout = 1200 | .genesis.channel_params.posting_timeframe = 1200' "$home/sequencer_config.json" >"$home/next.json"
     mv "$home/next.json" "$home/sequencer_config.json"
     cd "$home"
     RUST_LOG=info,risc0_zkvm=warn setsid nohup "$SEQUENCER_BIN" start "$home" \
       --rpc-listen-address "127.0.0.1:$SEQUENCER_PORT" --metrics-listen-address "127.0.0.1:$SEQUENCER_METRICS_PORT" \
       --gossip-listen-addr 127.0.0.1:0 >>"$WORK_DIR/logs/sequencer.log" 2>&1 </dev/null &
     echo $! >"$WORK_DIR/sequencer.pid"
-    for _ in $(seq 1 100); do answers && exit 0; sleep 0.3; done
+    # It goes through what it has first, which takes a minute or more.
+    for _ in $(seq 1 600); do answers && exit 0; [ -e "/proc/$(cat "$WORK_DIR/sequencer.pid")" ] || break; sleep 1; done
     echo "the sequencer didn't come back" >&2; exit 1 ;;
   liquidate)
     app="${1%%-*}" reward="${1%%-*}-rival" FEE_PAYER="$(id_of "${1%%-*}-rival-pay")"

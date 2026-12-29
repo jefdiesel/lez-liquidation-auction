@@ -28,8 +28,11 @@ LogosFormField {
     help: invalid ? "" : T.breakable(hint)
     error: invalid ? qsTr("Enter a whole number, like 1234567 or 1,234,567. There are no fractions of a unit.") : ""
 
-    RowLayout {
-        spacing: Theme.spacing.small
+    GridLayout {
+        // The button goes under the field where a long number would be cut beside it.
+        columns: root.width < 320 ? 1 : 2
+        columnSpacing: Theme.spacing.small
+        rowSpacing: Theme.spacing.small
 
         LogosTextField {
             id: field

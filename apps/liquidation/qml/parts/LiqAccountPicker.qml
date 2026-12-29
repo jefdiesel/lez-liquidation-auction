@@ -16,22 +16,30 @@ LogosFormField {
     property string fieldName: ""
     property string chosen: ""
     readonly property var rows: Array.from(holdings || [])
-    readonly property var current: {
-        for (const row of rows)
-            if (row.id === chosen) return row
-        return rows.length > 0 ? rows[0] : null
+    // By id: rows that come from C++ are new objects each time they are read.
+    readonly property int currentRow: {
+        for (let row = 0; row < rows.length; ++row)
+            if (rows[row].id === chosen) return row
+        return rows.length > 0 ? 0 : -1
     }
+    readonly property var current: currentRow >= 0 ? rows[currentRow] : null
     readonly property string accountId: current ? current.id : ""
     readonly property string balance: current ? T.clean(current.balance) : ""
 
     Layout.fillWidth: true
+    function textOf(row) { return T.shortId(row.id) + "  ·  " + T.amount(row.balance) }
+
     help: current ? T.breakable(qsTr("It holds %1.").arg(T.amount(balance))) : ""
 
     LogosComboBox {
         objectName: root.fieldName
         Layout.fillWidth: true
-        model: root.rows.map(function(row) { return T.shortId(row.id) + "  ·  " + T.amount(row.balance) })
-        currentIndex: root.current ? root.rows.indexOf(root.current) : -1
+        model: root.rows.map(root.textOf)
+        currentIndex: root.currentRow
+        // A new model puts the box back to its first row by itself.
+        onModelChanged: currentIndex = Qt.binding(function() { return root.currentRow })
+        // The balance is under it, where a long one has room.
+        displayText: root.current ? T.shortId(root.current.id) : ""
         enabled: root.rows.length > 0
         placeholderText: qsTr("No account")
         Accessible.name: root.label
