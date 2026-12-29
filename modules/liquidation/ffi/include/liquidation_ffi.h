@@ -10,6 +10,19 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+/**
+ * How many accounts to ask a chain for in one call when there are many: few enough to look at the
+ * clock in between.
+ */
+#define ACCOUNTS_PER_ROUND (ACCOUNTS_PER_REQUEST * REQUESTS_AT_ONCE)
+
+/**
+ * An account that looks empty, or without debt, is believed this many blocks after the last one
+ * that named it. The last block's number and the account can be from two nodes, and the second
+ * one can be behind the first.
+ */
+#define SURE_AFTER 10
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus

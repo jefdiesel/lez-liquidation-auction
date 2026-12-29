@@ -11,7 +11,7 @@
 #include <stdlib.h>
 
 /**
- * A preview must still hold fifteen minutes after its snapshot: a transaction can wait
+ * A preview must still hold fifteen minutes from the [`present`]: a transaction can wait
  * that long for its block. Networks have paused for about ten.
  */
 #define DEFAULT_ALLOWANCE_MILLISECONDS 900000
