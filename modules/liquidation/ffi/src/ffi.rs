@@ -3,12 +3,13 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
 };
 
+use sequencer_reads::{NoncesRequest, ReceiptRequest};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
 use crate::{
-    BidRequest, ClaimRequest, DeploymentRequest, LiquidateRequest, LiquidationResult,
-    OverviewRequest, SyncRequest,
+    BidRequest, ClaimRequest, DeploymentRequest, HoldingsRequest, LiquidateRequest,
+    LiquidationResult, OverviewRequest, SyncRequest,
 };
 
 /// `{"ok":true,"value":…}` or `{"ok":false,"error":"code"}`.
@@ -99,6 +100,36 @@ pub unsafe extern "C" fn liquidation_preview_bid(request_json: *const c_char) ->
 pub unsafe extern "C" fn liquidation_preview_claim(request_json: *const c_char) -> *mut c_char {
     // SAFETY: Forwarded from this function's caller contract.
     unsafe { call::<ClaimRequest>(request_json, crate::preview_claim) }
+}
+
+#[unsafe(no_mangle)]
+/// Reads what became of a transaction: pending, applied or reverted.
+///
+/// # Safety
+/// `request_json` must be null or point to a live NUL-terminated byte string.
+pub unsafe extern "C" fn liquidation_receipt(request_json: *const c_char) -> *mut c_char {
+    // SAFETY: Forwarded from this function's caller contract.
+    unsafe { call::<ReceiptRequest>(request_json, crate::receipt) }
+}
+
+#[unsafe(no_mangle)]
+/// Reads the nonces of accounts and the chain's height.
+///
+/// # Safety
+/// `request_json` must be null or point to a live NUL-terminated byte string.
+pub unsafe extern "C" fn liquidation_nonces(request_json: *const c_char) -> *mut c_char {
+    // SAFETY: Forwarded from this function's caller contract.
+    unsafe { call::<NoncesRequest>(request_json, crate::nonces) }
+}
+
+#[unsafe(no_mangle)]
+/// Reads which accounts hold the deployment's two tokens.
+///
+/// # Safety
+/// `request_json` must be null or point to a live NUL-terminated byte string.
+pub unsafe extern "C" fn liquidation_holdings(request_json: *const c_char) -> *mut c_char {
+    // SAFETY: Forwarded from this function's caller contract.
+    unsafe { call::<HoldingsRequest>(request_json, crate::holdings) }
 }
 
 #[unsafe(no_mangle)]

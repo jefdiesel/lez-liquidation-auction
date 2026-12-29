@@ -146,6 +146,16 @@ LogosMap LiquidationModuleImpl::settings(bool with_program) {
     return request;
 }
 
+LogosMap LiquidationModuleImpl::programInfo() {
+    return guarded([&]() -> LogosMap {
+        const auto program = setting(PROGRAM_ID_ENV);
+        if (program.empty()) throw Failure("config_missing");
+        const auto hex = normalizeAccountId(program);
+        if (hex.empty()) throw Failure("invalid_account_id");
+        return publicOk({{"programIdHex", hex}});
+    });
+}
+
 LogosMap LiquidationModuleImpl::deployment() {
     return guarded([&] { return publicOk(callFfi(liquidation_deployment, settings(true))); });
 }
@@ -292,6 +302,45 @@ LogosMap LiquidationModuleImpl::submit(Operation operation, const LogosMap& requ
         }
         checked["transactionId"] = hash;
         return publicOk(std::move(checked));
+    });
+}
+
+LogosMap LiquidationModuleImpl::transactionStatus(const LogosMap& request) {
+    return guarded([&] {
+        json input = settings(false);
+        input["id"] = jsonString(request, "transactionId");
+        return publicOk(callFfi(liquidation_receipt, input));
+    });
+}
+
+LogosMap LiquidationModuleImpl::accountNonces(const LogosMap& request) {
+    return guarded([&]() -> LogosMap {
+        const auto ids = request.is_object() ? request.find("accountIds") : request.end();
+        if (!request.is_object() || ids == request.end() || !ids->is_array()) throw Failure("bad_request");
+        json input = settings(false);
+        std::vector<std::pair<std::string, std::string>> asked;
+        input["ids"] = json::array();
+        for (const auto& id : *ids) {
+            const auto name = id.is_string() ? id.get<std::string>() : std::string();
+            const auto hex = normalizeAccountId(name);
+            if (hex.empty()) throw Failure("invalid_account_id");
+            asked.emplace_back(name, hex);
+            input["ids"].push_back(hex);
+        }
+        const json read = callFfi(liquidation_nonces, input);
+        json nonces = json::object();
+        for (const auto& [name, hex] : asked) nonces[name] = read.at("nonces").at(hex);
+        return publicOk({{"nonces", std::move(nonces)}, {"block", read.at("block")}});
+    });
+}
+
+LogosMap LiquidationModuleImpl::tokenHoldings(const LogosMap& request) {
+    return guarded([&]() -> LogosMap {
+        const auto ids = request.is_object() ? request.find("accountIds") : request.end();
+        if (!request.is_object() || ids == request.end() || !ids->is_array()) throw Failure("bad_request");
+        json input = settings(true);
+        input["ids"] = *ids;
+        return publicOk(callFfi(liquidation_holdings, input));
     });
 }
 

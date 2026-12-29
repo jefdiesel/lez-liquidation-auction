@@ -14,7 +14,8 @@ Set these on the module host.
 | --- | --- |
 | `LIQUIDATION_PROGRAM_ID` | Required. The address of the deployed liquidation program, in base58 or hex. The stablecoin, both tokens and the price feed come from its house, which never changes. |
 | `LIQUIDATION_START_BLOCK` | The block to start reading at: the one the stablecoin was deployed in, or an earlier one. Default 1, which reads the whole chain. |
-| `LIQUIDATION_SEQUENCER_RPC_URL` | The sequencer's endpoint. Default: the one the wallet is configured with. Required when the wallet runs its own sequencer. It must be the network the wallet is on. Basic Auth credentials go in the URL; the wallet's own are not read. |
+| `LIQUIDATION_SEQUENCER_RPC_URL` | The sequencer's endpoint. Default: the one the wallet is configured with. Required when the wallet runs its own sequencer. It must be the network the wallet is on. Basic Auth credentials go in the URL. The wallet's own are read only for receipts and nonces, and only when its configuration names the same URL. |
+| `LIQUIDATION_WALLET_CONFIG` | The path of the wallet's configuration, when it is not in the wallet's usual place. |
 | `LIQUIDATION_DEBUG` | Any value prints unexpected adapter errors. |
 
 For the deployment on Logos's public testnet: program `6yBK3JRxATvSmQfEqoiniEa1zPvEeLfTGX4cYZ9rRN6s`, start block `33392`.
@@ -46,19 +47,23 @@ The endpoint is trusted: it could leave out blocks, accounts or the engine's sta
 
 ## Methods
 
-Every reply has `status` and `error`: `ok` and an empty string, or `error` and a stable code. Token amounts, prices and times in milliseconds are decimal strings; blocks are numbers. Prices, ratios and discounts have 27 decimals. A price is collateral per stablecoin. Ids are base58, each with a hex companion such as `auctionIdHex`. Requests take either form.
+Every reply has `status` and `error`: `ok` and an empty string, or `error` and a stable code. Token amounts, prices and times in milliseconds are decimal strings; blocks are numbers. Prices, ratios and discounts have 27 decimals. `startingPrice` is collateral per stablecoin; an auction's `price` and `openingPrice` are stablecoins per collateral, to read. Ids are base58, each with a hex companion such as `auctionIdHex`. Requests take either form.
 
 | Method | Result |
 | --- | --- |
+| `programInfo()` | `programIdHex`: the configured liquidation program, without asking the network. |
 | `deployment()` | `block`, `chainTime` and `deployment`: the addresses, the auction's settings, the liquidation and borrowing ratios, the feed's price with its `timestamp` and `expiresAt`, and `blockers`: why no position can be liquidated now. |
 | `sync({seconds?})` | Reads blocks for about that long (default 8 s) and returns `scannedTo`, `lastBlock`, `upToDate` and `scanError`. Call it until `upToDate`, then every so often. |
 | `overview()` | `block`, `chainTime`, `coverage`, `totalDebt`, `unlistedDebt`, `positionsWithoutDebt`, `deployment`, `loans` and `auctions`, all from one block. |
-| `previewLiquidate({positionId, rewardToId, feePayerId?})` | `collateralSeized`, `reward`, `collateralForSale`, `debtToCover`, `startingPrice`, `nonce` and the `auctionId` it would open. |
+| `previewLiquidate({positionId, rewardToId, feePayerId?})` | `collateralSeized`, `reward`, `collateralForSale`, `debtToCover`, `startingPrice`, `nonce` and the `auctionId` it would open. For a block up to `laterMilliseconds` later: `debtToCoverAtMost`, and `laterRefusals`, what could refuse it by then although nothing does now. Both hold if a stability fee or redemption price that has stopped starts again meanwhile. |
 | `previewBid({auctionId, bidderId, pay, collateralToId, minimumCollateral?, changeToId?, rivalPay?, feePayerId?})` | `paid`, `collateral`, `change`, `minimumCollateral`, `suggestedMinimum`, `auction`, and `afterRival`: the same bid after someone else's of `rivalPay`. |
 | `previewClaim({auctionId, toId, feePayerId?})` | `collateral` and the `ownerId` that signs. |
+| `transactionStatus({transactionId})` | `transactionStatus`: `pending`, `applied` or `reverted`, and `feePaid`. Pending is also the answer for a transaction the sequencer does not know. |
+| `accountNonces({accountIds})` | `nonces` by the ids they were asked for, and the chain's `block`. A transaction is good for one nonce of each signer, so these tell when it can't be waiting any more. |
+| `tokenHoldings({accountIds})` | `collateral` and `stablecoins`: which of the accounts hold these tokens, with `id` and `balance`, the largest first. If one account can't be read the whole call fails, so an account that is left out holds neither. |
 | `liquidate`, `placeBid`, `claimCollateral` | The same requests, with `feePayerId`, sent. The reply is the preview it was sent with, and `transactionId`. `placeBid` needs `minimumCollateral`. |
 
-A loan has `collateral`, `debt`, `collateralizationRatio`, `estimatedReward`, `liquidatable` and `health`: how far its ratio is above the line, where 1000000000 is exactly at the line and less can be liquidated. Loans are sorted by it, riskiest first. `health` is null when there is no valid price or ratio to compare with. `liquidatable` includes `blockers`, so it is false while the price is stale.
+A loan has `collateral`, `debt`, `collateralizationRatio`, `estimatedReward`, `liquidatable` and `health`: how far its ratio is above the line, where 1000000000 is exactly at the line and less can be liquidated. Loans are sorted by it, riskiest first. `health` is null when the engine takes no liquidations from this program. `liquidatable` is about the loan alone: check `blockers` as well, which stop every liquidation, for example a stale price or a frozen engine.
 
 An auction has `status` (`open`, `claimable`, `finished`), `collateralLeft`, `debtLeft`, `discount`, `price`, `openingPrice`, `discountPerMillisecond`, `maximumDiscount`, `millisecondsToMaximumDiscount`, `costOfRest` and its totals. An app can move the discount between two reads with `discountPerMillisecond`. The chain uses the time of its last block, not the wall clock.
 
@@ -85,9 +90,9 @@ If another bid lands first, there is less left. The bid then buys what is left a
 
 The wallet must hold the fee payer and whoever signs: the bidder's holding for a bid, the position's owner for a claim. A liquidation needs only the payer. The deployed programs run in the wallet first, and a refused transaction is not sent: the reply has `error: "refused"` and the reasons.
 
-`transactionId` means the wallet handed the transaction over, not that it is on the chain. `submission_unknown` means the transaction may or may not be on its way: no answer came from the wallet, or an error that can come after the sequencer took it. Check the auction before sending again. `wallet_submission_failed` is only for errors that come before it is sent, and `reason` has the wallet's words. A payer that is short when it is submitted is `refused` with `fee_payer_short`, by the module or by the sequencer; the sequencer also says so when the fee price rose since the preview. A payer whose balance can't be read is `fee_payer_unread`, and nothing is sent.
+`transactionId` means the wallet handed the transaction over, not that it is on the chain. `submission_unknown` means the transaction may or may not be on its way: no answer came from the wallet, or an error that can come after the sequencer took it. Ask `accountNonces` and `transactionStatus` before sending again. `wallet_submission_failed` means that it was not sent, and `reason` has the wallet's words. A payer that is short when it is submitted is `refused` with `fee_payer_short`, by the module or by the sequencer; the sequencer also says so when the fee price rose since the preview. A payer whose balance can't be read is `fee_payer_unread`, and nothing is sent.
 
-Other errors: `config_missing`, `invalid_start_block`, `sequencer_unknown`, `sequencer_not_configured`, `invalid_sequencer_url`, `sequencer_unreachable`, `sequencer_bad_reply`, `response_too_big`, `block_unavailable`, `start_block_ahead_of_chain`, `chain_moved_while_reading` (try again), `not_scanned_yet`, `not_initialized`, `auction_not_found`, `too_many_auctions`, `invalid_house_data`, `invalid_engine_data`, `invalid_clock`, `invalid_account_id`, `invalid_amount`, `bad_request`, `invalid_fee_payer`, `fee_payer_unread`, `minimum_missing`, `account_not_in_wallet`, `wallet_unavailable`, `dry_run_failed` and `backend_error`.
+Other errors: `config_missing`, `invalid_start_block`, `sequencer_unknown`, `sequencer_not_configured`, `invalid_sequencer_url`, `sequencer_unreachable`, `sequencer_bad_reply`, `response_too_big`, `block_unavailable`, `start_block_ahead_of_chain`, `chain_moved_while_reading` (try again), `not_scanned_yet`, `not_initialized`, `auction_not_found`, `too_many_auctions`, `invalid_house_data`, `invalid_engine_data`, `invalid_clock`, `invalid_account_id`, `invalid_transaction_id`, `invalid_amount`, `bad_request`, `invalid_fee_payer`, `fee_payer_unread`, `minimum_missing`, `account_not_in_wallet`, `wallet_unavailable`, `dry_run_failed` and `backend_error`.
 
 ## Where the arithmetic comes from
 

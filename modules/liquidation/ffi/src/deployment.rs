@@ -11,7 +11,11 @@ use liquidation_core::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use stablecoin_core::{
-    math::{compute_current_accumulated_rate, compute_current_redemption_price_wide},
+    bound_redemption_price,
+    controller::RATE_DELTA_CLAMP,
+    math::{
+        compute_current_accumulated_rate, compute_current_redemption_price_wide, FIXED_POINT_ONE,
+    },
     Engine, LiquidationConfig, StablecoinState,
 };
 use token_core::{TokenHolding, TokenState};
@@ -22,6 +26,9 @@ use crate::{
     ids::{parse_id, with_ids},
     LiquidationError, LiquidationResult,
 };
+
+/// How long after the last block a preview's bounds hold. Blocks can take ten minutes and more.
+pub(crate) const LATER_MILLISECONDS: u64 = 60 * 60 * 1_000;
 
 /// Accounts read while no block was added, so that amounts of different accounts add up.
 pub(crate) struct Snapshot {
@@ -153,6 +160,31 @@ impl Deployment {
         )
     }
 
+    /// The highest accumulator a block within [`LATER_MILLISECONDS`] can find. The fee stops seven
+    /// days after the last accrual and starts again as soon as anyone accrues, so it is projected
+    /// from an accrual now.
+    pub fn highest_accumulator(&self) -> u128 {
+        compute_current_accumulated_rate(
+            self.accumulator(),
+            self.engine.parameters.stability_fee_per_millisecond,
+            self.now,
+            self.now.saturating_add(LATER_MILLISECONDS),
+        )
+    }
+
+    /// The lowest redemption price a block within [`LATER_MILLISECONDS`] can find. It stops like
+    /// the fee, and anyone's update sets it moving at a new rate, which the controller keeps within
+    /// [`RATE_DELTA_CLAMP`] of one.
+    pub fn lowest_redemption_price(&self) -> alloy_primitives::U512 {
+        let slowest = FIXED_POINT_ONE.saturating_sub(RATE_DELTA_CLAMP.unsigned_abs());
+        compute_current_redemption_price_wide(
+            bound_redemption_price(self.redemption_price()),
+            slowest.min(self.engine.redemption.redemption_rate_per_millisecond),
+            self.now,
+            self.now.saturating_add(LATER_MILLISECONDS),
+        )
+    }
+
     pub fn redemption_price(&self) -> alloy_primitives::U512 {
         compute_current_redemption_price_wide(
             self.engine.redemption.redemption_price_at_last_update,
@@ -193,6 +225,18 @@ impl Deployment {
             "price_out_of_range",
             "the feed's price is zero or out of range",
         ))
+    }
+
+    /// Whether a price that is usable now is too old at the end of [`LATER_MILLISECONDS`], unless
+    /// the feed is updated.
+    pub fn price_expires_soon(&self) -> bool {
+        self.starting_price().is_ok()
+            && self.quote.as_ref().is_some_and(|quote| {
+                self.now
+                    .saturating_add(LATER_MILLISECONDS)
+                    .saturating_sub(quote.timestamp)
+                    > self.house.maximum_price_age_milliseconds
+            })
     }
 
     /// The liquidation ratio, when the engine takes liquidations from this house.

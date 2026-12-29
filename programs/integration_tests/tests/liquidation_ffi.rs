@@ -33,8 +33,8 @@ use lee_core::{
 };
 use liquidation_core::Message as LiquidationMessage;
 use liquidation_ffi::{
-    advance, bid, chain::Chain, claim, ids::parse_id, liquidate, read_overview, Bid, Cursor,
-    LiquidationResult,
+    advance, bid, chain::Chain, claim, ids::parse_id, liquidate, read_holdings, read_overview, Bid,
+    Cursor, LiquidationResult,
 };
 use liquidation_harness::{
     auction, auction_id, configure, deploy_liquidation, house, keeper_id, liquidation_id,
@@ -43,6 +43,7 @@ use liquidation_harness::{
 };
 use program_revert::{INSUFFICIENT_BALANCE, INVALID_INPUT};
 use serde_json::Value;
+use stablecoin_core::StablecoinState;
 use twap_oracle_core::{OraclePrice, OracleState};
 
 /// The world as the sequencer would show it, with one block for each entry of `declared`.
@@ -673,4 +674,173 @@ fn every_reason_a_bid_is_refused_for_is_the_chains() {
         Err("auction_not_found")
     );
     assert_ne!(id, keeper_id());
+}
+
+const THIRTY_DAYS: u64 = 5 * SIX_DAYS;
+
+fn later_codes(preview: &Value) -> Vec<&str> {
+    preview["laterRefusals"]
+        .as_array()
+        .expect("later refusals")
+        .iter()
+        .map(|refusal| refusal["code"].as_str().expect("a code"))
+        .collect()
+}
+
+/// Puts `state` where the stablecoin program keeps it, with the rest of the account as it was.
+fn set_stablecoin_state(world: &mut World, id: AccountId, state: &StablecoinState) {
+    let program = stablecoin(world, id).program_account_id;
+    let account = world
+        .state
+        .get_account_by_id(id)
+        .with_actor_state(program, state.encode().into());
+    world.state = std::mem::take(&mut world.state).with_public_accounts([(id, account)]);
+}
+
+/// Nobody accrued for a month, so the fee has stopped. While a liquidation waits, anyone's accrual
+/// starts it again: the debt it then finds is more than the preview's, but not more than its bound.
+#[test]
+fn a_stopped_fee_that_starts_again_stays_within_the_previews_bound() {
+    let (mut world, user, ..) = scene();
+    tick(&mut world.state, T0 + THIRTY_DAYS);
+    fresh_price(&mut world);
+    let preview = preview_liquidate(&world, user.id(), keeper_id());
+    assert_eq!(preview["accepted"], true, "{preview}");
+    let (shown_debt, at_most) = (
+        amount(&preview["debtToCover"]),
+        amount(&preview["debtToCoverAtMost"]),
+    );
+    let start = world.state.clone();
+    for accrued in [false, true] {
+        world.state = start.clone();
+        if accrued {
+            accrue(&mut world).expect("anyone may accrue");
+        }
+        wait(&mut world, 3_599);
+        fresh_price(&mut world);
+        send_plan(&mut world, &preview, &[]).expect("it is still under the line");
+        let debt = auction(&world, liquidation_id(), user.id(), 0)
+            .expect("the auction is open")
+            .debt_to_cover;
+        assert_eq!(debt > shown_debt, accrued, "{debt} after {shown_debt}");
+        assert!(debt <= at_most, "{debt} above {at_most}");
+    }
+}
+
+/// The redemption price has stopped as well. An update that sets it falling can lift a loan that is
+/// just under the line back over it: the preview says so, and only for such a loan.
+#[test]
+fn a_loan_that_a_moving_redemption_price_can_save_is_marked() {
+    let (mut world, user, ..) = scene();
+    tick(&mut world.state, T0 + THIRTY_DAYS);
+    fresh_price(&mut world);
+    let far = preview_liquidate(&world, user.id(), keeper_id());
+    assert_eq!(far["accepted"], true, "{far}");
+    // The test's prices are good for ten seconds.
+    assert_eq!(later_codes(&far), ["price_stale"]);
+
+    // A hundred-thousandth under the line.
+    let health =
+        amount(&overview(&world, &[&[stablecoin(&world, user.id())]])["loans"][0]["health"]);
+    let mut near = position(&world, user.id()).expect("it is there");
+    near.collateral_amount = near.collateral_amount * 999_990_000 / health;
+    set_stablecoin_state(&mut world, user.id(), &StablecoinState::Position(near));
+    let preview = preview_liquidate(&world, user.id(), keeper_id());
+    assert_eq!(preview["accepted"], true, "{preview}");
+    assert_eq!(later_codes(&preview), ["position_healthy", "price_stale"]);
+
+    // A stablecoin above its redemption price makes the controller lower that one.
+    let Some(StablecoinState::LiquidatableEngine(mut state)) =
+        stablecoin_state(&world, engine_id(&world))
+    else {
+        panic!("the engine takes liquidations");
+    };
+    state.engine.parameters.controller_proportional_gain =
+        i128::try_from(stablecoin_core::FIXED_POINT_ONE).expect("it fits");
+    let engine = engine_id(&world);
+    set_stablecoin_state(
+        &mut world,
+        engine,
+        &StablecoinState::LiquidatableEngine(state),
+    );
+    update_redemption_rate(&mut world).expect("anyone may update it");
+    wait(&mut world, 3_000);
+    fresh_price(&mut world);
+    let result = send_plan(&mut world, &preview, &[]);
+    assert_refused(
+        &result,
+        INVALID_INPUT,
+        "Position is not undercollateralized",
+    );
+}
+
+/// What a bid pays and gets depends on its auction alone: a fee that starts again, a new redemption
+/// price, a stale feed or a frozen engine change nothing while it waits.
+#[test]
+fn a_waiting_bid_keeps_its_minimum_whatever_the_engine_does() {
+    let (mut world, user, _, bidder) = open_auction();
+    let time = now(&world) + THIRTY_DAYS;
+    tick(&mut world.state, time);
+    let mut ours = offer(&user, &bidder, 60_000_000);
+    let first = preview_bid(&world, &ours);
+    ours.minimum_collateral = Some(amount(&first["suggestedMinimum"]));
+    let agreed = preview_bid(&world, &ours);
+    fresh_price(&mut world);
+    accrue(&mut world).expect("anyone may accrue");
+    update_redemption_rate(&mut world).expect("anyone may update it");
+    freeze(&mut world);
+    wait(&mut world, 3_600);
+    send_plan(&mut world, &agreed, &[&bidder.stable]).expect("the bid settles");
+    assert_eq!(
+        holding_balance(&world, ours.collateral_to),
+        amount(&agreed["collateral"])
+    );
+}
+
+#[test]
+fn holdings_are_found_by_token_and_a_failed_read_is_not_an_empty_one() {
+    struct Silent<'a>(Shown<'a>);
+    impl Chain for Silent<'_> {
+        fn last_block(&self) -> LiquidationResult<u64> {
+            self.0.last_block()
+        }
+        fn blocks(&self, first: u64, last: u64) -> LiquidationResult<Vec<Vec<u8>>> {
+            self.0.blocks(first, last)
+        }
+        fn accounts(&self, ids: &[AccountId]) -> LiquidationResult<Vec<Account>> {
+            if ids.len() == 1 {
+                self.0.accounts(ids)
+            } else {
+                Err(liquidation_ffi::LiquidationError("sequencer_unreachable"))
+            }
+        }
+    }
+    let (world, user, _, bidder) = scene();
+    let ids = [
+        account(&bidder.collateral),
+        user.id(),
+        user.stable_id(),
+        account(&bidder.stable),
+    ];
+    let read = read_holdings(&shown(&world), liquidation_id(), &ids).expect("it reads");
+    let named = |key: &str| -> Vec<String> {
+        read[key]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|row| row["id"].as_str().expect("an id").to_owned())
+            .collect()
+    };
+    // The largest first.
+    assert_eq!(
+        named("stablecoins"),
+        [ids[3].to_string(), ids[2].to_string()]
+    );
+    assert_eq!(named("collateral"), [ids[0].to_string()]);
+    assert_eq!(amount(&read["stablecoins"][0]["balance"]), FUNDS);
+    let failed = read_holdings(&Silent(shown(&world)), liquidation_id(), &ids);
+    assert_eq!(
+        failed.map_err(|error| error.0),
+        Err("sequencer_unreachable")
+    );
 }

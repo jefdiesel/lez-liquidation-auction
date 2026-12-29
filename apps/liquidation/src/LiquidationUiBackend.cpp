@@ -1,0 +1,787 @@
+#include "LiquidationUiBackend.h"
+
+#include <QDateTime>
+#include <QDir>
+#include <QFileInfo>
+#include <QPointer>
+#include <QScopedValueRollback>
+#include <QSettings>
+
+#include <algorithm>
+
+#include "LiqNotes.h"
+#include "LogosWalletProvider.h"
+#include "NonceOrder.h"
+#include "OperationFlow.h"
+#include "OperationRecords.h"
+#include "WalletController.h"
+#include "logos_sdk.h"
+
+namespace {
+
+const QString APPLICATION = QStringLiteral("LiquidationUI");
+// The module reads blocks for about this long, and answers nothing else meanwhile.
+constexpr int SCAN_SECONDS = 2;
+// While blocks are left to read, how often the list is brought up to date.
+constexpr int LIST_MILLISECONDS = 8000;
+constexpr int RECORDS_MILLISECONDS = 2000;
+// How many reads may miss a settled transaction before the app stops waiting for one that has it.
+constexpr int AWAITED_TRIES = 10;
+constexpr int AWAITED_MILLISECONDS = 2000;
+constexpr int READ_TIMEOUT_MILLISECONDS = 120000;
+// Longer than the module can take for one submission: the reads, one run of the programs, and
+// the wallet's own run before it sends.
+constexpr int SUBMIT_TIMEOUT_MILLISECONDS = 320000;
+
+const QString BID = QStringLiteral("bid");
+const QString LIQUIDATE = QStringLiteral("liquidate");
+const QString CLAIM = QStringLiteral("claim");
+
+QString text(const QVariantMap& map, const char* key)
+{
+    return map.value(QLatin1String(key)).toString();
+}
+
+bool isOk(const QVariantMap& result)
+{
+    return text(result, "status") == QStringLiteral("ok");
+}
+
+QVariantMap errorResult(const QString& error, const QString& reason = {})
+{
+    return { { QStringLiteral("status"), QStringLiteral("error") },
+             { QStringLiteral("error"), error }, { QStringLiteral("reason"), reason } };
+}
+
+// The module's code, or this one's when the call itself failed or came back empty.
+QString errorOf(const QVariantMap& result)
+{
+    const QString error = text(result, "error");
+    return isOk(result) ? QString() : error.isEmpty() ? QStringLiteral("backend_error") : error;
+}
+
+// "+5", "-5" or "0": how a token balance changed. Amounts are below 2^128, and balances that
+// weren't both read give nothing.
+QString difference(const QString& before, const QString& after)
+{
+    const auto parse = [](const QString& digits, unsigned __int128& value) {
+        value = 0;
+        if (digits.isEmpty() || digits.size() > 39)
+            return false;
+        for (const QChar digit : digits) {
+            if (digit < QLatin1Char('0') || digit > QLatin1Char('9'))
+                return false;
+            value = value * 10 + unsigned(digit.unicode() - '0');
+        }
+        return true;
+    };
+    unsigned __int128 a = 0, b = 0;
+    if (!parse(before, a) || !parse(after, b))
+        return {};
+    unsigned __int128 change = a > b ? a - b : b - a;
+    if (change == 0)
+        return QStringLiteral("0");
+    QString shown;
+    for (; change != 0; change /= 10)
+        shown.prepend(QChar(ushort('0' + int(change % 10))));
+    return shown.prepend(QLatin1Char(a > b ? '-' : '+'));
+}
+
+// Whether the first amount is the smaller one.
+bool isLess(const QString& a, const QString& b) { return isLarger(b, a); }
+
+QString balanceIn(const QVariantList& holdings, const QString& id)
+{
+    for (const QVariant& holding : holdings)
+        if (text(holding.toMap(), "id") == id)
+            return text(holding.toMap(), "balance");
+    return {};
+}
+
+// What the module takes for each action. It refuses a request with anything else in it.
+QVariantMap moduleRequest(const QVariantMap& request)
+{
+    static const QHash<QString, QStringList> fields {
+        { LIQUIDATE, { QStringLiteral("positionId"), QStringLiteral("rewardToId") } },
+        { BID, { QStringLiteral("auctionId"), QStringLiteral("bidderId"), QStringLiteral("pay"),
+                 QStringLiteral("minimumCollateral"), QStringLiteral("collateralToId"),
+                 QStringLiteral("rivalPay") } },
+        { CLAIM, { QStringLiteral("auctionId"), QStringLiteral("toId") } },
+    };
+    QVariantMap taken;
+    for (const QString& field : fields.value(text(request, "action")))
+        if (const QString value = request.value(field).toString(); !value.isEmpty())
+            taken[field] = value;
+    return taken;
+}
+
+} // namespace
+
+LiquidationUiBackend::LiquidationUiBackend(QObject* parent)
+    : LiquidationUiBackendSimpleSource(parent)
+{
+}
+
+LiquidationUiBackend::~LiquidationUiBackend() = default;
+
+void LiquidationUiBackend::onContextReady()
+{
+    m_logos = &modules();
+    const QString settings = QSettings(QStringLiteral("Logos"), APPLICATION).fileName();
+    // Not in the settings: QSettings quietly drops what it can't read.
+    m_notes = std::make_unique<LiqNotes>(
+        QFileInfo(settings).absoluteDir().filePath(APPLICATION + QStringLiteral(".transactions")));
+    setRecordsFile(QDir::toNativeSeparators(m_notes->file()));
+
+    m_wallet = std::make_unique<LogosWalletProvider>(m_logos);
+    m_walletController = std::make_unique<WalletController>(*m_wallet, APPLICATION);
+    connect(m_walletController.get(), &WalletController::stateChanged,
+            this, &LiquidationUiBackend::syncWalletState);
+    m_flow = std::make_unique<OperationFlow>(OperationFlow::Calls {
+        [this](const QVariantMap& context) { return signerNonces(context); },
+        [this](const QVariantMap& context, const QVariantMap& record) { return m_notes->save(context, record); },
+        [this](const QString& kind, QVariantMap& context) { return submit(kind, context); },
+        [this](const QString& id) {
+            return m_logos->liquidation_module.transactionStatus({ { QStringLiteral("transactionId"), id } });
+        } });
+    m_flow->setParent(this);
+    connect(m_flow.get(), &OperationFlow::changed, this, &LiquidationUiBackend::showFlow);
+    connect(m_flow.get(), &OperationFlow::settled, this,
+            [this](const QString& ownerId, const QVariantMap& nonces) {
+        // Included or replaced, the transaction moved its signers' nonces past these.
+        if (!nonces.isEmpty()) {
+            m_awaited = nonces;
+            m_awaitedTries = 0;
+            m_settledContext = m_context;
+            setBehindId(ownerId);
+            setBehindExpired(false);
+        }
+        m_walletController->refresh();
+        refresh();
+    });
+
+    m_readTimer.setParent(this);
+    m_readTimer.setObjectName(QStringLiteral("read"));
+    m_readTimer.setSingleShot(true);
+    connect(&m_readTimer, &QTimer::timeout, this, &LiquidationUiBackend::read);
+    m_recordsTimer.setParent(this);
+    m_recordsTimer.setObjectName(QStringLiteral("records"));
+    m_recordsTimer.setInterval(RECORDS_MILLISECONDS);
+    m_recordsTimer.setSingleShot(true);
+    connect(&m_recordsTimer, &QTimer::timeout, this, &LiquidationUiBackend::readRecords);
+
+    syncWalletState();
+    m_walletController->start();
+    m_readTimer.start(0);
+}
+
+WalletAccountModel* LiquidationUiBackend::accountModel() const
+{
+    return m_walletController->accountModel();
+}
+
+QString LiquidationUiBackend::createAccountPublic() { return m_walletController->createAccount(true); }
+QString LiquidationUiBackend::createAccountPrivate() { return m_walletController->createAccount(false); }
+void LiquidationUiBackend::refreshAccounts() { m_walletController->refresh(); }
+void LiquidationUiBackend::refreshBalances() { m_walletController->refresh(); }
+bool LiquidationUiBackend::setFeePayer(QString accountId) { return m_walletController->setFeePayer(accountId); }
+
+QString LiquidationUiBackend::getBalance(QString accountIdHex, bool isPublic)
+{
+    return m_walletController->balance(accountIdHex, isPublic);
+}
+
+QString LiquidationUiBackend::createNewDefault(QString password)
+{
+    const QPointer<LiquidationUiBackend> guard(this);
+    const QString mnemonic = m_walletController->createDefaultWallet(password);
+    if (!guard)
+        return {};
+    syncWalletState();
+    return mnemonic;
+}
+
+QString LiquidationUiBackend::createNew(QString configPath, QString storagePath, QString password)
+{
+    const QPointer<LiquidationUiBackend> guard(this);
+    const QString mnemonic = m_walletController->createWallet(configPath, storagePath, password);
+    if (!guard)
+        return {};
+    syncWalletState();
+    return mnemonic;
+}
+
+bool LiquidationUiBackend::openExisting()
+{
+    const bool opened = m_walletController->open();
+    syncWalletState();
+    return opened;
+}
+
+bool LiquidationUiBackend::openExistingWithPassword(QString password)
+{
+    const bool opened = m_walletController->open(password, true);
+    syncWalletState();
+    return opened;
+}
+
+void LiquidationUiBackend::cancelSync()
+{
+    m_walletController->cancelSync();
+    syncWalletState();
+}
+
+void LiquidationUiBackend::disconnectWallet()
+{
+    m_walletController->disconnect();
+    syncWalletState();
+}
+
+bool LiquidationUiBackend::isOpen() const
+{
+    return m_flow->isRunning() || m_flow->isUnknown();
+}
+
+void LiquidationUiBackend::syncWalletState()
+{
+    const WalletUiState& state = m_walletController->state();
+    setIsWalletOpen(state.isWalletOpen);
+    setWalletExists(state.walletExists);
+    setConfigPath(state.configPath);
+    setStoragePath(state.storagePath);
+    setWalletHome(state.walletHome);
+    setLastSyncedBlock(state.lastSyncedBlock);
+    setCurrentBlockHeight(state.currentBlockHeight);
+    setSequencerAddr(state.sequencerAddress);
+    setSequencerReachable(state.sequencerReachable);
+    setFeePayerId(state.feePayerId);
+    setSyncError(state.syncError);
+    setSyncStatus(state.syncStatus);
+    setInitialSync(state.initialSync);
+    setSyncProgressKnown(state.syncProgressKnown);
+    setSyncCurrentBlock(state.syncCurrentBlock);
+    setSyncTargetBlock(state.syncTargetBlock);
+    setSyncRemainingBlocks(state.syncRemainingBlocks);
+
+    const bool ready = state.canSubmit();
+    // A transaction on its way belongs to the wallet that sent it.
+    const QString wallet = ready ? state.storagePath : QString();
+    if (wallet != m_flowWallet) {
+        m_flowWallet = wallet;
+        m_context.clear();
+        m_flow->suspend();
+        forgetAwaited();
+        setOutcome({});
+        m_settledContext.clear();
+        m_recordKey.clear();
+        m_recordsTimer.stop();
+        setRecordsError({});
+        setEarlierTransactions({});
+        if (ready)
+            QTimer::singleShot(0, this, &LiquidationUiBackend::readRecords);
+    }
+    if (ready)
+        QTimer::singleShot(0, this, &LiquidationUiBackend::readOwnAccounts);
+    if (ready == m_wasReady && state.sessionRevision == m_shownSession)
+        return;
+    m_wasReady = ready;
+    m_shownSession = state.sessionRevision;
+    // The loans and auctions are the network's, not the wallet's: only these go.
+    setCollateralHoldings({});
+    setStablecoinHoldings({});
+    setHoldingsRead(false);
+    setHoldingsError({});
+    if (!ready)
+        setOwnAccounts({});
+    refresh();
+}
+
+void LiquidationUiBackend::readOwnAccounts()
+{
+    if (!m_walletController->state().canSubmit())
+        return;
+    QStringList own;
+    const WalletAccountModel* accounts = accountModel();
+    for (int row = 0; row < accounts->rowCount(); ++row) {
+        const QModelIndex account = accounts->index(row);
+        if (!accounts->data(account, WalletAccountModel::IsPublicRole).toBool())
+            continue;
+        const QString id = accounts->data(account, WalletAccountModel::AddressRole).toString();
+        QString& name = m_names[id];
+        if (name.isEmpty())
+            name = id.size() == 64 ? m_logos->lez_core.account_id_to_base58(id) : id;
+        if (!name.isEmpty())
+            own << name;
+    }
+    setOwnAccounts(own);
+}
+
+void LiquidationUiBackend::refresh()
+{
+    // An answer to a question from before this one is dropped when it comes.
+    ++m_refreshes;
+    m_overviewAt = 0;
+    if (m_reading)
+        m_readAgain = true;
+    else
+        m_readTimer.start(0);
+}
+
+void LiquidationUiBackend::read()
+{
+    if (m_reading) {
+        m_readAgain = true;
+        return;
+    }
+    // Reads through the wallet's connection wait until it is there.
+    if (!m_walletController->state().readyForReads()) {
+        m_readTimer.start(500);
+        return;
+    }
+    m_reading = true;
+    m_readAgain = false;
+    const Timeout timeout(READ_TIMEOUT_MILLISECONDS);
+    const QVariantMap scanned
+        = m_logos->liquidation_module.sync({ { QStringLiteral("seconds"), SCAN_SECONDS } }, nullptr, timeout);
+    const QString failure = errorOf(scanned);
+    const bool upToDate = scanned.value(QStringLiteral("upToDate")).toBool();
+    bool shown = false;
+    if (!failure.isEmpty()) {
+        // Keep the last good numbers; the error says that they may be old.
+        setOverviewError(failure);
+    } else {
+        setScan(scanned);
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        const qint64 passed = now - m_overviewAt;
+        if (upToDate || m_overviewAt == 0 || passed < 0 || passed > LIST_MILLISECONDS) {
+            shown = readOverview();
+            // Not before the wallet's own snapshot is there, or its first answer is empty.
+            if (shown && m_walletController->state().canSubmit() && (upToDate || !holdingsRead() || !m_awaited.isEmpty())) {
+                if (readHoldings() && !m_readAgain) {
+                    showOutcome();
+                    checkEarlier();
+                }
+            }
+        }
+    }
+    if (isBalanceUnread())
+        m_walletController->refresh();
+    // Whether the user may stop waiting depends on the time alone.
+    if (m_flow->isUnknown())
+        showFlow();
+    m_reading = false;
+    m_readTimer.start(m_readAgain ? 0
+        : !failure.isEmpty()      ? readMilliseconds
+        : !upToDate && text(scanned, "scanError").isEmpty() ? 50
+        : !m_awaited.isEmpty() && !behindExpired()          ? qMin(AWAITED_MILLISECONDS, readMilliseconds)
+                                  : readMilliseconds);
+}
+
+bool LiquidationUiBackend::readOverview()
+{
+    const quint64 asked = m_refreshes;
+    const int past = heightPastAwaited();
+    const QVariantMap view
+        = m_logos->liquidation_module.overview(nullptr, Timeout(READ_TIMEOUT_MILLISECONDS));
+    if (asked != m_refreshes)
+        return false;
+    setOverviewError(errorOf(view));
+    if (!isOk(view))
+        return false;
+    const int block = view.value(QStringLiteral("block")).toInt();
+    m_overviewAt = QDateTime::currentMSecsSinceEpoch();
+    m_overviewBlock = block;
+    if (past > 0 && block >= past) {
+        forgetAwaited();
+    } else if (past != 0 && ++m_awaitedTries > AWAITED_TRIES) {
+        setBehindExpired(true);
+    }
+    setReadAt(QString::number(m_overviewAt));
+    setOverview(view);
+    return true;
+}
+
+int LiquidationUiBackend::heightPastAwaited()
+{
+    if (m_awaited.isEmpty())
+        return 0;
+    const QVariantMap now = m_logos->liquidation_module.accountNonces(
+        { { QStringLiteral("accountIds"), QVariantList(m_awaited.keyBegin(), m_awaited.keyEnd()) } });
+    if (!isOk(now))
+        return -1;
+    const QVariantMap nonces = now.value(QStringLiteral("nonces")).toMap();
+    for (auto signer = m_awaited.cbegin(); signer != m_awaited.cend(); ++signer)
+        if (isBehind(signer.value().toString(), nonces.value(signer.key()).toString()))
+            return -1;
+    return now.value(QStringLiteral("block")).toInt();
+}
+
+void LiquidationUiBackend::forgetAwaited()
+{
+    m_awaited.clear();
+    m_awaitedTries = 0;
+    setBehindId({});
+    setBehindExpired(false);
+}
+
+void LiquidationUiBackend::showOutcome()
+{
+    if (m_settledContext.isEmpty() || !m_awaited.isEmpty() || !holdingsError().isEmpty())
+        return;
+    const QVariantMap before = m_settledContext.value(QStringLiteral("balances")).toMap();
+    QVariantMap changes { { QStringLiteral("ownerId"), text(m_settledContext, "ownerId") } };
+    for (auto account = before.cbegin(); account != before.cend(); ++account) {
+        const QVariantMap held = account.value().toMap();
+        const bool pays = text(held, "token") == QStringLiteral("stablecoins");
+        const QString change = difference(text(held, "balance"),
+            balanceIn(pays ? stablecoinHoldings() : collateralHoldings(), account.key()));
+        if (!change.isEmpty())
+            changes[pays ? QStringLiteral("stablecoins") : QStringLiteral("collateral")] = change;
+    }
+    m_settledContext.clear();
+    setOutcome(changes);
+}
+
+bool LiquidationUiBackend::readHoldings()
+{
+    QVariantList ids;
+    const WalletAccountModel* accounts = accountModel();
+    for (int row = 0; row < accounts->rowCount(); ++row) {
+        const QModelIndex account = accounts->index(row);
+        if (accounts->data(account, WalletAccountModel::IsPublicRole).toBool())
+            ids << accounts->data(account, WalletAccountModel::AddressRole).toString();
+    }
+    // All of them or an error: an account that isn't in the answer holds neither token.
+    const quint64 asked = m_refreshes;
+    const QVariantMap held = m_logos->liquidation_module.tokenHoldings(
+        { { QStringLiteral("accountIds"), ids } }, nullptr, Timeout(READ_TIMEOUT_MILLISECONDS));
+    // The wallet may have been closed, or a transaction settled meanwhile.
+    if (asked != m_refreshes || !m_walletController->state().canSubmit())
+        return false;
+    if (!isOk(held)) {
+        setHoldingsError(errorOf(held));
+        return false;
+    }
+    // From before what the page shows: the next read has it.
+    if (held.value(QStringLiteral("block")).toInt() < m_overviewBlock)
+        return false;
+    setCollateralHoldings(held.value(QStringLiteral("collateral")).toList());
+    setStablecoinHoldings(held.value(QStringLiteral("stablecoins")).toList());
+    setHoldingsRead(true);
+    setHoldingsError({});
+    return true;
+}
+
+QString LiquidationUiBackend::recordKey() const
+{
+    if (m_flowWallet.isEmpty())
+        return {};
+    return LiqNotes::key(m_flowWallet, text(m_logos->liquidation_module.programInfo(), "programIdHex"),
+                                 m_walletController->state().sequencerAddress);
+}
+
+bool LiquidationUiBackend::readRecords()
+{
+    const QString wallet = m_flowWallet;
+    if (wallet.isEmpty())
+        return false;
+    const QString key = recordKey();
+    // The module's answer lets other calls in.
+    if (wallet != m_flowWallet)
+        return false;
+    QVariantMap records;
+    const QString problem = m_notes->read(key, records);
+    m_recordKey = problem.isEmpty() ? key : QString();
+    setRecordsError(problem);
+    if (!problem.isEmpty()) {
+        m_recordsTimer.start();
+        return false;
+    }
+    const QVariantMap open = records.value(OperationRecords::OPEN).toMap();
+    if (!open.isEmpty() && !isOpen()) {
+        m_context = open.value(QStringLiteral("context")).toMap();
+        m_flow->restore(open);
+    }
+    showEarlier(records);
+    return true;
+}
+
+void LiquidationUiBackend::setRecordsAside()
+{
+    if (recordsError() != QStringLiteral("records_damaged"))
+        return;
+    setAsideError(m_notes->setAside());
+    readRecords();
+}
+
+QVariantMap LiquidationUiBackend::signerNonces(const QVariantMap& context)
+{
+    // The module reads the height after the nonces, so it is never below their state.
+    return m_logos->liquidation_module.accountNonces(
+        { { QStringLiteral("accountIds"), context.value(QStringLiteral("signerIds")) } });
+}
+
+void LiquidationUiBackend::showFlow()
+{
+    QVariantMap flow = m_flow->value();
+    if (!flow.isEmpty()) {
+        if (text(flow, "error") == QStringLiteral("not_recorded"))
+            flow[QStringLiteral("reason")] = recordsFile();
+        flow[QStringLiteral("auctionId")] = text(m_context, "auctionId");
+        flow[QStringLiteral("request")] = m_context.value(QStringLiteral("request"));
+    }
+    setFlow(flow);
+}
+
+void LiquidationUiBackend::showEarlier(const QVariantMap& records)
+{
+    QVariantList shown;
+    for (const QVariant& entry : records.value(OperationRecords::GIVEN_UP).toList()) {
+        const QVariantMap record = entry.toMap();
+        shown << QVariantMap { { QStringLiteral("kind"), text(record, "kind") },
+                               { QStringLiteral("ownerId"), text(record, "ownerId") },
+                               { QStringLiteral("transactionId"), text(record, "transactionId") },
+                               { QStringLiteral("mayBeIncluded"), OperationFlow::mayBeIncluded(record) } };
+    }
+    setEarlierTransactions(shown);
+}
+
+bool LiquidationUiBackend::checkEarlier()
+{
+    const QString key = m_recordKey;
+    const QString givenUp = OperationRecords::GIVEN_UP;
+    QVariantMap records;
+    if (key.isEmpty() || !m_notes->read(key, records).isEmpty())
+        return false;
+    const QVariantList entries = records.value(givenUp).toList();
+    // By record: true if it can't be waiting any more, or the record completed.
+    QVariantMap checked;
+    for (const QVariant& entry : entries) {
+        QVariantMap record = entry.toMap();
+        // A receipt says it at once. The nonces were read after it was sent, perhaps after
+        // it was included, and then don't move for it any more.
+        if (const QString id = text(record, "transactionId"); !id.isEmpty()) {
+            const QString outcome = text(m_logos->liquidation_module.transactionStatus(
+                { { QStringLiteral("transactionId"), id } }), "transactionStatus");
+            if (outcome == QStringLiteral("applied") || outcome == QStringLiteral("reverted")) {
+                checked[OperationRecords::id(record)] = true;
+                continue;
+            }
+        }
+        const QVariantMap now = signerNonces(record.value(QStringLiteral("context")).toMap());
+        if (!isOk(now))
+            return false;
+        const bool past = OperationFlow::isPast(record, now.value(QStringLiteral("nonces")).toMap());
+        checked[OperationRecords::id(record)] = past ? QVariant(true) : QVariant(record);
+    }
+    const bool saved = entries.isEmpty() || m_notes->change(key, [&](QVariantMap& current) {
+        QVariantList kept;
+        for (const QVariant& entry : current.value(givenUp).toList()) {
+            const QVariant found = checked.value(OperationRecords::id(entry.toMap()), entry);
+            if (found.typeId() != QMetaType::Bool)
+                kept << found;
+        }
+        if (kept.isEmpty())
+            current.remove(givenUp);
+        else
+            current[givenUp] = kept;
+        records = current;
+    }).isEmpty();
+    if (saved && key == m_recordKey)
+        showEarlier(records);
+    return saved;
+}
+
+void LiquidationUiBackend::stopWaiting()
+{
+    const QVariantMap record = m_flow->stopWaiting();
+    if (record.isEmpty())
+        return;
+    const QString key = text(record.value(QStringLiteral("context")).toMap(), "recordKey");
+    m_notes->change(key, [&](QVariantMap& records) { OperationRecords::giveUp(records, record); });
+    // Takes it up again if it couldn't be written down.
+    readRecords();
+    refresh();
+}
+
+QString LiquidationUiBackend::submitBlocker() const
+{
+    const WalletUiState& state = m_walletController->state();
+    if (!state.canSubmit())
+        return QStringLiteral("wallet_unavailable");
+    if (!state.feePayerId.isEmpty())
+        return chosenPayerProblem();
+    return isBalanceUnread() ? QStringLiteral("fee_payer_unread") : QStringLiteral("fee_payer_required");
+}
+
+QString LiquidationUiBackend::chosenPayerProblem() const
+{
+    // While the chosen account's balance is unread or too small, the wallet names the best-funded
+    // one instead. Paying from an account the user didn't choose is not this app's decision.
+    const QString chosen
+        = QSettings(QStringLiteral("Logos"), APPLICATION).value(QStringLiteral("feePayer")).toString();
+    const WalletAccountModel* accounts = accountModel();
+    for (int row = 0; !chosen.isEmpty() && row < accounts->rowCount(); ++row) {
+        const QModelIndex account = accounts->index(row);
+        if (accounts->data(account, WalletAccountModel::AddressRole).toString().toLower() != chosen)
+            continue;
+        if (accounts->data(account, WalletAccountModel::BalanceRole).toString().isEmpty())
+            return QStringLiteral("fee_payer_unread");
+        return m_walletController->state().feePayerId.toLower() == chosen ? QString() : QStringLiteral("fee_payer_short");
+    }
+    return {};
+}
+
+bool LiquidationUiBackend::isBalanceUnread() const
+{
+    // The wallet keeps a failed read as an empty balance; an account without any has "0".
+    if (!m_walletController->state().canSubmit())
+        return false;
+    const WalletAccountModel* accounts = accountModel();
+    for (int row = 0; row < accounts->rowCount(); ++row) {
+        const QModelIndex account = accounts->index(row);
+        if (accounts->data(account, WalletAccountModel::IsPublicRole).toBool()
+            && accounts->data(account, WalletAccountModel::BalanceRole).toString().isEmpty())
+            return true;
+    }
+    return false;
+}
+
+QVariantMap LiquidationUiBackend::previewAction(QVariantMap request)
+{
+    const QString action = text(request, "action");
+    QVariantMap question = moduleRequest(request);
+    if (question.isEmpty())
+        return errorResult(QStringLiteral("bad_request"));
+    const bool test = request.value(QStringLiteral("test")).toBool();
+    QString blocker;
+    if (test) {
+        blocker = isOpen() ? QStringLiteral("operation_running") : submitBlocker();
+        if (blocker.isEmpty())
+            question[QStringLiteral("feePayerId")] = m_walletController->state().feePayerId;
+    }
+    auto& module = m_logos->liquidation_module;
+    const Timeout timeout(test ? SUBMIT_TIMEOUT_MILLISECONDS : READ_TIMEOUT_MILLISECONDS);
+    QVariantMap result = action == LIQUIDATE ? module.previewLiquidate(question, nullptr, timeout)
+        : action == BID                      ? module.previewBid(question, nullptr, timeout)
+                                             : module.previewClaim(question, nullptr, timeout);
+    if (!isOk(result))
+        return errorResult(errorOf(result));
+    if (!blocker.isEmpty())
+        result[QStringLiteral("feeError")] = blocker;
+    // Whose fee the user agrees to.
+    result[QStringLiteral("feePayerId")] = m_walletController->state().feePayerId;
+    return result;
+}
+
+QVariantMap LiquidationUiBackend::submit(const QString& kind, const QVariantMap& context)
+{
+    const QVariantMap request = context.value(QStringLiteral("request")).toMap();
+    auto& module = m_logos->liquidation_module;
+    const Timeout timeout(SUBMIT_TIMEOUT_MILLISECONDS);
+    logos::CallError error;
+    const QVariantMap result = kind == LIQUIDATE ? module.liquidate(request, &error, timeout)
+        : kind == BID                            ? module.placeBid(request, &error, timeout)
+                                                 : module.claimCollateral(request, &error, timeout);
+    // The call can fail after the transaction was accepted, and nothing here can tell.
+    if (!error.ok())
+        return errorResult(QStringLiteral("submission_unknown"), QString::fromStdString(error.message));
+    if (text(result, "error") == QStringLiteral("refused")) {
+        // The programs or the sequencer refused it before it was sent: name the rule.
+        const QVariantMap refusal = result.value(QStringLiteral("refusals")).toList().value(0).toMap();
+        return errorResult(QStringLiteral("not_sent:") + text(refusal, "code"), text(refusal, "message"));
+    }
+    if (text(result, "error") == QStringLiteral("dry_run_failed"))
+        return errorResult(QStringLiteral("dry_run_failed"), text(result, "feeErrorMessage"));
+    return result;
+}
+
+QVariantMap LiquidationUiBackend::startAction(QVariantMap request)
+{
+    // The checks take time and let other calls in: one click at a time.
+    if (m_starting)
+        return errorResult(QStringLiteral("operation_running"));
+    const QScopedValueRollback<bool> starting(m_starting, true);
+    if (const QString blocker = submitBlocker(); !blocker.isEmpty())
+        return errorResult(blocker);
+    if (m_flow->isRunning())
+        return errorResult(QStringLiteral("operation_running"));
+    if (m_flow->isUnknown())
+        return errorResult(QStringLiteral("operation_unresolved"));
+    const QString action = text(request, "action");
+    const QVariantMap question = moduleRequest(request);
+    const QString subject = text(question, action == LIQUIDATE ? "positionId" : "auctionId");
+    // The user decides the worst rate of a bid. One without it is never sent.
+    if (subject.isEmpty() || (action == BID && text(question, "minimumCollateral").isEmpty()))
+        return errorResult(QStringLiteral("bad_request"));
+    // Again now: another copy of the app may have sent something since.
+    if (!readRecords())
+        return errorResult(recordsError().isEmpty() ? QStringLiteral("wallet_unavailable") : recordsError());
+    if (isOpen())
+        return errorResult(QStringLiteral("operation_unresolved"));
+    if (!checkEarlier())
+        return errorResult(QStringLiteral("account_read_failed"));
+    const int waiting = int(earlierTransactions().size());
+    const int told = request.value(QStringLiteral("earlier")).toInt();
+    if (waiting != told)
+        return errorResult(waiting > told ? QStringLiteral("earlier_waiting") : QStringLiteral("earlier_transaction"));
+
+    // The user agreed to what the preview showed. Ask again now: somebody else may have been
+    // first. A bid's own minimum holds whatever changes; the others have none, so they must
+    // still give what was shown.
+    const QVariantMap preview = previewAction(request);
+    if (!isOk(preview))
+        return preview;
+    const QVariantMap shown = request.value(QStringLiteral("shown")).toMap();
+    const char* gain = action == LIQUIDATE ? "reward" : "collateral";
+    const bool worse = action != BID
+        && (isLess(text(preview, gain), text(shown, gain)) || text(preview, "auctionId") != text(shown, "auctionId"));
+    const QString payer = text(preview, "feePayerId");
+    if (shown.isEmpty() || worse || payer != text(shown, "feePayerId") || !preview.value(QStringLiteral("accepted")).toBool()) {
+        QVariantMap result = errorResult(QStringLiteral("preview_changed"));
+        result[QStringLiteral("preview")] = preview;
+        refresh();
+        return result;
+    }
+
+    // The reads above took time. The payer may be unread by now.
+    if (const QString blocker = submitBlocker(); !blocker.isEmpty())
+        return errorResult(blocker);
+    QVariantMap submission = question;
+    submission.remove(QStringLiteral("rivalPay"));
+    submission[QStringLiteral("feePayerId")] = payer;
+    // Whoever signs: each of their nonces moves when it is included.
+    QVariantList signers { payer };
+    if (const QString signer = action == BID ? text(question, "bidderId") : text(preview, "ownerId");
+        !signer.isEmpty() && !signers.contains(signer))
+        signers << signer;
+    QVariantMap balances;
+    const auto note = [&](const QString& id, const char* token, const QVariantList& holdings) {
+        if (const QString balance = balanceIn(holdings, id); !balance.isEmpty())
+            balances[id] = QVariantMap { { QStringLiteral("token"), QLatin1String(token) },
+                                         { QStringLiteral("balance"), balance } };
+    };
+    note(text(question, "bidderId"), "stablecoins", stablecoinHoldings());
+    note(text(question, action == LIQUIDATE ? "rewardToId" : action == BID ? "collateralToId" : "toId"),
+         "collateral", collateralHoldings());
+    // The reads above let other calls in.
+    if (isOpen() || m_recordKey.isEmpty())
+        return errorResult(QStringLiteral("operation_running"));
+    m_context = { { QStringLiteral("request"), submission },
+                  { QStringLiteral("ownerId"), subject },
+                  { QStringLiteral("auctionId"), text(preview, "auctionId") },
+                  { QStringLiteral("signerIds"), signers },
+                  { QStringLiteral("balances"), balances },
+                  { QStringLiteral("recordKey"), m_recordKey } };
+    setOutcome({});
+    m_settledContext.clear();
+    m_flow->start(action, subject, { action }, m_context);
+    return { { QStringLiteral("status"), QStringLiteral("ok") }, { QStringLiteral("error"), QString() } };
+}
+
+void LiquidationUiBackend::dismissFlow()
+{
+    m_flow->clear();
+    if (!isOpen())
+        setOutcome({});
+}

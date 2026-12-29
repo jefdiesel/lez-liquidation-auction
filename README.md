@@ -13,9 +13,10 @@ What was added:
 - `programs/integration_tests/tests`: `stablecoin_auction.rs`, `stablecoin_liquidation.rs` and `private_borrow.rs`.
 - `e2e/suites/liquidation.sh` and `liquidation-private.sh`: a whole auction through `spel` on a local sequencer.
 - `scripts/configure-liquidation.sh`: checks both programs before they are tied together for good.
-- `modules/liquidation`: a Logos core module that finds the risky loans and the auctions, previews a liquidation, a bid and a claim, and sends them through the wallet. [Its README](modules/liquidation/README.md) says how it finds them and what it can't see. The app on top of it is [planned](docs/liquidation/app-screens.md).
+- `modules/liquidation`: a Logos core module that finds the risky loans and the auctions, previews a liquidation, a bid and a claim, and sends them through the wallet. [Its README](modules/liquidation/README.md) says how it finds them and what it can't see.
+- `apps/liquidation`: a Basecamp app on top of it to find loans, liquidate, bid and claim. [Its README](apps/liquidation/README.md) says what it promises, and [app-screens.md](docs/liquidation/app-screens.md) has the plan behind it.
 
-Not built: surplus and debt auctions, an app, a command line tool and a bot.
+Not built: surplus and debt auctions, private bids, a command line tool and a bot.
 
 AI agents wrote most of the added code, and a separate AI agent reviewed it.
 

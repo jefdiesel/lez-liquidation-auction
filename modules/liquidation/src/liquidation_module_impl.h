@@ -15,6 +15,9 @@ public:
     LiquidationModuleImpl() = default;
     ~LiquidationModuleImpl() = default;
 
+    /// The configured liquidation program, without asking the network.
+    LogosMap programInfo();
+
     /// Read the deployment's addresses, settings and what stops liquidations now.
     LogosMap deployment();
 
@@ -41,6 +44,16 @@ public:
 
     /// Claim the rest of an ended auction, signed by the owner of the liquidated position.
     LogosMap claimCollateral(const LogosMap& request);
+
+    /// What became of a sent transaction: pending, applied or reverted.
+    LogosMap transactionStatus(const LogosMap& request);
+
+    /// The nonces of accounts, by the id they were asked for, and the chain's height.
+    LogosMap accountNonces(const LogosMap& request);
+
+    /// Which of the accounts hold the collateral and the stablecoin. An account that can't be
+    /// read is an error, never a missing one.
+    LogosMap tokenHoldings(const LogosMap& request);
 
 private:
     using Operation = char* (*)(const char*);

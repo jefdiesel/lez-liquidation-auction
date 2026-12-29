@@ -14,6 +14,7 @@ pub mod ids;
 mod overview;
 mod plan;
 mod preview;
+mod reads;
 mod scan;
 
 use std::fmt;
@@ -24,6 +25,7 @@ pub use preview::{
     bid, claim, liquidate, preview_bid, preview_claim, preview_liquidate, Bid, BidRequest,
     ClaimRequest, LiquidateRequest,
 };
+pub use reads::{holdings, nonces, read_holdings, receipt, HoldingsRequest};
 pub use scan::{advance, sync, Cursor, SyncRequest};
 use serde_json::Value;
 

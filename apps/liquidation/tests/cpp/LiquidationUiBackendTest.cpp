@@ -1,0 +1,454 @@
+#include "LiquidationUiBackend.h"
+
+#include "LogosWalletProvider.h"
+#include "OperationFlow.h"
+#include "WalletController.h"
+#include "logos_sdk.h"
+
+#include <QFile>
+#include <QSettings>
+#include <QTemporaryDir>
+#include <QtTest>
+
+#include <memory>
+
+// The real backend, wallet controller and notes on a small fake chain. Every case is about
+// money: what is sent, how often, and what the user is told about it.
+extern bool walletBalancesUnread;
+extern QString walletUnreadAccount;
+extern QString walletPoorAccount;
+
+namespace {
+
+QString text(const QVariantMap& map, const char* key) { return map.value(QLatin1String(key)).toString(); }
+
+struct App {
+    explicit App(LogosModules& modules)
+    {
+        backend = std::make_unique<LiquidationUiBackend>();
+        backend->readMilliseconds = 30;
+        backend->setModules(&modules);
+        backend->onContextReady();
+        // Shorter waits than the user's.
+        auto* flow = backend->findChild<OperationFlow*>();
+        flow->pollMilliseconds = 10;
+        flow->patienceMilliseconds = 300;
+    }
+    void ready() { QTRY_VERIFY(backend->holdingsRead()); }
+    QString state() const { return text(backend->flow(), "state"); }
+    QString error() const { return text(backend->flow(), "error"); }
+    QVariantMap bid(int pay, int minimum) const
+    {
+        return { { QStringLiteral("action"), QStringLiteral("bid") }, { QStringLiteral("auctionId"), QStringLiteral("lot") },
+                 { QStringLiteral("bidderId"), QStringLiteral("purse") }, { QStringLiteral("collateralToId"), QStringLiteral("chest") },
+                 { QStringLiteral("pay"), QString::number(pay) }, { QStringLiteral("minimumCollateral"), QString::number(minimum) } };
+    }
+    static QVariantMap liquidation()
+    {
+        return { { QStringLiteral("action"), QStringLiteral("liquidate") }, { QStringLiteral("positionId"), QStringLiteral("debtor") },
+                 { QStringLiteral("rewardToId"), QStringLiteral("chest") } };
+    }
+    static QVariantMap claim()
+    {
+        return { { QStringLiteral("action"), QStringLiteral("claim") }, { QStringLiteral("auctionId"), QStringLiteral("lot") },
+                 { QStringLiteral("toId"), QStringLiteral("chest") } };
+    }
+    // What the page sends when the user presses the button under a preview.
+    QVariantMap agreed(QVariantMap request)
+    {
+        request[QStringLiteral("earlier")] = int(backend->earlierTransactions().size());
+        request[QStringLiteral("shown")] = backend->previewAction(request);
+        return request;
+    }
+    QVariantMap press(const QVariantMap& request) { return backend->startAction(agreed(request)); }
+
+    std::unique_ptr<LiquidationUiBackend> backend;
+};
+
+} // namespace
+
+class LiquidationUiBackendTest : public QObject {
+    Q_OBJECT
+
+private slots:
+    void init()
+    {
+        folder = std::make_unique<QTemporaryDir>();
+        QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, folder->path());
+        qputenv("XDG_CONFIG_HOME", folder->path().toUtf8());
+        walletBalancesUnread = false;
+        walletUnreadAccount.clear();
+        walletPoorAccount.clear();
+    }
+
+    void aBidIsSentOnceWithTheMinimumTheUserSaw()
+    {
+        LogosModules modules;
+        App app(modules);
+        app.ready();
+        QCOMPARE(text(app.press(app.bid(50, 49)), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(app.state(), QStringLiteral("done"));
+        QCOMPARE(modules.chain.accepted.size(), 1);
+        const QVariantMap sent = modules.chain.accepted.first().request;
+        QCOMPARE(text(sent, "minimumCollateral"), QStringLiteral("49"));
+        QCOMPARE(text(sent, "feePayerId"), QStringLiteral("payer"));
+        QCOMPARE(sent.size(), 6);
+        QTRY_COMPARE(text(app.backend->outcome(), "stablecoins"), QStringLiteral("-50"));
+        QCOMPARE(text(app.backend->outcome(), "collateral"), QStringLiteral("+50"));
+        QCOMPARE(app.backend->behindId(), QString());
+    }
+
+    void aBidWithoutAMinimumIsNeverSent()
+    {
+        LogosModules modules;
+        App app(modules);
+        app.ready();
+        QVariantMap request = app.agreed(app.bid(50, 49));
+        request.remove(QStringLiteral("minimumCollateral"));
+        QCOMPARE(text(app.backend->startAction(request), "error"), QStringLiteral("bad_request"));
+        QCOMPARE(modules.chain.accepted.size(), 0);
+    }
+
+    void someoneElsesBidShrinksThisOne()
+    {
+        LogosModules modules;
+        App app(modules);
+        app.ready();
+        modules.chain.includeAtOnce = false;
+        QCOMPARE(text(app.press(app.bid(80, 80)), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(modules.chain.pending.size(), 1);
+        modules.chain.lotDebt -= 30;
+        modules.chain.lotCollateral -= 30;
+        modules.chain.includePending();
+        QTRY_COMPARE(app.state(), QStringLiteral("done"));
+        QTRY_COMPARE(text(app.backend->outcome(), "stablecoins"), QStringLiteral("-50"));
+        QCOMPARE(modules.chain.accepted.size(), 1);
+    }
+
+    void someoneElsesBidThatEndsTheAuctionCostsTheFeeOnly()
+    {
+        LogosModules modules;
+        App app(modules);
+        app.ready();
+        modules.chain.includeAtOnce = false;
+        QCOMPARE(text(app.press(app.bid(80, 80)), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(modules.chain.pending.size(), 1);
+        modules.chain.lotDebt = 0;
+        modules.chain.includePending();
+        QTRY_COMPARE(app.state(), QStringLiteral("failed"));
+        QCOMPARE(app.error(), QStringLiteral("transaction_reverted"));
+        QCOMPARE(modules.chain.stablecoins, 1000);
+        QCOMPARE(modules.chain.accepted.size(), 1);
+    }
+
+    void aLoanSomeoneElseLiquidatedIsNotTriedAgain()
+    {
+        LogosModules modules;
+        App app(modules);
+        app.ready();
+        // Between the preview and the click.
+        const QVariantMap request = app.agreed(App::liquidation());
+        modules.chain.loanDebt = 0;
+        QVariantMap answer = app.backend->startAction(request);
+        QCOMPARE(text(answer, "error"), QStringLiteral("preview_changed"));
+        QVERIFY(!answer.value(QStringLiteral("preview")).toMap().value(QStringLiteral("accepted")).toBool());
+        QCOMPARE(modules.chain.accepted.size(), 0);
+        // The same account borrowed again: another loan than the one that was shown.
+        modules.chain.loanDebt = 100;
+        modules.chain.liquidations = 1;
+        QCOMPARE(text(app.backend->startAction(request), "error"), QStringLiteral("preview_changed"));
+        // And one that would now pay a smaller reward.
+        modules.chain.liquidations = 0;
+        modules.chain.loanCollateral = 200;
+        QCOMPARE(text(app.backend->startAction(request), "error"), QStringLiteral("preview_changed"));
+        QCOMPARE(modules.chain.accepted.size(), 0);
+    }
+
+    void aLoanRepaidWhileTheTransactionWaitsCostsTheFeeOnly()
+    {
+        LogosModules modules;
+        App app(modules);
+        app.ready();
+        modules.chain.includeAtOnce = false;
+        QCOMPARE(text(app.press(App::liquidation()), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(modules.chain.pending.size(), 1);
+        modules.chain.loanDebt = 0;
+        modules.chain.includePending();
+        QTRY_COMPARE(app.state(), QStringLiteral("failed"));
+        QCOMPARE(app.error(), QStringLiteral("transaction_reverted"));
+        QCOMPARE(modules.chain.collateral, 50);
+        QCOMPARE(modules.chain.liquidations, 0);
+        // It is over: nothing is kept, and nothing is sent again.
+        QTest::qWait(100);
+        QCOMPARE(modules.chain.accepted.size(), 1);
+        QCOMPARE(app.backend->earlierTransactions().size(), 0);
+    }
+
+    void aRefusalBeforeSendingNamesTheRuleAndLeavesNothingBehind()
+    {
+        LogosModules modules;
+        App app(modules);
+        app.ready();
+        QVariantMap refusal = FakeChain::failed("refused");
+        refusal[QStringLiteral("refusals")] = QVariantList { QVariantMap { { QStringLiteral("code"), QStringLiteral("fee_payer_short") } } };
+        modules.chain.refuseNext = refusal;
+        QCOMPARE(text(app.press(app.bid(50, 49)), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(app.state(), QStringLiteral("failed"));
+        QCOMPARE(app.error(), QStringLiteral("not_sent:fee_payer_short"));
+        QCOMPARE(modules.chain.accepted.size(), 0);
+        // And it doesn't stand in the way.
+        QCOMPARE(text(app.press(app.bid(50, 49)), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(app.state(), QStringLiteral("done"));
+        QCOMPARE(modules.chain.accepted.size(), 1);
+    }
+
+    void aLostAnswerIsNeverSentTwice_data()
+    {
+        QTest::addColumn<bool>("callFails");
+        QTest::newRow("the wallet doesn't know") << false;
+        QTest::newRow("the call to the module fails") << true;
+    }
+    void aLostAnswerIsNeverSentTwice()
+    {
+        QFETCH(bool, callFails);
+        LogosModules modules;
+        App app(modules);
+        app.ready();
+        modules.chain.includeAtOnce = false;
+        if (callFails)
+            modules.chain.callError = "timeout";
+        else
+            modules.chain.lostAnswer = QStringLiteral("submission_unknown");
+        QCOMPARE(text(app.press(app.bid(50, 49)), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(app.state(), QStringLiteral("unknown"));
+        QCOMPARE(text(app.press(app.bid(50, 49)), "error"), QStringLiteral("operation_unresolved"));
+        // It lands after all. Without an id only the nonces tell.
+        modules.chain.includePending();
+        QTRY_COMPARE((++modules.chain.block, app.state()), QStringLiteral("failed"));
+        QCOMPARE(app.error(), QStringLiteral("outcome_unreadable"));
+        QCOMPARE(modules.chain.accepted.size(), 1);
+    }
+
+    void aRestartRemembersWhatIsPending()
+    {
+        LogosModules modules;
+        {
+            App app(modules);
+            app.ready();
+            modules.chain.includeAtOnce = false;
+            QCOMPARE(text(app.press(app.bid(50, 49)), "status"), QStringLiteral("ok"));
+            QTRY_COMPARE(modules.chain.pending.size(), 1);
+        }
+        // Even while the network is away.
+        modules.chain.down = true;
+        App app(modules);
+        QTRY_COMPARE(app.state(), QStringLiteral("unknown"));
+        QCOMPARE(app.error(), QStringLiteral("restored"));
+        QCOMPARE(text(app.backend->flow(), "auctionId"), QStringLiteral("lot"));
+        QCOMPARE(text(app.press(app.bid(50, 49)), "error"), QStringLiteral("operation_unresolved"));
+        modules.chain.down = false;
+        modules.chain.includePending();
+        QTRY_COMPARE(app.state(), QStringLiteral("done"));
+        QTRY_COMPARE(text(app.backend->outcome(), "collateral"), QStringLiteral("+50"));
+        QCOMPARE(modules.chain.accepted.size(), 1);
+    }
+
+    void oneTheUserStoppedWaitingForStaysKnown()
+    {
+        LogosModules modules;
+        App app(modules);
+        app.ready();
+        modules.chain.includeAtOnce = false;
+        QCOMPARE(text(app.press(app.bid(50, 49)), "status"), QStringLiteral("ok"));
+        QTRY_VERIFY(app.backend->flow().value(QStringLiteral("canStopWaiting")).toBool());
+        app.backend->stopWaiting();
+        QCOMPARE(app.state(), QString());
+        QCOMPARE(app.backend->earlierTransactions().size(), 1);
+        // A click that wasn't told about it sends nothing.
+        QVariantMap request = app.agreed(app.bid(50, 49));
+        request[QStringLiteral("earlier")] = 0;
+        QCOMPARE(text(app.backend->startAction(request), "error"), QStringLiteral("earlier_waiting"));
+        // Once it lands it is forgotten.
+        modules.chain.includePending();
+        QTRY_COMPARE(app.backend->earlierTransactions().size(), 0);
+        QCOMPARE(modules.chain.accepted.size(), 1);
+    }
+
+    void anOutageIsNotAnEmptyWallet()
+    {
+        LogosModules modules;
+        App app(modules);
+        app.ready();
+        modules.chain.down = true;
+        QTRY_VERIFY(!app.backend->overviewError().isEmpty());
+        QTest::qWait(100);
+        QCOMPARE(app.backend->stablecoinHoldings().size(), 1);
+        QCOMPARE(app.backend->overview().value(QStringLiteral("loans")).toList().size(), 1);
+        QVERIFY(text(app.press(app.bid(50, 49)), "status") != QStringLiteral("ok"));
+        // The network is half back: blocks come, and accounts don't.
+        modules.chain.accountsDown = true;
+        modules.chain.down = false;
+        QTRY_VERIFY(!app.backend->holdingsError().isEmpty());
+        QCOMPARE(app.backend->stablecoinHoldings().size(), 1);
+        modules.chain.accountsDown = false;
+        QTRY_VERIFY(app.backend->holdingsError().isEmpty());
+        QCOMPARE(modules.chain.accepted.size(), 0);
+    }
+
+    void aWalletWhoseAccountsWereNeverReadIsNotEmptyEither()
+    {
+        LogosModules modules;
+        modules.chain.accountsDown = true;
+        App app(modules);
+        QTRY_VERIFY(!app.backend->holdingsError().isEmpty());
+        QVERIFY(!app.backend->holdingsRead());
+        modules.chain.accountsDown = false;
+        QTRY_VERIFY(app.backend->holdingsRead());
+    }
+
+    void aCallThatTimesOutBeforeSendingSentNothing()
+    {
+        LogosModules modules;
+        App app(modules);
+        app.ready();
+        const QVariantMap request = app.agreed(app.bid(50, 49));
+        modules.chain.emptyPreviews = 1;
+        const QVariantMap answer = app.backend->startAction(request);
+        QCOMPARE(text(answer, "status"), QStringLiteral("error"));
+        QCOMPARE(text(answer, "error"), QStringLiteral("backend_error"));
+        QCOMPARE(app.state(), QString());
+        QCOMPARE(modules.chain.accepted.size(), 0);
+        QCOMPARE(text(app.backend->startAction(request), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(app.state(), QStringLiteral("done"));
+        QCOMPARE(modules.chain.accepted.size(), 1);
+    }
+
+    void anOlderAnswerNeverReplacesNewerNumbers()
+    {
+        LogosModules modules;
+        App app(modules);
+        app.ready();
+        // While an overview from before it is on its way, somebody else's bid lands and the
+        // page asks again.
+        bool seen = false;
+        connect(app.backend.get(), &LiquidationUiBackend::overviewChanged, this, [&] {
+            const QVariantMap lot = app.backend->overview().value(QStringLiteral("auctions")).toList().value(0).toMap();
+            if (text(lot, "debtLeft") == QStringLiteral("50")) seen = true;
+            else QVERIFY(!seen);
+        });
+        bool asked = false;
+        QVariantMap late;
+        modules.chain.duringOverview = [&] {
+            late = modules.chain.overview();
+            modules.chain.lotDebt = 50;
+            ++modules.chain.block;
+            asked = true;
+            app.backend->refresh();
+        };
+        QSignalSpy shown(app.backend.get(), &LiquidationUiBackend::overviewChanged);
+        QTRY_VERIFY(asked);
+        QTRY_VERIFY(seen);
+        // The late answer was dropped, not shown first.
+        QCOMPARE(shown.size(), 1);
+    }
+
+    void theChosenPayerIsNeverReplacedSilently()
+    {
+        LogosModules modules;
+        App app(modules);
+        app.ready();
+        QVERIFY(app.backend->setFeePayer(QStringLiteral("other")));
+        const QVariantMap request = app.agreed(app.bid(50, 49));
+        walletUnreadAccount = QStringLiteral("other");
+        app.backend->refreshBalances();
+        // The wallet names the other account now.
+        QTRY_COMPARE(app.backend->feePayerId(), QStringLiteral("payer"));
+        QCOMPARE(text(app.backend->startAction(request), "error"), QStringLiteral("fee_payer_unread"));
+        walletUnreadAccount.clear();
+        QTRY_COMPARE(app.backend->feePayerId(), QStringLiteral("other"));
+        // Nor one that was changed after the user looked.
+        QVERIFY(app.backend->setFeePayer(QStringLiteral("payer")));
+        QCOMPARE(text(app.backend->startAction(request), "error"), QStringLiteral("preview_changed"));
+        QCOMPARE(modules.chain.accepted.size(), 0);
+    }
+
+    void aChosenPayerThatRanOutIsNotReplacedEither()
+    {
+        LogosModules modules;
+        App app(modules);
+        app.ready();
+        QVERIFY(app.backend->setFeePayer(QStringLiteral("other")));
+        walletPoorAccount = QStringLiteral("other");
+        app.backend->refreshBalances();
+        QTRY_COMPARE(app.backend->feePayerId(), QStringLiteral("payer"));
+        // Also when the page was filled in after that.
+        QVariantMap request = app.agreed(app.bid(50, 49));
+        QCOMPARE(text(app.backend->startAction(request), "error"), QStringLiteral("fee_payer_short"));
+        request[QStringLiteral("test")] = true;
+        QCOMPARE(text(app.backend->previewAction(request), "feeError"), QStringLiteral("fee_payer_short"));
+        QCOMPARE(modules.chain.accepted.size(), 0);
+        // Another choice settles it.
+        QVERIFY(app.backend->setFeePayer(QStringLiteral("payer")));
+        QCOMPARE(text(app.press(app.bid(50, 49)), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(app.state(), QStringLiteral("done"));
+        QCOMPARE(modules.chain.accepted.size(), 1);
+    }
+
+    void balancesNobodyReadAreNotAMissingFeePayer()
+    {
+        walletBalancesUnread = true;
+        LogosModules modules;
+        App app(modules);
+        app.ready();
+        QCOMPARE(text(app.press(app.bid(50, 49)), "error"), QStringLiteral("fee_payer_unread"));
+        walletBalancesUnread = false;
+        QTRY_COMPARE(app.backend->feePayerId(), QStringLiteral("payer"));
+        QCOMPARE(modules.chain.accepted.size(), 0);
+    }
+
+    void theNumbersSayWhenTheyAreFromBeforeTheTransaction()
+    {
+        LogosModules modules;
+        App app(modules);
+        app.ready();
+        modules.chain.oldOverview = modules.chain.overview();
+        modules.chain.overviewIsOld = true;
+        QCOMPARE(text(app.press(app.bid(50, 49)), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(app.state(), QStringLiteral("done"));
+        QCOMPARE(app.backend->behindId(), QStringLiteral("lot"));
+        QTest::qWait(60);
+        QVERIFY(app.backend->outcome().isEmpty());
+        modules.chain.overviewIsOld = false;
+        QTRY_COMPARE(app.backend->behindId(), QString());
+        QTRY_COMPARE(text(app.backend->outcome(), "stablecoins"), QStringLiteral("-50"));
+    }
+
+    void theOwnerClaimsTheRest()
+    {
+        LogosModules modules;
+        modules.chain.lotDebt = 0;
+        App app(modules);
+        app.ready();
+        QTRY_VERIFY(app.backend->ownAccounts().contains(QStringLiteral("me")));
+        QCOMPARE(text(app.press(App::claim()), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(app.state(), QStringLiteral("done"));
+        QTRY_COMPARE(text(app.backend->outcome(), "collateral"), QStringLiteral("+100"));
+        QCOMPARE(text(app.press(App::claim()), "error"), QStringLiteral("preview_changed"));
+        QCOMPARE(modules.chain.accepted.size(), 1);
+    }
+
+    void theListFillsWhileBlocksAreLeftToRead()
+    {
+        LogosModules modules;
+        modules.chain.scanLeft = 5;
+        App app(modules);
+        QTRY_COMPARE(app.backend->overview().value(QStringLiteral("loans")).toList().size(), 1);
+        QTRY_VERIFY(app.backend->scan().value(QStringLiteral("upToDate")).toBool());
+    }
+
+private:
+    std::unique_ptr<QTemporaryDir> folder;
+};
+
+QTEST_GUILESS_MAIN(LiquidationUiBackendTest)
+#include "LiquidationUiBackendTest.moc"

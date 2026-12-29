@@ -69,6 +69,33 @@ impl Loan {
         }
     }
 
+    /// Whether a later block, as far as previews look, can only find it under the line as well: the
+    /// debt never shrinks by itself, so only a falling redemption price could lift it.
+    pub fn stays_liquidatable(&self, deployment: &Deployment) -> bool {
+        self.liquidatable
+            && deployment.liquidation_ratio().is_some_and(|ratio| {
+                !collateralization_values(
+                    self.position.collateral_amount,
+                    self.position.normalized_debt_amount,
+                    U512::from(deployment.accumulator()),
+                    deployment.lowest_redemption_price(),
+                    ratio,
+                )
+                .is_collateralized()
+            })
+    }
+
+    /// The most debt a later block can find, as far as previews look. One unit is for the
+    /// rounding of an accrual in between.
+    pub fn highest_debt(&self, deployment: &Deployment) -> u128 {
+        mul_div_ceil(
+            self.position.normalized_debt_amount,
+            deployment.highest_accumulator(),
+            FIXED_POINT_ONE,
+        )
+        .saturating_add(1)
+    }
+
     /// Of an account's state for the stablecoin program.
     pub fn decode(deployment: &Deployment, owner: AccountId, state: &[u8]) -> Option<Self> {
         match borsh::from_slice(state) {

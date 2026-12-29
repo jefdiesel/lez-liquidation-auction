@@ -1,0 +1,52 @@
+import QtQuick
+import QtQuick.Layouts
+
+import Logos.Theme
+import Logos.Controls
+
+import "LiqText.js" as T
+
+// What the last settled action did to the accounts it used, and whether the pages show it yet.
+ColumnLayout {
+    id: root
+
+    property var backend: null
+    readonly property var outcome: backend && backend.outcome ? backend.outcome : ({})
+    readonly property bool shown: backend !== null && backend.flow.state === "done" && outcome.ownerId === backend.flow.ownerId
+        && (outcome.stablecoins !== undefined || outcome.collateral !== undefined)
+    readonly property bool behind: backend !== null && T.clean(backend.behindId) !== ""
+
+    spacing: Theme.spacing.medium
+    visible: shown || behind
+
+    LogosNotice {
+        objectName: "liqBehind"
+        Layout.fillWidth: true
+        shown: root.behind
+        severity: LogosNotice.Warning
+        title: qsTr("The numbers here are from before your last transaction")
+        message: root.behind && root.backend.behindExpired === true
+            ? qsTr("It is settled, but every read since then is from before it. The app keeps trying.")
+            : qsTr("It is settled. The network is being read again.")
+    }
+    LiqCard {
+        objectName: "liqOutcome"
+        visible: root.shown
+        title: qsTr("What it changed")
+
+        LiqValue {
+            objectName: "liqOutcomePaid"
+            visible: root.outcome.stablecoins !== undefined
+            label: qsTr("Stablecoins in the account you paid from")
+            value: T.signed(root.outcome.stablecoins)
+            full: T.clean(root.outcome.stablecoins)
+        }
+        LiqValue {
+            objectName: "liqOutcomeGot"
+            visible: root.outcome.collateral !== undefined
+            label: qsTr("Collateral in the account you chose")
+            value: T.signed(root.outcome.collateral)
+            full: T.clean(root.outcome.collateral)
+        }
+    }
+}

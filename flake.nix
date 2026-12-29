@@ -300,6 +300,41 @@
         '';
       };
 
+      # The liquidation app, over the liquidation core module.
+      liquidationAppOutputs = logos-module-builder.lib.mkLogosQmlModule {
+        src = ./apps/liquidation;
+        configFile = ./apps/liquidation/metadata.json;
+        # As for amm_module above: outPath is the module's source, for the launcher.
+        flakeInputs = inputs // {
+          liquidation_module = liquidationModuleOutputs // { outPath = "${self}/modules/liquidation"; };
+        };
+        externalLibInputs = { };
+        preConfigure = ''
+          cmakeFlagsArray+=("-DLOGOS_WALLET_SOURCE_DIR=${./apps/shared/wallet}")
+          cmakeFlagsArray+=("-DLOGOS_OPERATION_SOURCE_DIR=${./apps/shared/operation}")
+          cmakeFlagsArray+=("-DLOGOS_WALLET_GENERATED_DIR=$PWD/generated_code/include")
+        '';
+        postInstall = ''
+          walletQmlDescriptor="$(find "$PWD" -type f -path '*/shared-wallet/qml/Logos/Wallet/qmldir' -print -quit)"
+          if [ -z "$walletQmlDescriptor" ]; then
+            echo "Built Logos.Wallet QML module not found"
+            exit 1
+          fi
+          walletQmlDir="$(dirname "$walletQmlDescriptor")"
+          # Pure QML at the plugin root, for the reasons given in tokenAppOutputs above.
+          walletQmlInstallDir="$out/lib/Logos/Wallet"
+          mkdir -p "$walletQmlInstallDir"
+          cp -r "$walletQmlDir/." "$walletQmlInstallDir/"
+          grep -vE '^(linktarget|optional plugin|plugin|classname|typeinfo|prefer)([[:space:]]|$)' \
+            "$walletQmlInstallDir/qmldir" > "$walletQmlInstallDir/qmldir.pureqml"
+          mv "$walletQmlInstallDir/qmldir.pureqml" "$walletQmlInstallDir/qmldir"
+          test -f "$walletQmlInstallDir/qmldir"
+          # The progress card, as this app's own module Liquidation.Operation.
+          cp -r "$(find "$PWD" -type d -path '*/shared-operation/qml/Liquidation' -print -quit)" "$out/lib/"
+          test -f "$out/lib/Liquidation/Operation/qmldir"
+        '';
+      };
+
       # Expose the AMM QML UI as a NAMED app/package (`amm-ui`) rather than
       # `<sys>.default` — the repo is expected to grow more UIs over time,
       # each runnable via `nix run .#<name>`. `appOutputs.apps.<sys>.default`
@@ -312,6 +347,8 @@
       tokenAppPkgs = tokenAppOutputs.packages or { };
       stablecoinAppApps = stablecoinAppOutputs.apps or { };
       stablecoinAppPkgs = stablecoinAppOutputs.packages or { };
+      liquidationAppApps = liquidationAppOutputs.apps or { };
+      liquidationAppPkgs = liquidationAppOutputs.packages or { };
 
       # Keep the token UI's Basecamp install artifacts addressable after the
       # core token module is merged into the same package set. Both builders
@@ -334,6 +371,16 @@
         // (if attrs ? install then { stablecoin-ui-install = attrs.install; } else { })
         // (if attrs ? install-portable then { stablecoin-ui-install-portable = attrs.install-portable; } else { })
       ) stablecoinAppPkgs;
+
+      # The liquidation UI's packages under names of its own, for the same reason.
+      liquidationUiPackages = builtins.mapAttrs (
+        system: attrs:
+        (if attrs ? default then { liquidation-ui = attrs.default; } else { })
+        // (if attrs ? lgx then { liquidation-ui-lgx = attrs.lgx; } else { })
+        // (if attrs ? lgx-portable then { liquidation-ui-lgx-portable = attrs.lgx-portable; } else { })
+        // (if attrs ? install then { liquidation-ui-install = attrs.install; } else { })
+        // (if attrs ? install-portable then { liquidation-ui-install-portable = attrs.install-portable; } else { })
+      ) liquidationAppPkgs;
 
       # Same aliasing for the AMM UI's Basecamp install artifacts, so its lgx
       # isn't shadowed by the amm core module's bare `lgx` in the merged set.
@@ -580,9 +627,16 @@
         // (if attrs ? ui-tests then { stablecoin-ui-tests = attrs.ui-tests; } else { })
       ) stablecoinAppApps;
 
+      liquidationUiApps = builtins.mapAttrs (
+        system: attrs:
+        (if attrs ? default then { liquidation-ui = attrs.default; } else { })
+        // (if attrs ? ui-tests then { liquidation-ui-tests = attrs.ui-tests; } else { })
+      ) liquidationAppApps;
+
       mergedApps = builtins.mapAttrs (
         system: attrs:
         attrs // (renamedTokenApps.${system} or { }) // (stablecoinUiApps.${system} or { })
+        // (liquidationUiApps.${system} or { })
       ) renamedApps;
 
       mergedPackages = builtins.mapAttrs (
@@ -613,6 +667,7 @@
         // (if tokenAppSysPkgs ? default then { token-ui = tokenAppSysPkgs.default; } else { })
         // tokenUiSysPkgs
         // (stablecoinUiPackages.${system} or { })
+        // (liquidationUiPackages.${system} or { })
         // (builtins.removeAttrs ammModSysPkgs [ "default" ])
         // (if ammModSysPkgs ? default then { amm-module = ammModSysPkgs.default; } else { })
         // ammModAliasPkgs

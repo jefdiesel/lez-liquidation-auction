@@ -1,0 +1,43 @@
+# Liquidations
+
+A Basecamp app for the collateral auctions of one stablecoin: find loans that are below the liquidation line, liquidate one for a reward, bid for the collateral, and claim what an ended auction didn't need. A first version, not audited, not for real funds.
+
+It uses [`liquidation_module`](../../modules/liquidation) for every read, amount and transaction, and the [shared wallet](../shared/wallet). It has no math of its own.
+
+## Pages
+
+| Page | What it does |
+| --- | --- |
+| Loans | The loans of public accounts, the closest to liquidation first, and how much of the debt isn't listed. |
+| Liquidate | One loan, the reward, what goes to auction, and what a slow block could change. |
+| Auctions | Open auctions, then those with collateral to claim, then finished ones. |
+| Auction | What is left and the price now. The numbers between blocks are an estimate. Bid here, or claim if the loan was yours. |
+
+Not in it: debt and surplus auctions, private bids, a bot, a command line tool, and creating a token account. The reward, the collateral and the claim need an account that already holds the collateral token; the Token app creates one.
+
+## What it promises
+
+- Nothing is sent twice. Before it sends, the app writes a note with the signers' nonces, and it sends nothing else until that transaction is settled, also after a restart. Waiting is not a failure, however long a block takes.
+- A bid goes out with exactly the least collateral that was on the screen. The discount only grows, so a slow block can't break it. If someone bids first, the bid buys what is left at that rate or better, or does nothing and costs the network fee.
+- A liquidation is checked again at the click. It is sent only if it still opens the same auction for at least the same reward, and is paid by the fee payer that was shown. After that the borrower can still repay or add collateral, or someone else can liquidate the loan first. The program then refuses it, and the network fee is lost. The page says so above the button.
+- An answer that failed is never shown as an empty one: no "no loans", "no auctions" or "no account" without a read that worked.
+- If the chosen fee payer's balance can't be read or is too small, nothing is sent. The app doesn't switch to another account.
+
+## Settings
+
+| Variable | Meaning |
+| --- | --- |
+| `LIQUIDATION_PROGRAM_ID` | The liquidation program. Needed. |
+| `LIQUIDATION_START_BLOCK` | Where to start looking for loans and auctions: the block of the deployment. |
+| `LIQUIDATION_SEQUENCER_RPC_URL` | The sequencer, if it isn't the wallet's. |
+
+## What it keeps on the device
+
+In plain text, in the folder `Logos` of the user's configuration folder: the shared wallet's settings in `LiquidationUI`, and in `LiquidationUI.transactions` a note about the transaction that isn't settled yet and about those the user stopped waiting for. A note has the action, the accounts, the amounts, the transaction id, the signers' nonces and the time. It links public accounts to this device; no key or password is in it. It is removed when the transaction is settled. A damaged file is kept under another name.
+
+## Build and test
+
+```sh
+nix build .#liquidation-ui
+scripts/test-apps.sh liquidation
+```

@@ -62,6 +62,7 @@ public:
 
     json accounts;
     json blocks;
+    json receipt;
     std::atomic<int> blocks_served{0};
 
 private:
@@ -79,6 +80,8 @@ private:
             }
         } else if (method == "getAccount") {
             result = accounts.value(params.at(0).get<std::string>(), json());
+        } else if (method == "getTransactionReceipt") {
+            result = receipt;
         }
         return {{"jsonrpc", "2.0"}, {"id", call.at("id")}, {"result", result}};
     }
@@ -252,8 +255,10 @@ LOGOS_TEST(the_scan_continues_after_a_restart_and_survives_a_broken_file) {
 LOGOS_TEST(settings_that_are_missing_or_ambiguous_are_named) {
     Fixture f;
     LOGOS_ASSERT_EQ(f.module.deployment().at("deployment").at("houseId"), json(fixture::HOUSE));
+    LOGOS_ASSERT_EQ(f.module.programInfo().at("programIdHex"), json(fixture::PROGRAM_HEX));
     {
         ScopedEnvironment unset{"LIQUIDATION_PROGRAM_ID", nullptr};
+        LOGOS_ASSERT_EQ(f.module.programInfo().at("error"), json("config_missing"));
         LOGOS_ASSERT_EQ(f.module.deployment().at("error"), json("config_missing"));
         LOGOS_ASSERT_EQ(f.module.sync(LogosMap::object()).at("error"), json("config_missing"));
     }
@@ -334,6 +339,28 @@ LOGOS_TEST(a_payer_that_cannot_cover_the_fee_is_told_before_sending) {
         f.wallet().balance = enough;
         LOGOS_ASSERT_EQ(f.module.previewBid(f.bid()).at("accepted"), json(true));
     }
+}
+
+LOGOS_TEST(a_payer_whose_balance_is_unread_sends_nothing) {
+    Fixture f;
+    f.wallet().balance = "";
+    LOGOS_ASSERT_EQ(f.module.previewBid(f.bid()).at("feeError"), json("fee_payer_unread"));
+    LOGOS_ASSERT_EQ(f.module.placeBid(f.bid()).at("error"), json("fee_payer_unread"));
+    LOGOS_ASSERT(f.wallet().submissions.empty());
+}
+
+LOGOS_TEST(holdings_that_cannot_be_read_are_an_error_and_not_missing) {
+    Fixture f;
+    const LogosMap asked{{"accountIds", {fixture::BIDDER_HEX, fixture::REWARD, fixture::PAYER}}};
+    const auto read = f.module.tokenHoldings(asked);
+    LOGOS_ASSERT_EQ(read.at("status"), json("ok"));
+    LOGOS_ASSERT_EQ(read.at("stablecoins").size(), std::size_t{1});
+    LOGOS_ASSERT_EQ(read.at("stablecoins").at(0).at("id"), json(fixture::BIDDER));
+    LOGOS_ASSERT_EQ(read.at("collateral").at(0).at("id"), json(fixture::REWARD));
+    LOGOS_ASSERT_EQ(read.at("block"), json(2));
+    LOGOS_ASSERT_EQ(f.module.tokenHoldings(LogosMap::object()).at("error"), json("bad_request"));
+    ScopedEnvironment nowhere{"LIQUIDATION_SEQUENCER_RPC_URL", "http://127.0.0.1:1"};
+    LOGOS_ASSERT_EQ(f.module.tokenHoldings(asked).at("error"), json("sequencer_unreachable"));
 }
 
 LOGOS_TEST(a_bid_is_signed_by_its_holding_and_needs_a_minimum) {
@@ -421,10 +448,24 @@ LOGOS_TEST(a_refusal_at_submission_names_its_reason) {
     LOGOS_ASSERT(!refused.contains("transactionId"));
 }
 
-LOGOS_TEST(a_payer_whose_balance_is_unread_sends_nothing) {
+LOGOS_TEST(a_transaction_is_followed_by_its_receipt_and_its_signers_nonces) {
     Fixture f;
-    f.wallet().balance = "";
-    LOGOS_ASSERT_EQ(f.module.previewBid(f.bid()).at("feeError"), json("fee_payer_unread"));
-    LOGOS_ASSERT_EQ(f.module.placeBid(f.bid()).at("error"), json("fee_payer_unread"));
-    LOGOS_ASSERT(f.wallet().submissions.empty());
+    const LogosMap sent{{"transactionId", TX}};
+    LOGOS_ASSERT_EQ(f.module.transactionStatus(sent).at("transactionStatus"), json("pending"));
+    f.sequencer.receipt = {{"success", false}, {"fee", {{"fee_base", 1200}, {"tip", 34}}}};
+    const auto reverted = f.module.transactionStatus(sent);
+    LOGOS_ASSERT_EQ(reverted.at("transactionStatus"), json("reverted"));
+    LOGOS_ASSERT_EQ(reverted.at("feePaid"), json("1234"));
+    LOGOS_ASSERT_EQ(f.module.transactionStatus({{"transactionId", "x"}}).at("error"), json("invalid_transaction_id"));
+
+    // By the names they were asked for, with a height that is never 0.
+    const auto read = f.module.accountNonces({{"accountIds", {fixture::PAYER, fixture::BIDDER_HEX}}});
+    LOGOS_ASSERT_EQ(read.at("nonces").size(), std::size_t{2});
+    LOGOS_ASSERT_EQ(read.at("nonces").at(fixture::PAYER), json("0"));
+    LOGOS_ASSERT_EQ(read.at("block"), json(2));
+    LOGOS_ASSERT_EQ(f.module.accountNonces({{"accountIds", {"?"}}}).at("error"), json("invalid_account_id"));
+    LOGOS_ASSERT_EQ(f.module.accountNonces(LogosMap::object()).at("error"), json("bad_request"));
+    ScopedEnvironment nowhere{"LIQUIDATION_SEQUENCER_RPC_URL", "http://127.0.0.1:1"};
+    LOGOS_ASSERT_EQ(f.module.accountNonces({{"accountIds", {fixture::PAYER}}}).at("error"), json("sequencer_unreachable"));
+    LOGOS_ASSERT_EQ(f.module.transactionStatus(sent).at("error"), json("sequencer_unreachable"));
 }

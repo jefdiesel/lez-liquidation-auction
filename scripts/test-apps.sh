@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Runs the app test suites: shared wallet C++ and QML, and C++ and QML of AMM, token and stablecoin,
+# Runs the app test suites: shared wallet C++ and QML, and C++ and QML of AMM, token, stablecoin and
+# liquidation,
 # inside the flake's app-tests dev shell (Qt from its nixpkgs pin). The QML tests
 # also need the Logos design system as QML from its source tree (its package is
 # static libraries only). They run once against each design system below: set
 # LOGOS_DESIGN_SYSTEM_QML to one or more directories holding Logos/Theme etc.,
 # separated by colons, to use those instead of fetching.
 #
-# Usage: test-apps.sh [wallet|amm|token|stablecoin...] (default: all)
+# Usage: test-apps.sh [wallet|amm|token|stablecoin|liquidation...] (default: all)
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -15,11 +16,11 @@ build_dir="${APP_TEST_BUILD_DIR:-${repo_root}/target/app-tests}"
 design_system_revs="b632215a4d0574bbe98ce901d423709daf1de404 f202b707d68932ba82e35c88856ff328971296d8"
 
 if [[ "${1:-}" != "--in-shell" ]]; then
-  apps="${*:-wallet amm token stablecoin}"
+  apps="${*:-wallet amm token stablecoin liquidation}"
   for app in ${apps}; do
     case "${app}" in
-      wallet | amm | token | stablecoin) ;;
-      *) echo "Unknown app '${app}' (expected wallet, amm, token or stablecoin)" >&2; exit 1 ;;
+      wallet | amm | token | stablecoin | liquidation) ;;
+      *) echo "Unknown app '${app}' (expected wallet, amm, token, stablecoin or liquidation)" >&2; exit 1 ;;
     esac
   done
   design_system_qml="${LOGOS_DESIGN_SYSTEM_QML:-}"
@@ -59,7 +60,7 @@ use_design_system "${design_systems[0]}"
 
 # The apps' QML tests import the wallet's built QML module.
 if [[ "${apps}" == *" wallet "* || "${apps}" == *" amm "* || "${apps}" == *" token "* \
-  || "${apps}" == *" stablecoin "* ]]; then
+  || "${apps}" == *" stablecoin "* || "${apps}" == *" liquidation "* ]]; then
   cmake -S apps/shared/wallet -B "${build_dir}/wallet" -G Ninja \
     -DLOGOS_WALLET_BUILD_ACCESS=OFF -DLOGOS_WALLET_BUILD_QML=ON -DBUILD_TESTING=ON
   cmake --build "${build_dir}/wallet"
@@ -75,6 +76,10 @@ fi
 if [[ "${apps}" == *" stablecoin "* ]]; then
   cmake -S apps/stablecoin/tests/cpp -B "${build_dir}/stablecoin" -G Ninja
   cmake --build "${build_dir}/stablecoin"
+fi
+if [[ "${apps}" == *" liquidation "* ]]; then
+  cmake -S apps/liquidation/tests/cpp -B "${build_dir}/liquidation" -G Ninja
+  cmake --build "${build_dir}/liquidation"
 fi
 
 failed=0
@@ -103,6 +108,9 @@ fi
 if [[ "${apps}" == *" stablecoin "* ]]; then
   run "stablecoin C++" ctest --test-dir "${build_dir}/stablecoin" --output-on-failure
 fi
+if [[ "${apps}" == *" liquidation "* ]]; then
+  run "liquidation C++" ctest --test-dir "${build_dir}/liquidation" --output-on-failure
+fi
 for dir in "${design_systems[@]}"; do
   use_design_system "${dir}"
   if [[ "${apps}" == *" wallet "* ]]; then
@@ -122,6 +130,11 @@ for dir in "${design_systems[@]}"; do
     run "stablecoin QML (${dir})" qmltestrunner -import "${qt_qml}" -import "${dir}" \
       -import "${wallet_qml}" -import "${build_dir}/stablecoin/operation/qml" \
       -input apps/stablecoin/tests/qml
+  fi
+  if [[ "${apps}" == *" liquidation "* ]]; then
+    run "liquidation QML (${dir})" qmltestrunner -import "${qt_qml}" -import "${dir}" \
+      -import "${wallet_qml}" -import "${build_dir}/liquidation/operation/qml" \
+      -input apps/liquidation/tests/qml
   fi
 done
 

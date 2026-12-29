@@ -1,0 +1,345 @@
+.pragma library
+
+// Text and drawing only. Every amount, price and time arrives as a decimal string. What is
+// sent goes back as the same string; numbers are made of it only for a bar or an estimate.
+
+function clean(value) {
+    return String(value === undefined || value === null ? "" : value)
+}
+
+// What a person may type as a whole number: "1234567", or "1,234,567" with one kind of
+// separator between groups of three. Anything else is empty: "1,5" is not 15, and
+// "1.234" could be a decimal.
+function digitsOf(typed) {
+    var text = clean(typed).trim()
+    if (!/^[0-9]+$/.test(text)) {
+        if (!/^[1-9][0-9]{0,2}([,_' \u00a0\u202f][0-9]{3})+$/.test(text))
+            return ""
+        var separators = text.replace(/[0-9]/g, "")
+        if (separators.split(separators[0]).join("") !== "")
+            return ""
+        text = text.replace(/[^0-9]/g, "")
+    }
+    return text.replace(/^0+(?=[0-9])/, "")
+}
+
+function isZero(value) {
+    return /^0*$/.test(clean(value))
+}
+
+// Whether the whole number a is larger than b.
+function isLarger(a, b) {
+    var x = clean(a).replace(/^0+/, ""), y = clean(b).replace(/^0+/, "")
+    return x.length !== y.length ? x.length > y.length : x > y
+}
+
+function smaller(a, b) {
+    return isLarger(a, b) ? b : a
+}
+
+function group(value) {
+    var text = clean(value)
+    var dot = text.indexOf(".")
+    var whole = dot < 0 ? text : text.slice(0, dot)
+    return whole.replace(/\B(?=(\d{3})+(?!\d))/g, ",") + (dot < 0 ? "" : text.slice(dot))
+}
+
+var SUPERSCRIPT = ["⁰", "¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹"]
+
+// Up to 24 digits in full: amounts beside each other must be easy to compare. Longer ones are
+// cut to four digits, 1.234 × 10²⁵, and the whole value is one copy away.
+function amount(value) {
+    var text = clean(value)
+    if (text === "")
+        return "–"
+    if (!/^[0-9]{25,}$/.test(text))
+        return group(text)
+    var power = String(text.length - 1).split("").map(function(d) { return SUPERSCRIPT[Number(d)] })
+    return text[0] + "." + text.slice(1, 4) + " × 10" + power.join("")
+}
+
+// "+5" or "-5" as an amount with its sign.
+function signed(value) {
+    var text = clean(value)
+    return text[0] === "+" ? "+" + amount(text.slice(1)) : text[0] === "-" ? "−" + amount(text.slice(1)) : amount(text)
+}
+
+// The same text, which may go on to the next line after a separator.
+function breakable(text) {
+    return clean(text).replace(/,(?=[0-9])/g, ",\u200b")
+}
+
+function shortId(id) {
+    var text = clean(id)
+    return text.length > 13 ? text.slice(0, 6) + "…" + text.slice(-4) : text
+}
+
+// ---- prices, ratios and discounts: 27 decimals -----------------------------------------------
+
+function fraction(value) {
+    return clean(value) === "" ? NaN : Number(value) / 1e27
+}
+
+function percentOf(part) {
+    if (isNaN(part))
+        return "–"
+    var percent = part * 100
+    if (percent >= 100000)
+        return qsTr("over 100,000%")
+    return group(percent >= 1000 ? percent.toFixed(0) : percent.toFixed(2).replace(/\.?0+$/, "")) + "%"
+}
+
+function percent(value) {
+    return percentOf(fraction(value))
+}
+
+function price(part) {
+    if (isNaN(part))
+        return "–"
+    if (part === 0)
+        return "0"
+    // Beyond that it is a number of units nobody reads as a price.
+    if (part >= 1e15 || part < 1e-9)
+        return part.toExponential(3)
+    var digits = Math.max(0, Math.min(12, 5 - Math.floor(Math.log(part) / Math.LN10)))
+    var text = part.toFixed(digits)
+    return group(digits === 0 ? text : text.replace(/\.?0+$/, ""))
+}
+
+// ---- time --------------------------------------------------------------------------------------
+
+function duration(milliseconds) {
+    var seconds = Math.max(0, Math.round(Number(milliseconds) / 1000))
+    if (seconds < 90)
+        return seconds === 1 ? qsTr("1 second") : qsTr("%1 seconds").arg(seconds)
+    var minutes = Math.round(seconds / 60)
+    if (minutes < 90)
+        return qsTr("%1 minutes").arg(minutes)
+    var hours = Math.round(minutes / 60)
+    return hours < 48 ? qsTr("%1 hours").arg(hours) : qsTr("%1 days").arg(group(String(Math.round(hours / 24))))
+}
+
+// ---- a loan ------------------------------------------------------------------------------------
+
+// How far above the line, in billionths of it, as a share: 0.05 is 5% above.
+function distance(loan) {
+    var health = clean(loan && loan.health)
+    return health === "" ? NaN : Number(health) / 1e9 - 1
+}
+
+function standing(loan) {
+    var above = distance(loan)
+    if (isNaN(above))
+        return qsTr("No ratio to compare")
+    // At the line itself a loan can't be liquidated.
+    if (above < 0)
+        return qsTr("%1 below the line").arg(percentOf(-above))
+    return above > 10 ? qsTr("Far above the line") : qsTr("%1 above the line").arg(percentOf(above))
+}
+
+// "below", "close" (within 5%), "above" or "".
+function risk(loan) {
+    var above = distance(loan)
+    return isNaN(above) ? "" : above < 0 ? "below" : above < 0.05 ? "close" : "above"
+}
+
+// ---- an auction --------------------------------------------------------------------------------
+
+// The discount after `passed` milliseconds more of the chain's time. Between blocks only.
+function discountAfter(auction, passed) {
+    var now = fraction(auction.discount) + Math.max(0, passed) * fraction(auction.discountPerMillisecond)
+    return Math.min(now, fraction(auction.maximumDiscount))
+}
+
+function priceAt(auction, discount) {
+    return fraction(auction.openingPrice) * (1 - discount)
+}
+
+function share(left, whole) {
+    var all = Number(clean(whole))
+    return all > 0 ? Math.max(0, Math.min(1, Number(clean(left)) / all)) : 0
+}
+
+function auctionStatus(auction) {
+    switch (clean(auction.status)) {
+    case "open": return qsTr("Open")
+    case "claimable": return qsTr("Ended, collateral left to claim")
+    case "finished": return qsTr("Finished")
+    default: return ""
+    }
+}
+
+// ---- actions and refusals ---------------------------------------------------------------------
+
+function actionTitle(kind) {
+    switch (clean(kind)) {
+    case "liquidate": return qsTr("Liquidate a loan")
+    case "bid": return qsTr("Bid")
+    case "claim": return qsTr("Claim collateral")
+    default: return ""
+    }
+}
+
+function stepTitle(name) {
+    switch (clean(name)) {
+    case "liquidate": return qsTr("Liquidate the loan and open its auction")
+    case "bid": return qsTr("Pay the stablecoins and take the collateral")
+    case "claim": return qsTr("Send the collateral to your account")
+    default: return clean(name)
+    }
+}
+
+// The rule behind a code, in words.
+function explain(code, reason) {
+    var text = clean(code)
+    if (text.indexOf("not_sent:") === 0)
+        return qsTr("Nothing was sent, and it cost nothing.") + " " + explain(text.slice(9), reason)
+    switch (text) {
+    case "": return ""
+    // Every liquidation.
+    case "liquidation_not_configured":
+        return qsTr("The stablecoin doesn't take liquidations from this program.")
+    case "protocol_frozen":
+        return qsTr("The stablecoin is frozen, and no loan can be liquidated until it is unfrozen. Auctions that are open go on: bidding and claiming still work.")
+    case "redemption_price_zero":
+        return qsTr("The redemption price has fallen to zero, so no loan can be liquidated.")
+    case "tokens_differ":
+        return qsTr("The stablecoin and the liquidation program were set up for different tokens, so no loan can be liquidated.")
+    case "price_unavailable":
+        return qsTr("There is no price this app can read. No loan can be liquidated until the feed has one. Open auctions go on without it.")
+    case "price_stale":
+        return qsTr("The collateral's price is too old. No loan can be liquidated until the feed is updated. Open auctions go on without it.")
+    case "price_in_future":
+        return qsTr("The feed's price is dated in the future, so no loan can be liquidated until the chain's clock has passed it.")
+    case "price_of_other_pair":
+        return qsTr("The feed prices other tokens, so no loan can be liquidated.")
+    case "price_out_of_range":
+        return qsTr("The feed's price is zero or out of range, so no loan can be liquidated.")
+    // This loan.
+    case "position_not_found": return qsTr("There is no loan on this account any more.")
+    case "position_healthy": return qsTr("This loan is not below the liquidation line, so it can't be liquidated now.")
+    case "invalid_reward_holding": return qsTr("The reward can't go to that account. It must hold the collateral token.")
+    // A bid.
+    case "auction_over": return qsTr("This auction is over. There is nothing left to buy.")
+    case "auction_not_found": return qsTr("There is no such auction on this network.")
+    case "nothing_offered": return qsTr("Enter how many stablecoins to pay.")
+    case "buys_nothing": return qsTr("That is too little to buy even one unit of collateral. Pay more.")
+    case "below_minimum": return qsTr("This would give less collateral than your \"at least\". Lower that, or wait: the discount only grows.")
+    case "insufficient_balance": return qsTr("The account you are paying from doesn't hold that many stablecoins.")
+    case "invalid_bidder_holding": return qsTr("You can't pay from that account. It must hold this stablecoin.")
+    case "invalid_collateral_holding": return qsTr("The collateral can't go to that account. It must hold the collateral token.")
+    case "invalid_change_holding": return qsTr("The change can't go to that account. It must hold this stablecoin.")
+    // A claim.
+    case "auction_running": return qsTr("The auction is still running. What it doesn't need can be claimed when it is over.")
+    case "nothing_to_claim": return qsTr("There is nothing left to claim here.")
+    // The fee and the wallet.
+    case "fee_payer_short":
+        return qsTr("The account that pays the network fee doesn't hold enough for it, or the fee went up after the app asked for it. The network sets aside more than the fee comes to, and gives the rest back. Add to that account, or choose another fee payer in the wallet menu.")
+    case "fee_payer_required":
+        return qsTr("No public account in this wallet can pay the network fee. Fund one, then choose it as the fee payer in the wallet menu.")
+    case "fee_payer_unread":
+        return qsTr("The network didn't answer when the app asked for your balances, so it doesn't know yet which account can pay the network fee. Nothing was sent. It asks again by itself.")
+    case "wallet_unavailable": return qsTr("Connect your wallet first.")
+    case "account_not_in_wallet": return qsTr("The account that has to sign this isn't in the open wallet.")
+    case "refused_by_program":
+        return qsTr("The program refused this when the wallet tried it out.")
+            + (clean(reason) !== "" ? " " + qsTr("It said: %1").arg(clean(reason)) : "")
+    case "dry_run_failed":
+        return qsTr("The wallet couldn't try this out, so the app doesn't send it.")
+            + (clean(reason) !== "" ? " " + qsTr("It said: %1").arg(clean(reason)) : "")
+    case "wallet_submission_failed":
+        return clean(reason) !== "" ? qsTr("The wallet did not send it: %1").arg(clean(reason))
+            : qsTr("The wallet did not send it, and gave no reason.")
+    case "preview_changed":
+        return qsTr("Something changed since you saw this. Nothing was sent. Look at the new numbers, then press the button again.")
+    // The transaction.
+    case "transaction_reverted":
+        return qsTr("It was in a block, but the program refused it by then. Nothing else happened: no tokens moved, and only the network fee is gone.")
+    case "submission_unknown":
+        return qsTr("The wallet didn't say whether the transaction was sent. It may still go through. The app keeps checking, and sends nothing else until it knows.")
+    case "inclusion_timeout":
+        return qsTr("No confirmation yet. The network doesn't answer, or it hasn't taken the transaction for unusually long. It was sent and may still go through. The app keeps checking, and sends nothing else until it knows.")
+    case "restored":
+        return qsTr("This was sent earlier, and the app has no result for it yet. It is checking what became of it, and sends nothing else until it knows.")
+    case "receipt_unavailable":
+        return qsTr("The network can't be asked whether a transaction succeeded. The app can only see when it is no longer waiting.")
+    case "outcome_unreadable":
+        return qsTr("The transaction is probably no longer waiting: it went through, failed, or was replaced by another one from the same account. The app can't tell which. Check your token balances and the auction before you try again, so that you don't do it twice.")
+    case "transaction_replaced":
+        return qsTr("Another transaction from the same account probably went first, so this one can no longer go through. Check your token balances before you try again.")
+    case "other_chain":
+        return qsTr("The account is at an earlier state here than when this was sent. Either the wallet is on another network now, or the network started over. The app keeps its note and keeps checking.")
+    case "interrupted": return qsTr("That transaction went through.")
+    case "operation_running": return qsTr("Another action is still running. Wait until it is settled.")
+    case "operation_unresolved": return qsTr("The last transaction isn't settled yet. Wait until it is, or stop waiting for it first.")
+    case "start_unknown":
+        return qsTr("The app's background part didn't answer in time. If it sent something after all, that shows at the top of this page. Wait a moment before you press again.")
+    case "earlier_transaction":
+        return qsTr("An earlier transaction you stopped waiting for has been settled since: it went through, or another one took its place. Nothing new was sent. Look at the numbers as they are now, then press the button again.")
+    case "earlier_waiting":
+        return qsTr("An earlier transaction you stopped waiting for can still go through. Nothing new was sent. Read the notice about it, then press the button again if you want to go on.")
+    // The app's notes.
+    case "records_unread":
+        return qsTr("The app can't tell yet whether an earlier transaction is still on its way, so it sends nothing. It needs the network's address, the program and its own notes on this device for that, and keeps trying.")
+    case "records_damaged":
+        return qsTr("The app's notes about sent transactions on this device are damaged: %1. One may still be on its way. Compare your token balances with what you last did, and wait a few minutes if you sent something recently. When you go on, the app keeps the damaged file under another name and takes over what it can still read.").arg(clean(reason))
+    case "records_denied":
+        return qsTr("The app isn't allowed to read its notes about sent transactions: %1. Until it can, it can't tell whether one is still on its way, so it sends nothing. Give your user permission to read and write that file and its folder. The app tries again by itself.").arg(clean(reason))
+    case "aside_failed":
+        return qsTr("That didn't work, and nothing was changed: the app couldn't keep a copy of the damaged file and write a new one. Check that the disk isn't full and that the app may write to this file and its folder: %1. Then try again.").arg(clean(reason))
+    case "records_busy":
+        return qsTr("Another running copy of this app is using the notes about sent transactions. Nothing was sent from here. Try again in a moment.")
+    case "records_taken":
+        return qsTr("Another running copy of this app just sent a transaction that isn't settled yet. Nothing was sent from here. Wait until it is settled.")
+    case "stopped_elsewhere":
+        return qsTr("You stopped waiting for this in another running copy of the app, so nothing more is sent for it. Look at the numbers as they are now, then go on from there if you still want to.")
+    case "check_unanswered":
+        return qsTr("The network didn't answer when the app checked this just before sending it, so nothing was sent for it. Try again when it answers.")
+    case "not_recorded":
+        return qsTr("The app couldn't write down what it was about to send, so it sent nothing. Without that note it couldn't tell later whether it went through. Check that the disk isn't full and that the app may write to this file and its folder: %1").arg(clean(reason))
+    // Reading.
+    case "account_read_failed":
+    case "sequencer_unreachable":
+        return qsTr("The network doesn't answer. The app keeps trying.")
+    case "sequencer_bad_reply":
+    case "response_too_big":
+    case "block_unavailable":
+    case "chain_moved_while_reading":
+        return qsTr("The network's answer couldn't be used. The app keeps trying.")
+    case "sequencer_unknown":
+        return qsTr("The app doesn't know which network to ask yet. Connect your wallet.")
+    case "sequencer_not_configured":
+    case "invalid_sequencer_url":
+        return qsTr("The app needs the address of the network the wallet is on. Set LIQUIDATION_SEQUENCER_RPC_URL for Basecamp and restart it.")
+    case "config_missing":
+        return qsTr("This app doesn't know which liquidation program to use. Set LIQUIDATION_PROGRAM_ID for Basecamp and restart it.")
+    case "invalid_start_block":
+    case "start_block_ahead_of_chain":
+        return qsTr("The block to start reading at isn't one of this network's. Check LIQUIDATION_START_BLOCK and restart Basecamp.")
+    case "not_initialized":
+        return qsTr("The liquidation program hasn't been set up on this network.")
+    case "not_scanned_yet": return qsTr("The blocks haven't been read yet.")
+    case "too_many_auctions": return qsTr("This loan has been liquidated more often than the app can follow.")
+    default: return qsTr("Something went wrong (%1).").arg(text)
+    }
+}
+
+// What stands in the way of an action as previewed, or empty.
+function objection(preview) {
+    if (!preview || preview.accepted === true)
+        return ""
+    var first = (preview.refusals || [])[0]
+    return first ? explain(first.code, first.message) : explain("refused_by_program")
+}
+
+// The answer to a click that sent nothing.
+function refusal(result) {
+    var code = clean(result.error)
+    var why = code === "preview_changed" ? objection(result.preview) : ""
+    if (why !== "")
+        return qsTr("Nothing was sent.") + " " + why
+    // The texts of these are for reading as well, and don't say it.
+    var reads = ["backend_error", "account_read_failed", "sequencer_unreachable", "sequencer_bad_reply",
+        "response_too_big", "block_unavailable", "chain_moved_while_reading", "wallet_unavailable", "bad_request"]
+    return (reads.indexOf(code) >= 0 ? qsTr("Nothing was sent.") + " " : "") + explain(code, result.reason)
+}

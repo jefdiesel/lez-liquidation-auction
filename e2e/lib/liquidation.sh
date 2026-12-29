@@ -25,6 +25,7 @@ MAXIMUM_DISCOUNT=100000000000000000000000000
 REWARD_RATIO=50000000000000000000000000
 WINDOW_MS=16384000
 
+DEBT_CEILING=1000000000000
 COLLATERAL_SUPPLY=5000000000
 # 100 units over the ratio, for the rounding of the debt.
 COLLATERAL=1500000100
@@ -143,7 +144,7 @@ liquidation_setup() {
     --minimum-milliseconds-between-rate-updates 60000 \
     --maximum-oracle-price-age-milliseconds 86400000 \
     --initial-redemption-price "$FIXED_POINT_ONE" --stablecoin-name "Liquidation test" \
-    --minimum-debt-amount 10 --debt-ceiling 1000000000000
+    --minimum-debt-amount 10 --debt-ceiling "$DEBT_CEILING"
   tx "initialize the liquidation program" 0 --program liquidation send --root "$liquidation" \
     --signer "$liquidation" --no-auto-actors --actor "$house@liquidation" -- initialize \
     --host-engine-id "$engine" --host-program-id "$stablecoin" --token-program-id "$token" \

@@ -63,6 +63,30 @@ char *liquidation_preview_bid(const char *request_json);
 char *liquidation_preview_claim(const char *request_json);
 
 /**
+ * Reads what became of a transaction: pending, applied or reverted.
+ *
+ * # Safety
+ * `request_json` must be null or point to a live NUL-terminated byte string.
+ */
+char *liquidation_receipt(const char *request_json);
+
+/**
+ * Reads the nonces of accounts and the chain's height.
+ *
+ * # Safety
+ * `request_json` must be null or point to a live NUL-terminated byte string.
+ */
+char *liquidation_nonces(const char *request_json);
+
+/**
+ * Reads which accounts hold the deployment's two tokens.
+ *
+ * # Safety
+ * `request_json` must be null or point to a live NUL-terminated byte string.
+ */
+char *liquidation_holdings(const char *request_json);
+
+/**
  * Frees a string returned by any function of this library.
  *
  * # Safety

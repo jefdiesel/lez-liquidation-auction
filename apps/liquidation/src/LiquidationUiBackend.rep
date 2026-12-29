@@ -1,0 +1,98 @@
+// QtRO view contract for the Liquidation UI backend. PROPs sync to every QML replica;
+// SLOTs are the async surface QML calls through logos.watch(...).
+// Amounts, ratios and times are decimal strings on this contract, both ways: QML has
+// no integer type that holds them, and Basecamp refuses int arguments.
+class LiquidationUiBackend
+{
+    PROP(bool isWalletOpen READONLY)
+    PROP(bool walletExists READONLY)
+    PROP(QString configPath READONLY)
+    PROP(QString storagePath READONLY)
+    PROP(QString walletHome READONLY)
+    PROP(int lastSyncedBlock READONLY)
+    PROP(int currentBlockHeight READONLY)
+    PROP(QString sequencerAddr READONLY)
+    // Whether the configured sequencer answered the last reachability probe.
+    // Defaults true so the UI doesn't flash a warning before the first check.
+    PROP(bool sequencerReachable READONLY)
+    // Funded public wallet account that pays every submit's fee (LEZ charges
+    // public transactions). Empty when none is funded; submits then fail with
+    // fee_payer_required. Defaults to the best-funded account.
+    PROP(QString feePayerId READONLY)
+    // Wallet startup and refresh state. `initialSync` blocks use of a newly
+    // opened or created wallet until its first snapshot completes; background
+    // refreshes retain the last usable wallet state.
+    PROP(QString syncStatus READONLY)
+    PROP(QString syncError READONLY)
+    PROP(bool initialSync READONLY)
+    PROP(bool syncProgressKnown READONLY)
+    PROP(int syncCurrentBlock READONLY)
+    PROP(int syncTargetBlock READONLY)
+    PROP(int syncRemainingBlocks READONLY)
+
+    // Wallet lifecycle, as WalletControl expects it.
+    SLOT(QString createAccountPublic())
+    SLOT(QString createAccountPrivate())
+    SLOT(void refreshAccounts())
+    SLOT(void refreshBalances())
+    SLOT(QString getBalance(QString accountIdHex, bool isPublic))
+    SLOT(QString createNewDefault(QString password))
+    SLOT(QString createNew(QString configPath, QString storagePath, QString password))
+    SLOT(bool openExisting())
+    SLOT(bool openExistingWithPassword(QString password))
+    SLOT(void cancelSync())
+    SLOT(void disconnectWallet())
+    SLOT(bool setFeePayer(QString accountId))
+
+    // liquidation_module.overview(), empty until the first read: block, chainTime, coverage,
+    // totalDebt, unlistedDebt, deployment, loans and auctions, all from one block.
+    PROP(QVariantMap overview READONLY)
+    // Why the last read failed, or empty. The overview is then the last good one.
+    PROP(QString overviewError READONLY)
+    // When the overview was read, in milliseconds by this device's clock.
+    PROP(QString readAt READONLY)
+    // How far the blocks are read: { startBlock, scannedTo, lastBlock, upToDate, scanError }.
+    PROP(QVariantMap scan READONLY)
+    // The wallet's public accounts in base58, as loans and auctions name theirs.
+    PROP(QStringList ownAccounts READONLY)
+    // The wallet's public token holdings, largest first: { id, balance }.
+    PROP(QVariantList collateralHoldings READONLY)
+    PROP(QVariantList stablecoinHoldings READONLY)
+    // Whether the lists above were read at all, and why the last read failed. An empty list
+    // means "none" only when they were read and nothing failed.
+    PROP(bool holdingsRead READONLY)
+    PROP(QString holdingsError READONLY)
+    // Why the notes about sent transactions can't be used, or empty. Nothing is sent then.
+    PROP(QString recordsError READONLY)
+    PROP(QString recordsFile READONLY)
+    // Why setRecordsAside changed nothing. Empty: it worked.
+    PROP(QString asideError READONLY)
+    // Transactions the user stopped waiting for that can still go through:
+    // { kind, ownerId, transactionId, mayBeIncluded }.
+    PROP(QVariantList earlierTransactions READONLY)
+    // The loan or auction whose last settled transaction the overview doesn't show yet.
+    PROP(QString behindId READONLY)
+    // Reading went on for a while without getting past that transaction.
+    PROP(bool behindExpired READONLY)
+    // The running or last action: { kind, ownerId, auctionId, state, steps, error, reason,
+    // canStopWaiting, … }. kind is liquidate, bid or claim; ownerId the loan or the auction.
+    PROP(QVariantMap flow READONLY)
+    // How the accounts of the last settled action changed since it was started:
+    // { ownerId, stablecoins, collateral }, signed amounts. Empty while that isn't known.
+    PROP(QVariantMap outcome READONLY)
+
+    SLOT(void refresh())
+    // request: { action, positionId, rewardToId } to liquidate, { action, auctionId, bidderId,
+    // pay, minimumCollateral, collateralToId, rivalPay } to bid, { action, auctionId, toId } to
+    // claim. The module's preview. With `test` the wallet also tries the transaction out, which
+    // gives the fee.
+    SLOT(QVariantMap previewAction(QVariantMap request))
+    // Sends it, after another preview; progress is in `flow`. `shown` is the preview the user
+    // agreed to and `earlier` how many earlier transactions were shown. A bid is bound by its
+    // minimum. A liquidation or a claim that would now give less is not sent, and the error is
+    // preview_changed with the new one as `preview`.
+    SLOT(QVariantMap startAction(QVariantMap request))
+    SLOT(void dismissFlow())
+    SLOT(void stopWaiting())
+    SLOT(void setRecordsAside())
+}

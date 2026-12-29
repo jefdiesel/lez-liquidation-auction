@@ -16,7 +16,7 @@ use stablecoin_core::compute_position_vault_pda;
 
 use crate::{
     chain::{Chain, Rpc},
-    deployment::{read_house, Deployment, Refusal, Snapshot},
+    deployment::{read_house, Deployment, Refusal, Snapshot, LATER_MILLISECONDS},
     ids::{parse_amount, parse_id, with_ids},
     overview::{auction_json, discount_now, Loan},
     plan::{self, attach, BidPlan},
@@ -150,12 +150,31 @@ pub fn liquidate(
             "invalid_reward_holding",
         ));
     }
+    // What could refuse it in a later block although nothing does now. A liquidation has no
+    // minimum of its own, so this is said before it is sent.
+    let mut later = Vec::new();
+    if loan
+        .as_ref()
+        .is_some_and(|loan| loan.liquidatable && !loan.stays_liquidatable(&deployment))
+    {
+        later.push(Refusal(
+            "position_healthy",
+            "Position is not undercollateralized",
+        ));
+    }
+    if deployment.price_expires_soon() {
+        later.push(Refusal("price_stale", "the feed's price is stale"));
+    }
     let preview = with_ids(
         json!({
             "block": snapshot.block,
             "chainTime": deployment.now.to_string(),
             "accepted": found.is_empty(),
             "refusals": refusals(&found),
+            "laterMilliseconds": LATER_MILLISECONDS.to_string(),
+            "laterRefusals": refusals(&later),
+            "debtToCoverAtMost":
+                loan.as_ref().map_or(0, |loan| loan.highest_debt(&deployment)).to_string(),
             "nonce": nonce.to_string(),
             "collateralSeized": seized.to_string(),
             "reward": reward.to_string(),
