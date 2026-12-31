@@ -1,7 +1,10 @@
 #pragma once
 
 #include <atomic>
+#include <map>
+#include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -34,22 +37,47 @@ public:
     /// Preview a bid: what it pays and gets, the change, and the same after someone else's bid.
     LogosMap previewBid(const LogosMap& request);
 
-    /// Preview the owner's claim of the collateral an auction did not need.
+    /// Preview the owner's claim of the collateral an auction did not need. It may go to a private
+    /// account of the owner's; the claim itself is public, and names that account.
     LogosMap previewClaim(const LogosMap& request);
 
     /// Liquidate a position. The wallet signs for the fee payer only.
     LogosMap liquidate(const LogosMap& request);
 
-    /// Bid stablecoins for discounted collateral, signed by the paying holding.
+    /// Bid stablecoins for discounted collateral, signed by the paying holding. If that is a
+    /// private account the bid is proven on this device, which takes minutes: the answer has a
+    /// proofId for proofStatus.
     LogosMap placeBid(const LogosMap& request);
 
     /// Claim the rest of an ended auction, signed by the owner of the liquidated position.
     LogosMap claimCollateral(const LogosMap& request);
 
+    /// Catch up with the chain and read the wallet's private accounts: { id, native, stablecoins,
+    /// collateral } each, null for a token it can't hold yet.
+    LogosMap privateHoldings();
+
+    /// Preview an empty holding of an asset (collateral or stablecoins) on an account.
+    LogosMap previewPrepareHolding(const LogosMap& request);
+
+    /// Make an account able to hold an asset. A private account's is proven, as a private bid is.
+    LogosMap prepareHolding(const LogosMap& request);
+
+    /// Preview moving an amount of an asset (collateral, stablecoins or native) between accounts.
+    LogosMap previewMoveTokens(const LogosMap& request);
+
+    /// Move an asset between accounts of the wallet. With a private one it is proven, as a private
+    /// bid is. A private sender isn't named in public; a private recipient is.
+    LogosMap moveTokens(const LogosMap& request);
+
+    /// How a private transaction is doing: proving, sent with its transactionId, or failed. It is
+    /// sent as soon as it is proven. proof_not_found after a restart: it may have been sent.
+    LogosMap proofStatus(const LogosMap& request);
+
     /// What became of a sent transaction: pending, applied or reverted.
     LogosMap transactionStatus(const LogosMap& request);
 
-    /// The nonces of accounts, by the id they were asked for, and the chain's height.
+    /// The nonces of accounts, by the id they were asked for, and the chain's height. For a private
+    /// account of the wallet it is a count kept on this device: one more for each state seen.
     LogosMap accountNonces(const LogosMap& request);
 
     /// Which of the accounts hold the collateral and the stablecoin. An account that can't be
@@ -58,26 +86,57 @@ public:
 
 private:
     using Operation = char* (*)(const char*);
+    enum class Kind { Liquidate, Bid, Claim, Funds };
+    // A private transaction on its way through the wallet, which answers when it has sent it.
+    struct Proof;
 
     LogosMap settings(bool with_program);
     std::string normalizeAccountId(const std::string& id);
-    // The wallet's public accounts in hex. Throws when it doesn't say.
-    std::vector<std::string> walletAccounts();
+    // The wallet's accounts in hex: the public or the private ones. Throws when it doesn't say.
+    std::vector<std::string> walletAccounts(bool are_public = true);
+    // The private ones, or while the wallet proves something, as it last gave them.
+    std::set<std::string> privateIds();
     bool walletHolds(const std::vector<std::string>& account_ids);
-    LogosMap preview(Operation operation, const LogosMap& request);
-    LogosMap submit(Operation operation, const LogosMap& request);
+    // The private accounts among those a request names, as the library takes them.
+    LogosMap privateAccounts(const LogosMap& request, const std::set<std::string>& owned);
+    LogosMap privateAccount(const std::string& id);
+    // Refuses what a private account can't do, before anything is worked out.
+    void checkPrivacy(Kind kind, const LogosMap& request, const std::string& payer,
+                      const std::set<std::string>& owned);
+    void syncPrivate();
+    LogosMap preview(Operation operation, Kind kind, const LogosMap& request);
+    LogosMap submit(Operation operation, Kind kind, const LogosMap& request);
     LogosMap sendPlan(const LogosMap& plan, const std::string& payer, bool dry_run,
-                      const std::string& maximum_fee = {});
+                      const std::string& maximum_fee, const std::set<std::string>& owned);
+    // Runs or proves the programs on this device. Without `dry_run` the answer comes in `proof_`.
+    LogosMap sendPrivately(const LogosMap& plan, const std::string& payer, bool dry_run,
+                           const std::string& maximum_fee, const std::set<std::string>& owned);
+    std::vector<std::uint8_t> programCode(const std::string& program_id);
+    // Throws while the wallet proves something: it answers nothing else meanwhile.
+    void requireWallet();
     // Throws when the balance can't be read.
-    bool payerIsShort(const std::string& payer, const std::string& held);
-    void addDryRun(LogosMap& preview, const LogosMap& plan, const std::string& payer);
+    bool payerIsShort(const std::string& payer, const std::string& held, bool is_public);
+    void addDryRun(LogosMap& preview, const LogosMap& plan, const std::string& payer,
+                   const std::set<std::string>& owned);
+    std::string countedNonce(const std::string& id, const std::string& nonce);
 
     LogosMap cursor();
     void keepCursor(const LogosMap& cursor);
-    std::string cursorFile();
+    std::string dataFile(const char* name);
 
     std::mutex cursorMutex_;
     std::string cursorJson_;
     // Whether the last overview listed as many as it can, so that the wallet's own may be missing.
     std::atomic<bool> longList_{false};
+
+    // Shared with the wallet's answer, which can come after this object is gone.
+    std::shared_ptr<Proof> proof_;
+    std::mutex knownMutex_;
+    // What the wallet said before, for while it is busy: ids in hex, and the sequencer.
+    std::map<std::string, std::string> knownIds_;
+    std::string knownSequencer_;
+    std::set<std::string> knownPrivate_;
+    // The code of the programs read so far, by id.
+    std::map<std::string, std::vector<std::uint8_t>> programs_;
+    std::mutex noncesMutex_;
 };

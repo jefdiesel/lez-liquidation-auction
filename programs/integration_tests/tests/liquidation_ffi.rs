@@ -29,8 +29,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
+use clock_core::clock_account_id;
 use harness::*;
-use integration_tests::{account, assert_refused, key, tick, TestSigner};
+use integration_tests::{
+    account, assert_refused, key,
+    private::{PrivateAccount, PrivateCall},
+    tick, TestSigner,
+};
 use lee::{error::LeeError, PublicExecutionContext};
 use lee_core::{
     account::{Account, AccountId, Actor},
@@ -38,8 +43,9 @@ use lee_core::{
 };
 use liquidation_core::{LiquidationState, Message as LiquidationMessage};
 use liquidation_ffi::{
-    advance, bid, chain::Chain, check, claim, ids::parse_id, liquidate, read_holdings, Bid, Cursor,
-    LiquidationResult, SURE_AFTER,
+    advance, bid, chain::Chain, check, claim, ids::parse_id, liquidate, move_tokens, prepare,
+    read_holdings, Asset, Bid, Cursor, LiquidationResult, PrivateAccount as WalletAccount,
+    PrivateState, WithPrivate, SURE_AFTER,
 };
 use liquidation_harness::{
     auction, auction_id, configure, deploy_liquidation, house, keeper_id, liquidation_id,
@@ -1387,4 +1393,237 @@ fn ones_own_loan_is_listed_however_many_there_are() {
     };
     assert_eq!(listed(&[]), (200, 51.into(), false));
     assert_eq!(listed(&[user.id()]), (201, 50.into(), true));
+}
+
+// ── Private accounts ─────────────────────────────────────────────────────────────
+
+/// A message as its plan has it: bytes already.
+struct Raw(Vec<u8>);
+
+impl borsh::BorshSerialize for Raw {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        writer.write_all(&self.0)
+    }
+}
+
+fn catalog(world: &World) -> Vec<(AccountId, &'static [u8])> {
+    let clock: &'static [u8] = Box::leak(programs::clock().elf().to_vec().into_boxed_slice());
+    vec![
+        (world.stablecoin, stablecoin_methods::STABLECOIN_ELF),
+        (world.token, token_methods::TOKEN_ELF),
+        (liquidation_id(), liquidation_methods::LIQUIDATION_ELF),
+        (clock_account_id(), clock),
+    ]
+}
+
+/// The account as the wallet hands it to the module.
+fn as_the_wallet_has_it(world: &World, account: &PrivateAccount) -> WalletAccount {
+    let state = account.actor_state(world.token);
+    WalletAccount {
+        id: account.id().to_string(),
+        actor_states: if state.is_empty() {
+            Vec::new()
+        } else {
+            vec![PrivateState {
+                program: hex(world.token.value()),
+                data: hex(&state),
+            }]
+        },
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Proves and sends a preview's plan with one private account in it, which signs if the plan asks
+/// it to and is only credited otherwise. The proof is made now, and lands at `settle_at`.
+fn prove_plan(
+    world: &mut World,
+    preview: &Value,
+    private: &PrivateAccount,
+    keys: &[&TestSigner],
+    settle_at: Option<u64>,
+) -> Result<(), LeeError> {
+    let plan = &preview["plan"];
+    let id = |value: &Value| parse_id(value.as_str().expect("text")).expect("an id");
+    let actors: Vec<Actor> = plan["accountIds"]
+        .as_array()
+        .expect("ids")
+        .iter()
+        .zip(plan["actorProgramIds"].as_array().expect("ids"))
+        .map(|(account, program)| Actor::new(id(account), id(program)))
+        .collect();
+    let signs: Vec<bool> =
+        serde_json::from_value(plan["signingRequirements"].clone()).expect("signers");
+    let bytes: Vec<u8> = serde_json::from_value(plan["message"].clone()).expect("a message");
+    let mut call = PrivateCall::to(actors[0], &Raw(bytes));
+    let mut taken = BTreeSet::new();
+    for (actor, signs) in actors.iter().zip(signs) {
+        if actor.account_id == private.id() {
+            if taken.insert(actor.account_id) {
+                call = if signs {
+                    call.authorized(private)
+                } else {
+                    call.witnessed(private).promote(private)
+                };
+            }
+            continue;
+        }
+        call = call.public(*actor);
+        if signs && taken.insert(actor.account_id) {
+            let signer = keys
+                .iter()
+                .find(|key| account(key) == actor.account_id)
+                .expect("a key for every signer");
+            call = call.signer(signer);
+        }
+    }
+    call.settle_at = settle_at;
+    let programs = catalog(world);
+    call.submit(&mut world.state, &programs)
+}
+
+/// What the private account holds after a transaction that changed its balance.
+fn settles(world: &World, account: &mut PrivateAccount, definition_id: AccountId, balance: u128) {
+    let state = TokenState::Holding(TokenHolding {
+        definition_id,
+        balance,
+    })
+    .encode();
+    account.settle(&world.state, world.token, state);
+}
+
+/// A private account prepared by the module's plan.
+fn prepared(world: &mut World, byte: u8, asset: Asset) -> PrivateAccount {
+    let mut private = PrivateAccount::new(byte);
+    let base = shown(world);
+    let chain = WithPrivate::new(&base, vec![as_the_wallet_has_it(world, &private)]).expect("read");
+    let preview = prepare(&chain, liquidation_id(), private.id(), asset).expect("it reads");
+    assert_eq!(preview["accepted"], true, "{preview}");
+    prove_plan(world, &preview, &private, &[], None).expect("the holding is prepared");
+    let definition = match asset {
+        Asset::Collateral => world.collateral_definition,
+        _ => definition_id(world),
+    };
+    settles(world, &mut private, definition, 0);
+
+    let base = shown(world);
+    let chain = WithPrivate::new(&base, vec![as_the_wallet_has_it(world, &private)]).expect("read");
+    let again = prepare(&chain, liquidation_id(), private.id(), asset).expect("it reads");
+    assert_eq!(codes(&again), ["holding_exists"]);
+    private
+}
+
+fn preview_private_bid(world: &World, private: &PrivateAccount, offer: &Bid) -> Value {
+    let base = shown(world);
+    let chain = WithPrivate::new(&base, vec![as_the_wallet_has_it(world, private)]).expect("read");
+    bid(&chain, liquidation_id(), offer).expect("the preview reads")
+}
+
+/// The whole way of a private bid with the module's plans: prepared, filled, and settled a minute
+/// after its proof, for more than the preview said; then one that somebody else was before, one
+/// that came too late, and what is left taken out again.
+#[test]
+fn a_private_bid_does_what_its_preview_says_or_nothing() {
+    let (mut world, user, _, bidder) = open_auction();
+    let stable = definition_id(&world);
+    let mut private = prepared(&mut world, 100, Asset::Stablecoins);
+
+    let move_preview = |world: &World, private: &PrivateAccount, from, to, amount| {
+        let base = shown(world);
+        let chain =
+            WithPrivate::new(&base, vec![as_the_wallet_has_it(world, private)]).expect("read");
+        move_tokens(
+            &chain,
+            liquidation_id(),
+            from,
+            to,
+            Asset::Stablecoins,
+            amount,
+        )
+        .expect("the preview reads")
+    };
+    let purse = account(&bidder.stable);
+    let fill = move_preview(&world, &private, purse, private.id(), 40_000_000);
+    assert_eq!(fill["accepted"], true, "{fill}");
+    prove_plan(&mut world, &fill, &private, &[&bidder.stable], None).expect("it is filled");
+    settles(&world, &mut private, stable, 40_000_000);
+    assert_eq!(holding_balance(&world, purse), FUNDS - 40_000_000);
+    let too_much = move_preview(&world, &private, private.id(), purse, 40_000_001);
+    assert_eq!(codes(&too_much), ["insufficient_balance"]);
+
+    // A minute between the proof and its settlement: the price fell, and nothing else changed.
+    wait(&mut world, 5);
+    let mut mine = offer(&user, &bidder, 30_000_000);
+    mine.bidder = private.id();
+    let preview = preview_private_bid(&world, &private, &mine);
+    assert_eq!(preview["accepted"], true, "{preview}");
+    let before = holding_balance(&world, mine.collateral_to);
+    let lands = now(&world) + 60_000;
+    prove_plan(&mut world, &preview, &private, &[], Some(lands)).expect("the bid settles");
+    settles(&world, &mut private, stable, 10_000_000);
+    let bought = holding_balance(&world, mine.collateral_to) - before;
+    assert!(bought > amount(&preview["collateral"]), "{bought}");
+
+    // Nothing left when it lands: refused whole, and the private account keeps its money.
+    let mut rival = offer(&user, &bidder, 0);
+    let left = auction(&world, liquidation_id(), user.id(), 0)
+        .expect("it is there")
+        .remaining_debt();
+    mine.pay = 8_000_000;
+    let shared = preview_private_bid(&world, &private, &mine);
+    let snapshot = world.state.clone();
+    rival.pay = left;
+    let all = preview_bid(&world, &rival);
+    send_plan(&mut world, &all, &[&bidder.stable]).expect("the rival ends it");
+    let late = prove_plan(&mut world, &shared, &private, &[], None);
+    assert_refused(&late, INVALID_INPUT, "this auction is over");
+    world.state = snapshot;
+
+    // Less left than it pays for: it gets that, and the change goes to the public account.
+    rival.pay = left - 3_000_000;
+    let first = preview_bid(&world, &rival);
+    send_plan(&mut world, &first, &[&bidder.stable]).expect("the rival bids first");
+    let change = holding_balance(&world, mine.change_to);
+    prove_plan(&mut world, &shared, &private, &[], None).expect("it gets what is left");
+    settles(&world, &mut private, stable, 2_000_000);
+    assert_eq!(holding_balance(&world, mine.change_to) - change, 5_000_000);
+
+    let out = move_preview(&world, &private, private.id(), purse, 2_000_000);
+    assert_eq!(out["accepted"], true, "{out}");
+    let before = holding_balance(&world, purse);
+    prove_plan(&mut world, &out, &private, &[], None).expect("it is taken out");
+    settles(&world, &mut private, stable, 0);
+    assert_eq!(holding_balance(&world, purse) - before, 2_000_000);
+}
+
+/// The owner signs a claim in public. The collateral arrives in the private account in that same
+/// transaction, exactly as much as the preview said.
+#[test]
+fn a_claim_arrives_in_a_private_account_at_once() {
+    let (mut world, user, _, bidder) = open_auction();
+    wait(&mut world, 10);
+    let mut all = offer(&user, &bidder, 0);
+    all.pay = auction(&world, liquidation_id(), user.id(), 0)
+        .expect("it is there")
+        .remaining_debt();
+    let preview = preview_bid(&world, &all);
+    send_plan(&mut world, &preview, &[&bidder.stable]).expect("the auction ends");
+
+    let collateral = world.collateral_definition;
+    let mut private = prepared(&mut world, 120, Asset::Collateral);
+    let id = auction_id(liquidation_id(), user.id(), 0);
+    let base = shown(&world);
+    let chain =
+        WithPrivate::new(&base, vec![as_the_wallet_has_it(&world, &private)]).expect("read");
+    let preview = claim(&chain, liquidation_id(), id, private.id()).expect("the preview reads");
+    assert_eq!(preview["accepted"], true, "{preview}");
+    prove_plan(&mut world, &preview, &private, &[&user.owner], None).expect("the owner claims");
+    settles(
+        &world,
+        &mut private,
+        collateral,
+        amount(&preview["collateral"]),
+    );
 }

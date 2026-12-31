@@ -1,5 +1,6 @@
 //! The wallet's submission: every actor a transaction reaches, the root first, and who authorizes.
 
+use borsh::BorshSerialize;
 use clock_core::clock_actor;
 use lee_core::account::{AccountId, Actor};
 use liquidation_core::{compute_house_pda, compute_proceeds_pda, Auction, Message};
@@ -9,10 +10,10 @@ use stablecoin_core::{compute_position_vault_pda, compute_surplus_holding_pda};
 use crate::{deployment::Deployment, ids::hex_id, LiquidationError, LiquidationResult};
 
 /// A signature attaches to an (account, program) pair, even when two actors share an account.
-struct Plan(Vec<(Actor, bool)>);
+pub(crate) struct Plan(Vec<(Actor, bool)>);
 
 impl Plan {
-    fn root(actor: Actor, signs: bool) -> Self {
+    pub fn root(actor: Actor, signs: bool) -> Self {
         Self(vec![(actor, signs)])
     }
 
@@ -20,7 +21,7 @@ impl Plan {
         self.add(actor, true)
     }
 
-    fn reaches(self, actor: Actor) -> Self {
+    pub fn reaches(self, actor: Actor) -> Self {
         self.add(actor, false)
     }
 
@@ -33,6 +34,11 @@ impl Plan {
     }
 
     fn message(self, message: &Message) -> LiquidationResult {
+        self.encoded(message)
+    }
+
+    /// A message of any program: also the token's.
+    pub fn encoded(self, message: &impl BorshSerialize) -> LiquidationResult {
         let bytes = borsh::to_vec(message).map_err(|_| LiquidationError("backend_error"))?;
         let ids = |id: fn(&Actor) -> AccountId| -> Vec<String> {
             self.0.iter().map(|(actor, _)| hex_id(id(actor))).collect()

@@ -15,6 +15,7 @@ pub mod ids;
 mod overview;
 mod plan;
 mod preview;
+mod private;
 mod reads;
 mod scan;
 
@@ -27,7 +28,11 @@ pub use preview::{
     bid, claim, liquidate, preview_bid, preview_claim, preview_liquidate, Bid, BidRequest,
     ClaimRequest, LiquidateRequest,
 };
-pub use reads::{holdings, nonces, read_holdings, receipt, HoldingsRequest};
+pub use private::{
+    move_tokens, prepare, preview_move, preview_prepare, Asset, MoveRequest, PrepareRequest,
+    PrivateAccount, PrivateState, WithPrivate,
+};
+pub use reads::{holdings, nonces, program, read_holdings, receipt, HoldingsRequest};
 pub use scan::{advance, sync, Cursor, SyncRequest};
 use serde_json::Value;
 

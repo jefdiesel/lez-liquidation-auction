@@ -76,6 +76,30 @@ char *liquidation_preview_bid(const char *request_json);
 char *liquidation_preview_claim(const char *request_json);
 
 /**
+ * Previews an empty holding of one of the two tokens and builds its submission plan.
+ *
+ * # Safety
+ * `request_json` must be null or point to a live NUL-terminated byte string.
+ */
+char *liquidation_preview_prepare(const char *request_json);
+
+/**
+ * Previews a transfer between two holdings and builds its submission plan.
+ *
+ * # Safety
+ * `request_json` must be null or point to a live NUL-terminated byte string.
+ */
+char *liquidation_preview_move(const char *request_json);
+
+/**
+ * Reads the code of a deployed program from the chain.
+ *
+ * # Safety
+ * `request_json` must be null or point to a live NUL-terminated byte string.
+ */
+char *liquidation_program(const char *request_json);
+
+/**
  * Reads what became of a transaction: pending, applied or reverted.
  *
  * # Safety

@@ -11,6 +11,7 @@
 #include <fstream>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -24,6 +25,14 @@ namespace {
 
 using json = nlohmann::json;
 const std::string TX(64, 'a');
+constexpr char LOADER[] = "JAQ5MVHbCkSYRzXunsrNuM2m1LS859PGveHfoYPAmcvZ";
+constexpr char CLOCK_PROGRAM[] = "7timEoFDdtDAjQdKWNB5GFAHBAtZy6j1hfu6UKvjoki2";
+// The fixture's auction is of this position's collateral.
+constexpr char OWNER[] = "8LLGzHhEvbxgnS9VijKK1xAsn3YJg8tNzFtJrSByjSGt";
+const std::string OWNER_HEX = "6cf5a38f3a7b27c1d559f121a9cf3590393af9e49456f35685cf1b779779f82d";
+// Another stablecoin holding, a public one.
+constexpr char CHANGE[] = "6gBq2J7rg3x2ic1de6QBSXq5WLfuaLfswGz7tvmKkz6P";
+const std::string CHANGE_HEX = "5454545454545454545454545454545454545454545454545454545454545454";
 
 // The sequencer's JSON-RPC endpoint on a loopback port, answering from the fixture.
 class Sequencer {
@@ -65,6 +74,8 @@ public:
     json receipt;
     std::atomic<int> blocks_served{0};
     std::atomic<int> accounts_served{0};
+    std::mutex asked_mutex;
+    std::set<std::string> asked;
     // Every request fails.
     std::atomic<bool> down{false};
 
@@ -83,6 +94,8 @@ private:
             }
         } else if (method == "getAccount") {
             ++accounts_served;
+            const std::lock_guard<std::mutex> lock(asked_mutex);
+            asked.insert(params.at(0).get<std::string>());
             result = accounts.value(params.at(0).get<std::string>(), json());
         } else if (method == "getTransactionReceipt") {
             result = receipt;
@@ -201,6 +214,89 @@ struct Fixture {
     LogosMap bid() {
         return {{"auctionId", fixture::AUCTION}, {"bidderId", fixture::BIDDER}, {"pay", "400000000"},
                 {"minimumCollateral", "1"}, {"collateralToId", fixture::REWARD}, {"feePayerId", fixture::PAYER}};
+    }
+};
+
+// The run of a transaction that a private account pays for.
+json privateRun(const char* held = "900000") {
+    return {{"success", true},
+            {"is_dry_run", true},
+            {"dry_run", {{"fee_at_head", "500000"},
+                         {"reserve_at_head", "0"},
+                         {"headroom_reserve", held},
+                         {"revert_reason", json()}}},
+            {"fee", {{"kind", "private"}, {"reserve", held}}}};
+}
+
+json error(const char* reason) { return {{"success", false}, {"error", reason}}; }
+
+// The bidder's account is a private one of the wallet's: the chain doesn't have it.
+struct PrivateFixture : Fixture {
+    PrivateFixture() {
+        wallet().base58_ids[fixture::BIDDER] = fixture::BIDDER_HEX;
+        wallet().base58_ids[fixture::REWARD] = fixture::REWARD_HEX;
+        wallet().base58_ids[CHANGE] = CHANGE_HEX;
+        sequencer.accounts[CHANGE] = sequencer.accounts.at(fixture::BIDDER);
+        makePrivate(fixture::BIDDER, fixture::BIDDER_HEX);
+        wallet().private_balance = "900000";
+        wallet().dry_run_reply = privateRun().dump();
+        // Every program is the same one instruction, in two parts.
+        const auto state = [&](const std::vector<int>& bytes) {
+            return json{{"nonce", 0}, {"data", {{"actor_states", {{LOADER, bytes}}}}}};
+        };
+        std::vector<int> header{0,  137, 130, 66,  22, 31,  249, 245, 8,   36,  230, 244, 212, 165, 161, 8, 18,
+                                32, 237, 235, 216, 140, 94, 58,  133, 159, 115, 34,  25,  205, 25,  155, 78};
+        header.insert(header.end(), 32, 2);
+        header.push_back(1);
+        for (const auto* id : {fixture::PROGRAM, fixture::TOKEN, CLOCK_PROGRAM}) sequencer.accounts[id] = state(header);
+        std::vector<int> first{1,  60, 0, 0, 0, 127, 69, 76, 70, 1, 1, 1, 0, 0, 0, 0, 0, 0,  0, 0, 0, 2,
+                               0,  243, 0, 1, 0, 0, 0, 0, 0, 32, 0, 52, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                               0,  52, 0, 32, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 84, 0, 0, 0, 1};
+        first.insert(first.end(), 32, 3);
+        sequencer.accounts["8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR"] = state(first);
+        sequencer.accounts["CktRuQ2mttgRGkXJtyksdKHjUdc2C4TgDzyB98oEzy8"]
+            = state({1, 28, 0, 0, 0, 0, 0, 32, 0, 0, 0, 32, 0, 4, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0, 4, 0, 0, 0, 115, 0, 0, 0, 0});
+    }
+
+    void makePrivate(const std::string& name, const std::string& hex) {
+        const auto on_chain = sequencer.accounts.at(name);
+        sequencer.accounts.erase(name);
+        std::string data;
+        for (const int byte : on_chain.at("data").at("actor_states").at(fixture::TOKEN).get<std::vector<int>>()) {
+            constexpr char digits[] = "0123456789abcdef";
+            data += {digits[byte / 16], digits[byte % 16]};
+        }
+        wallet().private_accounts[hex]
+            = {{"nonce", "77"}, {"actor_states", {{{"program", fixture::TOKEN_HEX}, {"data", data}}}}};
+        auto& inventory = wallet().inventory;
+        for (auto account = inventory.begin(); account != inventory.end(); ++account)
+            if (account->at("account_id") == hex) {
+                inventory.erase(account);
+                break;
+            }
+        inventory.push_back({{"account_id", hex}, {"is_public", false}});
+    }
+
+    LogosMap privateBid() {
+        auto request = bid();
+        request["feePayerId"] = fixture::BIDDER;
+        request["changeToId"] = CHANGE;
+        return request;
+    }
+
+    std::map<std::string, std::string> sentKinds() {
+        std::map<std::string, std::string> kinds;
+        for (const auto& account : wallet().submissions.back().accounts) {
+            const auto described = json::parse(account);
+            kinds[described.at("account_id")] = described.at("kind");
+        }
+        return kinds;
+    }
+
+    void answer(const std::string& text) {
+        logos::AsyncResult<std::string> result;
+        result.value = text;
+        wallet().answer(result);
     }
 };
 
@@ -609,4 +705,222 @@ LOGOS_TEST(a_transaction_is_followed_by_its_receipt_and_its_signers_nonces) {
     ScopedEnvironment nowhere{"LIQUIDATION_SEQUENCER_RPC_URL", "http://127.0.0.1:1"};
     LOGOS_ASSERT_EQ(f.module.accountNonces({{"accountIds", {fixture::PAYER}}}).at("error"), json("sequencer_unreachable"));
     LOGOS_ASSERT_EQ(f.module.transactionStatus(sent).at("error"), json("sequencer_unreachable"));
+}
+
+LOGOS_TEST(a_private_bid_is_proven_here_and_names_no_public_payer) {
+    PrivateFixture f;
+    const auto shown = f.module.previewBid(f.privateBid());
+    LOGOS_ASSERT_EQ(shown.at("accepted"), json(true));
+    LOGOS_ASSERT_EQ(shown.at("fee").at("expected"), json("500000"));
+    LOGOS_ASSERT_EQ(shown.at("fee").at("held"), json("900000"));
+    LOGOS_ASSERT_EQ(shown.at("fee").at("maximum"), json("1800000"));
+    // The wallet doesn't keep to it, and the app has to say so.
+    LOGOS_ASSERT_EQ(shown.at("fee").at("enforced"), json(false));
+    LOGOS_ASSERT(f.wallet().submissions.empty());
+
+    const auto placed = f.module.placeBid(f.privateBid());
+    LOGOS_ASSERT_EQ(placed.at("status"), json("ok"));
+    LOGOS_ASSERT(!placed.contains("transactionId"));
+    const LogosMap proof{{"proofId", placed.at("proofId")}};
+    LOGOS_ASSERT_EQ(f.module.proofStatus(proof).at("state"), json("proving"));
+
+    const auto& sent = f.wallet().submissions.at(0);
+    LOGOS_ASSERT(json::parse(sent.fee_params) == json({{"payer", fixture::BIDDER_HEX}, {"payer_is_public", false}}));
+    LOGOS_ASSERT_EQ(sent.accounts.size(), sent.programs.size());
+    for (const auto& [id, kind] : f.sentKinds())
+        LOGOS_ASSERT_EQ(kind, std::string(id == fixture::BIDDER_HEX ? "private_owned" : "public_no_sign"));
+    // The programs it runs, each once, the first of them the auction's.
+    LOGOS_ASSERT_EQ(f.wallet().program_kinds.size(), std::size_t{3});
+    LOGOS_ASSERT_EQ(json::parse(f.wallet().program_kinds.at(0)).at("account_id"), json(fixture::PROGRAM_HEX));
+    for (const auto size : f.wallet().program_sizes) LOGOS_ASSERT(size > 88);
+
+    // The wallet answers nothing else meanwhile, so it isn't asked, but the chain is still read.
+    f.wallet().on_list = [] { throw std::runtime_error("the wallet is busy"); };
+    LOGOS_ASSERT_EQ(f.module.placeBid(f.privateBid()).at("error"), json("wallet_busy"));
+    LOGOS_ASSERT_EQ(f.module.previewBid(f.bid()).at("error"), json("wallet_busy"));
+    LOGOS_ASSERT_EQ(f.module.privateHoldings().at("error"), json("wallet_busy"));
+    LOGOS_ASSERT_EQ(f.module.sync(LogosMap::object()).at("status"), json("ok"));
+    LOGOS_ASSERT_EQ(f.module.overview().at("status"), json("ok"));
+    LOGOS_ASSERT_EQ(f.module.deployment().at("status"), json("ok"));
+    LOGOS_ASSERT_EQ(f.module.tokenHoldings({{"accountIds", {fixture::REWARD}}}).at("status"), json("ok"));
+    LOGOS_ASSERT_EQ(f.module.tokenHoldings({{"accountIds", {fixture::BIDDER}}}).at("error"), json("wallet_busy"));
+    LOGOS_ASSERT_EQ(f.wallet().submissions.size(), std::size_t{1});
+    f.wallet().on_list = nullptr;
+
+    f.answer(json{{"success", true}, {"tx_hash", TX}}.dump());
+    const auto done = f.module.proofStatus(proof);
+    LOGOS_ASSERT_EQ(done.at("state"), json("sent"));
+    LOGOS_ASSERT_EQ(done.at("transactionId"), json(TX));
+    LOGOS_ASSERT_EQ(f.module.previewBid(f.privateBid()).at("accepted"), json(true));
+    // Nobody but the wallet was asked about the private account: that would tell whose it is.
+    LOGOS_ASSERT(f.sequencer.asked.count(fixture::BIDDER) == 0);
+    LOGOS_ASSERT(f.sequencer.asked.count(CHANGE) == 1);
+}
+
+LOGOS_TEST(a_proof_that_was_not_sent_says_why_and_one_from_before_a_restart_is_unknown) {
+    PrivateFixture f;
+    const auto failed = [&](const std::string& text) {
+        const auto placed = f.module.placeBid(f.privateBid());
+        LOGOS_ASSERT_EQ(placed.at("status"), json("ok"));
+        f.answer(text);
+        return f.module.proofStatus({{"proofId", placed.at("proofId")}});
+    };
+    const std::pair<const char*, const char*> known[] = {
+        {"send_generic_private_transaction_with_accounts: wallet FFI error 26", "would_revert"},
+        {"send_generic_private_transaction_with_accounts: wallet FFI error 21", "fee_payer_short"},
+        {"send_generic_private_transaction_with_accounts: wallet FFI error 12", "fee_payer_short"},
+        {"send_generic_private_transaction: accounts_json[0] needs a \"kind\"", "wallet_submission_failed"},
+        // The sequencer may have it.
+        {"send_generic_private_transaction_with_accounts: wallet FFI error 8", "submission_unknown"},
+        {"send_generic_private_transaction_with_accounts: wallet FFI error 99", "submission_unknown"},
+        {"", "submission_unknown"}};
+    for (const auto& [reason, code] : known) {
+        const auto status = failed(error(reason).dump());
+        LOGOS_ASSERT_EQ(status.at("status"), json("error"));
+        LOGOS_ASSERT_EQ(status.at("state"), json("failed"));
+        LOGOS_ASSERT_EQ(status.at("error"), json(code));
+    }
+    LOGOS_ASSERT_EQ(failed("").at("error"), json("submission_unknown"));
+    LOGOS_ASSERT_EQ(f.module.proofStatus({{"proofId", "1-1"}}).at("error"), json("proof_not_found"));
+    LOGOS_ASSERT_EQ(f.module.proofStatus(LogosMap::object()).at("error"), json("bad_request"));
+}
+
+LOGOS_TEST(what_a_private_account_cannot_do_is_refused_before_a_proof) {
+    PrivateFixture f;
+    const auto bid = [&](const char* key, const json& value) {
+        auto request = f.privateBid();
+        request[key] = value;
+        return f.module.previewBid(request).at("error");
+    };
+    // Its fee payer would name the bidder.
+    LOGOS_ASSERT_EQ(bid("feePayerId", fixture::PAYER), json("private_payer_missing"));
+    LOGOS_ASSERT_EQ(bid("collateralToId", fixture::BIDDER), json("holding_must_be_public"));
+    LOGOS_ASSERT_EQ(bid("changeToId", fixture::BIDDER_HEX), json("holding_must_be_public"));
+    auto request = f.privateBid();
+    request.erase("changeToId");
+    LOGOS_ASSERT_EQ(f.module.previewBid(request).at("error"), json("change_holding_missing"));
+    request = f.liquidation();
+    request["feePayerId"] = fixture::BIDDER;
+    LOGOS_ASSERT_EQ(f.module.previewLiquidate(request).at("error"), json("private_payer_not_possible"));
+    request = f.liquidation();
+    request["rewardToId"] = fixture::BIDDER;
+    LOGOS_ASSERT_EQ(f.module.liquidate(request).at("error"), json("holding_must_be_public"));
+    LOGOS_ASSERT(f.wallet().submissions.empty() && f.wallet().dry_runs.empty());
+
+    // The wallet's own words for a private payer: no reason, or no money.
+    f.wallet().dry_run_reply = error("x: wallet FFI error 26").dump();
+    auto refused = f.module.placeBid(f.privateBid());
+    LOGOS_ASSERT_EQ(refused.at("error"), json("refused"));
+    LOGOS_ASSERT_EQ(refused.at("refusals").at(0).at("code"), json("refused_by_program"));
+    f.wallet().dry_run_reply = error("x: wallet FFI error 12").dump();
+    LOGOS_ASSERT_EQ(f.module.placeBid(f.privateBid()).at("refusals").at(0).at("code"), json("fee_payer_short"));
+    f.wallet().dry_run_reply = privateRun("900001").dump();
+    LOGOS_ASSERT_EQ(f.module.placeBid(f.privateBid()).at("refusals").at(0).at("code"), json("fee_payer_short"));
+    // More than twice what was held when it was agreed to.
+    f.wallet().private_balance = "99999999";
+    f.wallet().dry_run_reply = privateRun("1800001").dump();
+    request = f.privateBid();
+    request["agreed"] = {{"maximumFee", "1800000"}};
+    LOGOS_ASSERT_EQ(f.module.placeBid(request).at("error"), json("fee_rose"));
+    // A program that isn't what its header says is never run.
+    auto& part = f.sequencer.accounts["CktRuQ2mttgRGkXJtyksdKHjUdc2C4TgDzyB98oEzy8"]["data"]["actor_states"][LOADER];
+    part[30] = 1;
+    PrivateFixture other;
+    other.sequencer.accounts = f.sequencer.accounts;
+    LOGOS_ASSERT_EQ(other.module.placeBid(other.privateBid()).at("error"), json("program_binary_mismatch"));
+    LOGOS_ASSERT(f.wallet().submissions.empty() && other.wallet().submissions.empty());
+}
+
+LOGOS_TEST(a_claim_to_a_private_account_is_public_but_for_the_account) {
+    PrivateFixture f;
+    f.makePrivate(fixture::REWARD, fixture::REWARD_HEX);
+    f.wallet().dry_run_reply = dryRun(nullptr).dump();
+    const LogosMap request{{"auctionId", fixture::AUCTION}, {"toId", fixture::REWARD}, {"feePayerId", fixture::PAYER}};
+    const auto owner = f.module.previewClaim(request).at("ownerId");
+    LOGOS_ASSERT_EQ(owner, json(OWNER));
+    LOGOS_ASSERT_EQ(f.module.claimCollateral(request).at("error"), json("account_not_in_wallet"));
+    f.wallet().inventory.push_back({{"account_id", OWNER_HEX}, {"is_public", true}});
+    const auto claimed = f.module.claimCollateral(request);
+    LOGOS_ASSERT_EQ(claimed.at("status"), json("ok"));
+    LOGOS_ASSERT(claimed.contains("proofId"));
+    const auto kinds = f.sentKinds();
+    LOGOS_ASSERT_EQ(kinds.at(OWNER_HEX), std::string("public"));
+    LOGOS_ASSERT_EQ(kinds.at(fixture::REWARD_HEX), std::string("private_owned"));
+    // The payer has no other part, and signs under the native token's program.
+    LOGOS_ASSERT_EQ(kinds.at(fixture::PAYER_HEX), std::string("public"));
+    LOGOS_ASSERT_EQ(f.wallet().submissions.back().programs.back(), std::string(64, '0'));
+    LOGOS_ASSERT(json::parse(f.wallet().submissions.back().fee_params)
+                 == json({{"payer", fixture::PAYER_HEX}, {"payer_is_public", true}, {"max_fee", "4000000"}}));
+    LOGOS_ASSERT(f.sequencer.asked.count(fixture::REWARD) == 0);
+    auto paid_privately = request;
+    paid_privately["feePayerId"] = fixture::BIDDER;
+    f.answer("");
+    LOGOS_ASSERT_EQ(f.module.previewClaim(paid_privately).at("error"), json("private_payer_not_possible"));
+}
+
+LOGOS_TEST(a_private_account_is_prepared_and_filled) {
+    PrivateFixture f;
+    const auto held = f.module.privateHoldings();
+    LOGOS_ASSERT_EQ(held.at("status"), json("ok"));
+    LOGOS_ASSERT_EQ(held.at("accounts").size(), std::size_t{1});
+    const auto& row = held.at("accounts").at(0);
+    LOGOS_ASSERT_EQ(row.at("id"), json(fixture::BIDDER));
+    LOGOS_ASSERT(!row.at("stablecoins").is_null() && row.at("collateral").is_null());
+    LOGOS_ASSERT_EQ(row.at("native"), json("0"));
+    LOGOS_ASSERT_EQ(f.wallet().synced, std::int64_t{7});
+
+    f.wallet().dry_run_reply = dryRun(nullptr).dump();
+    LogosMap prepare{{"accountId", fixture::BIDDER}, {"asset", "collateral"}, {"feePayerId", fixture::PAYER}};
+    auto preview = f.module.previewPrepareHolding(prepare);
+    LOGOS_ASSERT_EQ(preview.at("status"), json("ok"));
+    // It holds stablecoins already.
+    f.wallet().dry_run_reply = dryRun("already initialized").dump();
+    LOGOS_ASSERT_EQ(f.module.prepareHolding(prepare).at("refusals").at(0).at("code"), json("holding_exists"));
+    prepare["asset"] = "native";
+    LOGOS_ASSERT_EQ(f.module.previewPrepareHolding(prepare).at("error"), json("bad_request"));
+
+    f.wallet().dry_run_reply = dryRun(nullptr).dump();
+    f.wallet().inventory.push_back({{"account_id", CHANGE_HEX}, {"is_public", true}});
+    const LogosMap fill{{"fromId", CHANGE}, {"toId", fixture::BIDDER}, {"asset", "stablecoins"},
+                        {"amount", "5"}, {"feePayerId", fixture::PAYER}};
+    LOGOS_ASSERT(f.module.moveTokens(fill).contains("proofId"));
+    LOGOS_ASSERT_EQ(f.sentKinds().at(CHANGE_HEX), std::string("public"));
+    LOGOS_ASSERT_EQ(f.sentKinds().at(fixture::BIDDER_HEX), std::string("private_owned"));
+    f.answer(json{{"success", true}, {"tx_hash", TX}}.dump());
+    // Between public accounts nothing is proven.
+    auto open = fill;
+    open["toId"] = CHANGE;
+    open["fromId"] = fixture::PAYER;
+    LOGOS_ASSERT_EQ(f.module.moveTokens(open).at("transactionId"), json(TX));
+    open["feePayerId"] = fixture::BIDDER;
+    LOGOS_ASSERT_EQ(f.module.moveTokens(open).at("error"), json("private_payer_not_possible"));
+}
+
+LOGOS_TEST(a_private_accounts_states_are_counted_also_after_a_restart) {
+    std::string pattern = (std::filesystem::temp_directory_path() / "liquidation-XXXXXX").string();
+    LOGOS_ASSERT(mkdtemp(pattern.data()) != nullptr);
+    const auto read = [&](PrivateFixture& f, const char* nonce) {
+        f.wallet().private_accounts[fixture::BIDDER_HEX]["nonce"] = nonce;
+        return f.module.accountNonces({{"accountIds", {fixture::BIDDER, fixture::PAYER}}}).at("nonces");
+    };
+    {
+        PrivateFixture f;
+        f.module._logosCoreSetContext_("", "test", pattern);
+        LOGOS_ASSERT_EQ(read(f, "9000").at(fixture::BIDDER), json("0"));
+        LOGOS_ASSERT_EQ(read(f, "9000").at(fixture::BIDDER), json("0"));
+        LOGOS_ASSERT_EQ(read(f, "12").at(fixture::BIDDER), json("1"));
+        LOGOS_ASSERT_EQ(read(f, "12").at(fixture::PAYER), json("0"));
+    }
+    PrivateFixture f;
+    f.module._logosCoreSetContext_("", "test", pattern);
+    LOGOS_ASSERT_EQ(read(f, "12").at(fixture::BIDDER), json("1"));
+    // A state seen before is the same as before, never a new one.
+    LOGOS_ASSERT_EQ(read(f, "9000").at(fixture::BIDDER), json("0"));
+    for (int state = 0; state < 150; ++state)
+        LOGOS_ASSERT_EQ(read(f, std::to_string(100000 + state).c_str()).at(fixture::BIDDER), json(std::to_string(state + 2)));
+    LOGOS_ASSERT_EQ(read(f, "100149").at(fixture::BIDDER), json("151"));
+    LOGOS_ASSERT(f.sequencer.asked.count(fixture::BIDDER) == 0);
+    std::filesystem::remove_all(pattern);
+    // Where it can't be kept, it isn't given: a wrong count could send twice.
+    LOGOS_ASSERT_EQ(f.module.accountNonces({{"accountIds", {fixture::BIDDER}}}).at("error"), json("private_state_not_saved"));
 }

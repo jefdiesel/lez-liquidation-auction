@@ -3,8 +3,11 @@
 
 use std::cmp::Reverse;
 
-use lee_core::account::AccountId;
-use sequencer_reads::{NoncesRequest, ReadError, ReceiptRequest};
+use lee_core::{
+    account::AccountId,
+    native_token::{self, NATIVE_TOKEN_PROGRAM_ID},
+};
+use sequencer_reads::{NoncesRequest, PublicAccountRequest, ReadError, ReceiptRequest};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use token_core::{TokenHolding, TokenState};
@@ -13,6 +16,7 @@ use crate::{
     chain::{readable_accounts, Chain, Rpc, UNREACHABLE},
     deployment::read_house,
     ids::parse_id,
+    private::{PrivateAccount, WithPrivate},
     LiquidationError, LiquidationResult,
 };
 
@@ -30,6 +34,11 @@ pub fn receipt(request: ReceiptRequest) -> LiquidationResult {
     sequencer_reads::read_receipt(&request, WALLET_CONFIG).map_err(code)
 }
 
+/// The code of a deployed program, for a private transaction to run on this device.
+pub fn program(request: PublicAccountRequest) -> LiquidationResult {
+    sequencer_reads::read_program(&request, WALLET_CONFIG).map_err(code)
+}
+
 /// `{nonces, block}`. The height is read after the nonces, so it is never below the state they
 /// are from.
 pub fn nonces(request: NoncesRequest) -> LiquidationResult {
@@ -45,6 +54,9 @@ pub struct HoldingsRequest {
     pub sequencer: String,
     pub liquidation_program_id: String,
     pub ids: Vec<String>,
+    /// Those of `ids` that are the wallet's private ones.
+    #[serde(default)]
+    pub private_accounts: Vec<PrivateAccount>,
 }
 
 pub fn holdings(request: HoldingsRequest) -> LiquidationResult {
@@ -53,14 +65,16 @@ pub fn holdings(request: HoldingsRequest) -> LiquidationResult {
         .iter()
         .map(|id| parse_id(id))
         .collect::<LiquidationResult<Vec<_>>>()?;
+    let rpc = Rpc::new(&request.sequencer)?;
     read_holdings(
-        &Rpc::new(&request.sequencer)?,
+        &WithPrivate::new(&rpc, request.private_accounts)?,
         parse_id(&request.liquidation_program_id)?,
         &ids,
     )
 }
 
 /// Which of `ids` hold the deployment's collateral and its stablecoin, the largest first.
+/// `native` has what each account that could be read holds of the network's own token.
 /// `unreadAccounts` names those that couldn't be read; any other that is left out holds neither.
 pub fn read_holdings(
     chain: &dyn Chain,
@@ -95,6 +109,15 @@ pub fn read_holdings(
     Ok(json!({
         "collateral": of(house.collateral_definition_id),
         "stablecoins": of(house.stablecoin_definition_id),
+        "native": ids
+            .iter()
+            .zip(&accounts)
+            .filter_map(|(id, account)| {
+                let state = account.as_ref()?.data.actor_state(NATIVE_TOKEN_PROGRAM_ID).as_ref();
+                let balance = native_token::decode_balance(state).ok()?;
+                Some(json!({"id": id.to_string(), "balance": balance.to_string()}))
+            })
+            .collect::<Vec<_>>(),
         "unreadAccounts": ids
             .iter()
             .zip(&accounts)

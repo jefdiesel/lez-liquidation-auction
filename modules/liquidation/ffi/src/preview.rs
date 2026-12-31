@@ -20,6 +20,7 @@ use crate::{
     ids::{parse_amount, parse_id, with_ids},
     overview::{auction_json, discount_now, scaled, Loan},
     plan::{self, attach, BidPlan},
+    private::{PrivateAccount, WithPrivate},
     LiquidationError, LiquidationResult,
 };
 
@@ -230,6 +231,9 @@ pub struct BidRequest {
     /// Also say what this bid would get after someone else's bid of this much.
     #[serde(default)]
     pub rival_pay: Option<String>,
+    /// The bidder's account, when it is a private one.
+    #[serde(default)]
+    pub private_accounts: Vec<PrivateAccount>,
 }
 
 /// A bid with its accounts and amounts parsed.
@@ -246,8 +250,15 @@ pub struct Bid {
 pub fn preview_bid(request: BidRequest) -> LiquidationResult {
     let bidder = parse_id(&request.bidder_id)?;
     let amount = |value: Option<String>| value.as_deref().map(parse_amount).transpose();
+    let rpc = Rpc::new(&request.sequencer)?;
+    let chain = WithPrivate::new(&rpc, request.private_accounts)?;
+    // The change is worked out when the bid settles, minutes after its proof. A private holding can
+    // only be credited an amount the proof knew.
+    if chain.holds(bidder) && request.change_to_id.is_none() {
+        return Err(LiquidationError("change_holding_missing"));
+    }
     bid(
-        &Rpc::new(&request.sequencer)?,
+        &chain,
         parse_id(&request.liquidation_program_id)?,
         &Bid {
             auction: parse_id(&request.auction_id)?,
@@ -461,11 +472,15 @@ pub struct ClaimRequest {
     pub auction_id: String,
     /// The collateral holding that gets what was not sold.
     pub to_id: String,
+    /// That account, when it is a private one.
+    #[serde(default)]
+    pub private_accounts: Vec<PrivateAccount>,
 }
 
 pub fn preview_claim(request: ClaimRequest) -> LiquidationResult {
+    let rpc = Rpc::new(&request.sequencer)?;
     claim(
-        &Rpc::new(&request.sequencer)?,
+        &WithPrivate::new(&rpc, request.private_accounts)?,
         parse_id(&request.liquidation_program_id)?,
         parse_id(&request.auction_id)?,
         parse_id(&request.to_id)?,

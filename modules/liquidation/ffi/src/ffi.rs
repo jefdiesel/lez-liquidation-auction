@@ -3,13 +3,13 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
 };
 
-use sequencer_reads::{NoncesRequest, ReceiptRequest};
+use sequencer_reads::{NoncesRequest, PublicAccountRequest, ReceiptRequest};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
 use crate::{
     BidRequest, ClaimRequest, DeploymentRequest, HoldingsRequest, LiquidateRequest,
-    LiquidationResult, OverviewRequest, SyncRequest,
+    LiquidationResult, MoveRequest, OverviewRequest, PrepareRequest, SyncRequest,
 };
 
 /// `{"ok":true,"value":…}` or `{"ok":false,"error":"code"}`.
@@ -100,6 +100,36 @@ pub unsafe extern "C" fn liquidation_preview_bid(request_json: *const c_char) ->
 pub unsafe extern "C" fn liquidation_preview_claim(request_json: *const c_char) -> *mut c_char {
     // SAFETY: Forwarded from this function's caller contract.
     unsafe { call::<ClaimRequest>(request_json, crate::preview_claim) }
+}
+
+#[unsafe(no_mangle)]
+/// Previews an empty holding of one of the two tokens and builds its submission plan.
+///
+/// # Safety
+/// `request_json` must be null or point to a live NUL-terminated byte string.
+pub unsafe extern "C" fn liquidation_preview_prepare(request_json: *const c_char) -> *mut c_char {
+    // SAFETY: Forwarded from this function's caller contract.
+    unsafe { call::<PrepareRequest>(request_json, crate::preview_prepare) }
+}
+
+#[unsafe(no_mangle)]
+/// Previews a transfer between two holdings and builds its submission plan.
+///
+/// # Safety
+/// `request_json` must be null or point to a live NUL-terminated byte string.
+pub unsafe extern "C" fn liquidation_preview_move(request_json: *const c_char) -> *mut c_char {
+    // SAFETY: Forwarded from this function's caller contract.
+    unsafe { call::<MoveRequest>(request_json, crate::preview_move) }
+}
+
+#[unsafe(no_mangle)]
+/// Reads the code of a deployed program from the chain.
+///
+/// # Safety
+/// `request_json` must be null or point to a live NUL-terminated byte string.
+pub unsafe extern "C" fn liquidation_program(request_json: *const c_char) -> *mut c_char {
+    // SAFETY: Forwarded from this function's caller contract.
+    unsafe { call::<PublicAccountRequest>(request_json, crate::program) }
 }
 
 #[unsafe(no_mangle)]

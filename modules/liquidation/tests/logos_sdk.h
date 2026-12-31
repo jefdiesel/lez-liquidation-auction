@@ -1,5 +1,6 @@
 #pragma once
 
+#include <logos_async_result.h>
 #include <logos_call_error.h>
 #include <nlohmann/json.hpp>
 #include <cstdint>
@@ -33,8 +34,9 @@ struct TestLezCore {
         const auto entry = base58_ids.find(id);
         return entry == base58_ids.end() ? std::string() : entry->second;
     }
+    std::string private_balance = "2000000";
     std::string get_balance(const std::string&, bool is_public, logos::CallError*) {
-        return is_public ? balance : "";
+        return is_public ? balance : private_balance;
     }
     std::string getBlocks(const std::string&, const std::string&, logos::CallError*) {
         return local_sequencer ? "[]" : "";
@@ -54,6 +56,45 @@ struct TestLezCore {
                                                 logos::CallError*) {
         (dry_run ? dry_runs : submissions).push_back({ids, root, grants, message, payer, programs, fee_params});
         return dry_run ? dry_run_reply : reply;
+    }
+
+    // Private accounts, as get_account_private returns them, and what was proven for them.
+    std::map<std::string, nlohmann::json> private_accounts;
+    std::int64_t synced = 0;
+    std::vector<std::string> program_kinds;
+    std::vector<std::size_t> program_sizes;
+    std::function<void(logos::AsyncResult<std::string>)> answer;
+    std::string get_account_private(const std::string& id, logos::CallError*) {
+        const auto found = private_accounts.find(id);
+        return found == private_accounts.end() ? "" : found->second.dump();
+    }
+    std::int64_t get_current_block_height(logos::CallError*) { return 7; }
+    std::int64_t sync_to_block(std::int64_t block, logos::CallError*, int) {
+        synced = block;
+        return 0;
+    }
+    std::string send_generic_private_transaction_with_accounts(
+        const std::vector<std::string>& accounts, std::uint64_t root, const std::vector<std::uint8_t>& message,
+        const std::vector<std::uint8_t>& code, const std::string& kind,
+        const std::vector<std::vector<std::uint8_t>>& codes, const std::vector<std::string>& kinds,
+        const std::vector<std::string>& programs, const std::string& fee_params, bool dry_run, logos::CallError*,
+        int = 0) {
+        program_kinds = kinds;
+        program_kinds.insert(program_kinds.begin(), kind);
+        program_sizes = {code.size()};
+        for (const auto& other : codes) program_sizes.push_back(other.size());
+        (dry_run ? dry_runs : submissions).push_back({accounts, root, {}, message, "", programs, fee_params});
+        return dry_run ? dry_run_reply : reply;
+    }
+    void send_generic_private_transaction_with_accountsAsyncResult(
+        const std::vector<std::string>& accounts, std::uint64_t root, const std::vector<std::uint8_t>& message,
+        const std::vector<std::uint8_t>& code, const std::string& kind,
+        const std::vector<std::vector<std::uint8_t>>& codes, const std::vector<std::string>& kinds,
+        const std::vector<std::string>& programs, const std::string& fee_params, bool dry_run,
+        std::function<void(logos::AsyncResult<std::string>)> callback, int) {
+        send_generic_private_transaction_with_accounts(accounts, root, message, code, kind, codes, kinds, programs,
+                                                       fee_params, dry_run, nullptr);
+        answer = std::move(callback);
     }
 };
 struct LogosModules {
