@@ -170,6 +170,10 @@ jobs:
       - name: Unit tests
         run: cargo test ${{ matrix.crates }}
 
+      - name: Command line tool
+        if: matrix.name == 'liquidation'
+        run: python3 -m unittest discover modules/liquidation/cli/tests
+
   module:
     name: Modules → ${{ matrix.name }} → C++ plugin and tests
     needs: plan

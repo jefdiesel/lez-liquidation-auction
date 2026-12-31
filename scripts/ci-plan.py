@@ -214,6 +214,7 @@ COMPONENTS = [
     e2e("token-module"),
     e2e("oracle-module"),
     e2e("liquidation-module"),
+    e2e("liquidation-module-private"),
     {
         "kind": "single",
         "name": "integration",
