@@ -11,12 +11,15 @@ use crate::{ids::parse_id, LiquidationError, LiquidationResult};
 /// An image ID as risc0 has it.
 type Image = [u32; 8];
 
-/// By program address. The images are in `programs/liquidation/DECISIONS.md`, section 9; the
-/// clock's is that of LEZ v0.4.1. A program that its administrator replaces needs a new entry, and
-/// is refused until then.
-const KNOWN: [(&str, &str); 5] = [
-    // Logos's public testnet, the instance of 28 December 2026: token, twap_oracle, stablecoin,
-    // liquidation and the network's clock.
+/// By program address. The images are in `programs/liquidation/DECISIONS.md`, section 9. A program
+/// that its administrator replaces needs a new entry, and is refused until then.
+///
+/// The network's clock is not here: it has one address on every network and another image on each,
+/// and the one the testnet runs is no published build of LEZ. It runs in public, so the network
+/// uses its own. Other code for it here could only make a trial run wrong.
+const KNOWN: [(&str, &str); 4] = [
+    // Logos's public testnet, the instance of 28 December 2026: token, twap_oracle, stablecoin and
+    // liquidation.
     (
         "3eda779cf240a1dc7221beb67dac6fb118fe60058ccfa67bae13dec6b87f314b",
         "9949397c3574d6324573a325d88109d1381812af4d99a83fbb53bf69104ec3f5",
@@ -32,10 +35,6 @@ const KNOWN: [(&str, &str); 5] = [
     (
         "58ae9e6052bbb5d5242c90a7b443111059060099aa4ebf5020d8189669f26498",
         "da09dbc93408bf54994ea2af9b6be47be3c96f8fd0682af6ff3ad74857973677",
-    ),
-    (
-        "6665f6ce0a5369cce2cc5a6fd71fb08e4a4404d58420b1f82d690fd343f66147",
-        "f867a36a4a5fed88fc460ff86981aeaaa6cbcf5a266c0af66f3f58dd00b5e72d",
     ),
 ];
 

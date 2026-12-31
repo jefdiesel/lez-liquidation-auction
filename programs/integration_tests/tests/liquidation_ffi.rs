@@ -1627,11 +1627,3 @@ fn a_claim_arrives_in_a_private_account_at_once() {
         amount(&preview["collateral"]),
     );
 }
-
-/// The other images come from this repository's official build. The clock's comes with LEZ.
-#[test]
-fn the_known_clock_is_the_one_lez_ships() {
-    let address = "7timEoFDdtDAjQdKWNB5GFAHBAtZy6j1hfu6UKvjoki2";
-    let known = liquidation_ffi::pins::image_of(address, "").expect("it reads");
-    assert_eq!(known, Some(programs::clock().id()));
-}
