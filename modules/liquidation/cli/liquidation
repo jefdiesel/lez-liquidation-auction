@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+"""Lists, previews and sends liquidations, bids and claims through liquidation_module.
+
+It needs a running logoscore with lez_core (its wallet open) and liquidation_module loaded, and
+talks to it with logosctl. Amounts are whole numbers in the token's smallest unit.
+
+Exit codes: 0 it worked, 1 it was refused or failed and nothing was sent, or the network reverted
+it, 2 wrong usage, 3 it was sent and nobody knows yet what came of it.
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+MODULE = "liquidation_module"
+DONE, FAILED, USAGE, UNKNOWN = 0, 1, 2, 3
+# A preview reads the network and runs the programs. A private one syncs the wallet first.
+CALL_SECONDS = 1500
+PROOF_SECONDS = 2 * 3600
+RATIO_ONE = 1_000_000_000
+
+EXPLAIN = {
+    "auction_over": "The auction is over.",
+    "auction_running": "The auction is still running. The owner can claim when it is over.",
+    "below_minimum": "It would buy less collateral than your minimum.",
+    "change_holding_missing": "A private bid needs a public account for its change: --change-to.",
+    "fee_payer_short": "The fee payer has less than the network holds for the fee.",
+    "fee_rose": "The network's fee rose above the most you agreed to.",
+    "holding_must_be_public": "The collateral and the change of a bid need public accounts.",
+    "insufficient_balance": "The account has less than that.",
+    "nothing_to_claim": "Nothing is left to claim.",
+    "not_scanned_yet": "The blocks were not read yet. Run `list` first.",
+    "position_healthy": "This loan is not at risk.",
+    "preview_changed": "The numbers changed since the preview.",
+    "price_stale": "The price of the collateral is too old.",
+    "private_payer_missing": "A private bid pays its own fee, or the payer would be named beside it.",
+    "wallet_busy": "The wallet is making a proof. Try again when it is done.",
+}
+
+
+class Failure(Exception):
+    """An answer that isn't the one asked for."""
+
+    def __init__(self, code, reply=None):
+        super().__init__(code)
+        self.code = code
+        self.reply = reply or {}
+
+
+class NoAnswer(Exception):
+    """The call may have done what it was asked to."""
+
+
+class Module:
+    def __init__(self, logosctl, session):
+        self.command = [logosctl] + (["--config-dir", session] if session else [])
+
+    def call(self, method, request=None, seconds=CALL_SECONDS):
+        arguments = [] if request is None else ["json:" + json.dumps(request)]
+        command = self.command + ["--timeout", str(int(seconds * 1000)), "call", MODULE, method]
+        try:
+            run = subprocess.run(command + arguments, capture_output=True, text=True,
+                                 timeout=seconds + 30, check=False)
+        except FileNotFoundError:
+            raise SystemExit(usage(f"{command[0]} not found: set LOGOSCTL or --logosctl")) from None
+        except subprocess.TimeoutExpired:
+            raise NoAnswer("no answer in time") from None
+        lines = run.stdout.strip().splitlines()
+        try:
+            result = json.loads(lines[-1])["result"]
+            status = result["status"]
+        except (IndexError, KeyError, TypeError, ValueError):
+            raise NoAnswer((run.stderr.strip() or run.stdout.strip() or "no answer")[-400:]) from None
+        if status != "ok":
+            raise Failure(str(result.get("error") or "backend_error"), result)
+        return result
+
+    def read(self, method, request=None):
+        """For what only reads: no answer is a failure like any other."""
+        try:
+            return self.call(method, request)
+        except NoAnswer as lost:
+            raise Failure("no_answer", {"reason": str(lost)}) from None
+
+
+class Note:
+    """What was sent last, until it is known what came of it.
+
+    It is written before the transaction is handed over, so a tool that is stopped in between
+    leaves it behind and the next run doesn't send the same thing again.
+    """
+
+    def __init__(self, folder):
+        self.path = os.path.join(folder, "last-transaction.json")
+
+    def read(self):
+        try:
+            with open(self.path, encoding="utf-8") as file:
+                return json.load(file)
+        except FileNotFoundError:
+            return None
+        except ValueError:
+            # It was sent, by somebody, and that is all that is left to know.
+            return {"kind": "unknown", "nonces": {}}
+
+    def write(self, note):
+        folder = os.path.dirname(self.path)
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        # Beside it, then in its place: never half a note.
+        handle, name = tempfile.mkstemp(dir=folder)
+        with os.fdopen(handle, "w", encoding="utf-8") as file:
+            json.dump(note, file)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(name, self.path)
+
+    def claim(self, note):
+        """Writes the first note; False if another run of this tool was quicker."""
+        folder = os.path.dirname(self.path)
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        handle, name = tempfile.mkstemp(dir=folder)
+        with os.fdopen(handle, "w", encoding="utf-8") as file:
+            json.dump(note, file)
+            file.flush()
+            os.fsync(file.fileno())
+        try:
+            os.link(name, self.path)
+        except FileExistsError:
+            return False
+        finally:
+            os.unlink(name)
+        return True
+
+    def clear(self):
+        try:
+            os.unlink(self.path)
+        except FileNotFoundError:
+            pass
+
+
+def usage(message):
+    print(message, file=sys.stderr)
+    return USAGE
+
+
+def say(message=""):
+    print(message, flush=True)
+
+
+def explain(failure):
+    reply = failure.reply
+    codes = [refusal.get("code", "") for refusal in reply.get("refusals") or []] or [failure.code]
+    for code, refusal in zip(codes, reply.get("refusals") or [{}]):
+        text = EXPLAIN.get(code) or refusal.get("message") or ""
+        print(f"{code}: {text}" if text else code, file=sys.stderr)
+    if reason := reply.get("reason") or reply.get("feeErrorMessage"):
+        print(f"  {reason}", file=sys.stderr)
+
+
+def percent(value, one=10**27):
+    return f"{int(value) * 10000 // one / 100:.2f} %"
+
+
+# ── Reading ─────────────────────────────────────────────────────────────────────
+
+
+def catch_up(module):
+    """Reads the blocks since the last time. The first time can take long."""
+    while True:
+        scan = module.read("sync", {"seconds": 8})
+        if scan.get("scanError"):
+            raise Failure(scan["scanError"])
+        if scan["behind"] or scan["upToDate"] and not scan.get("unchecked"):
+            return
+        print(f"reading block {scan['scannedTo']} of {scan['lastBlock']}", file=sys.stderr)
+
+
+def list_all(module, options):
+    catch_up(module)
+    view = module.read("overview")
+    if options.json:
+        say(json.dumps(view))
+        return DONE
+    if view["coverage"] != "complete":
+        say(f"The list may be incomplete: {view['coverage']}"
+            f" (debt not listed: {view['unlistedDebt']})")
+    for code in (view.get("deployment") or {}).get("blockers") or []:
+        say(f"No loan can be liquidated now: {code['code'] if isinstance(code, dict) else code}")
+    say(f"Loans: {len(view['loans'])}")
+    for loan in view["loans"]:
+        if options.at_risk and not loan["liquidatable"]:
+            continue
+        health = "?" if loan["health"] is None else percent(loan["health"], RATIO_ONE)
+        say(f"  {loan['positionId']}  debt {loan['debt']}  collateral {loan['collateral']}"
+            f"  {health} of the line{'  CAN BE LIQUIDATED' if loan['liquidatable'] else ''}")
+    say(f"Auctions: {len(view['auctions'])}")
+    for auction in view["auctions"]:
+        say(f"  {auction['auctionId']}  {auction['status']}  collateral left"
+            f" {auction['collateralLeft']}  debt left {auction['debtLeft']}"
+            f"  discount {percent(auction['discount'])}")
+    return DONE
+
+
+# ── Sending ─────────────────────────────────────────────────────────────────────
+
+
+class Action:
+    """One of the three things that can be sent."""
+
+    def __init__(self, kind, options):
+        self.kind = kind
+        given = {
+            "liquidate": {"positionId": "position", "rewardToId": "reward_to"},
+            "bid": {"auctionId": "auction", "bidderId": "bidder", "pay": "pay",
+                    "collateralToId": "collateral_to", "changeToId": "change_to",
+                    "minimumCollateral": "minimum"},
+            "claim": {"auctionId": "auction", "toId": "to"},
+        }[kind]
+        self.request = {key: str(getattr(options, name)) for key, name in given.items()
+                        if getattr(options, name) is not None}
+        if options.payer is not None:
+            self.request["feePayerId"] = options.payer
+        self.preview_method, self.method, self.agreed_keys = {
+            "liquidate": ("previewLiquidate", "liquidate", ("auctionId", "reward")),
+            "bid": ("previewBid", "placeBid", ()),
+            "claim": ("previewClaim", "claimCollateral", ("auctionId", "collateral")),
+        }[kind]
+
+    def signers(self, preview):
+        ids = [self.request["feePayerId"]]
+        if self.kind == "bid":
+            ids.append(self.request["bidderId"])
+        if self.kind == "claim":
+            ids.append(preview["ownerId"])
+        return sorted(set(ids))
+
+    def show(self, preview):
+        if self.kind == "liquidate":
+            say(f"Seizes {preview['collateralSeized']} collateral for {preview['debtToCover']} debt.")
+            say(f"You get {preview['reward']}. It opens auction {preview['auctionId']}.")
+        elif self.kind == "bid":
+            say(f"Pays {preview['paid']} and buys {preview['collateral']} collateral at the price now.")
+            say(f"Comes back: {preview['change']}. The least you accept:"
+                f" {self.request.get('minimumCollateral') or preview['suggestedMinimum']}.")
+            say("The price only falls. If others bid first, you get what is left at no worse a rate,"
+                " or nothing happens.")
+        else:
+            say(f"Sends {preview['collateral']} collateral to {self.request['toId']}.")
+            say(f"The owner {preview['ownerId']} signs, and everyone can see that.")
+        if fee := preview.get("fee"):
+            say(f"Network fee: about {fee['expected']}."
+                + (f" Never more than {fee['maximum']}." if fee.get("enforced", True)
+                   else f" The wallet holds {fee['held']} and, if the network's price rises during"
+                        " the proof, more. This tool can't cap it."))
+        elif error := preview.get("feeError"):
+            say(f"The fee isn't known: {error}. {preview.get('feeErrorMessage', '')}".rstrip())
+
+
+def preview_of(module, action):
+    preview = module.read(action.preview_method, action.request)
+    if not preview.get("accepted"):
+        raise Failure("refused", preview)
+    return preview
+
+
+def preview_only(module, action, options):
+    preview = module.read(action.preview_method, action.request)
+    if options.json:
+        say(json.dumps(preview))
+    elif preview.get("accepted"):
+        action.show(preview)
+    if preview.get("accepted"):
+        return DONE
+    if not options.json:
+        explain(Failure("refused", preview))
+    return FAILED
+
+
+def outcome(module, notes, note):
+    """What is known about it: applied, reverted, unsent, settled or None."""
+    if note.get("proofId") and not note.get("transactionId"):
+        # The module goes on with a proof, and sends it, also when this tool was stopped.
+        try:
+            proof = module.read("proofStatus", {"proofId": note["proofId"]})
+        except Failure as failure:
+            if failure.code not in ("proof_not_found", "submission_unknown", "no_answer"):
+                return "unsent", {"reason": failure.code}
+        else:
+            if proof["state"] == "proving":
+                return None, {}
+            note["transactionId"] = proof["transactionId"]
+            notes.write(note)
+    if transaction := note.get("transactionId"):
+        status = module.read("transactionStatus", {"transactionId": transaction})
+        if status["transactionStatus"] != "pending":
+            return status["transactionStatus"], status
+    before = note.get("nonces") or {}
+    if before:
+        now = module.read("accountNonces", {"accountIds": list(before)})["nonces"]
+        # Good for one nonce of each of its signers: with a later one it can't wait any more.
+        if any(int(now[account]) > int(nonce) for account, nonce in before.items()):
+            return "settled", {}
+    return None, {}
+
+
+def settle_note(module, notes, seconds):
+    """Waits for the last transaction. Clears its note as soon as it can't change any more."""
+    deadline = time.monotonic() + seconds
+    passed = 0
+    while True:
+        note = notes.read()
+        if note is None:
+            return DONE
+        try:
+            known, status = outcome(module, notes, note)
+        except Failure as failure:
+            known, status = None, {"reason": failure.code}
+        if known == "applied":
+            notes.clear()
+            say(f"Done: {note['transactionId']}. Fee paid: {status.get('feePaid') or '?'}.")
+            return DONE
+        if known == "unsent":
+            notes.clear()
+            print(f"The proof was made, and nothing was sent: {status['reason']}.", file=sys.stderr)
+            return FAILED
+        if known == "reverted":
+            notes.clear()
+            print(f"Reverted: {note['transactionId']}. Only the fee is gone:"
+                  f" {status.get('feePaid') or '?'}.", file=sys.stderr)
+            return FAILED
+        passed = passed + 1 if known == "settled" else 0
+        # Its receipt can come from a node that is a little behind.
+        if passed >= 3 and note.get("transactionId"):
+            notes.clear()
+            print(f"Didn't go through: {note['transactionId']}. Another transaction of the same"
+                  " account came first.", file=sys.stderr)
+            return FAILED
+        if known == "settled" and not note.get("transactionId"):
+            notes.clear()
+            print("One of its accounts was used since, so it can't go through any more, or it did."
+                  " Look with `list` before you send it again.", file=sys.stderr)
+            return UNKNOWN
+        if time.monotonic() >= deadline and not passed:
+            print(f"Nobody knows yet what came of the last one ({note['kind']}"
+                  f" {note.get('transactionId') or 'without a transaction id'}). `status` asks again."
+                  " Nothing else is sent until then.", file=sys.stderr)
+            return UNKNOWN
+        time.sleep(note.get("poll", 5))
+
+
+def wait_for_proof(module, notes, note, proof):
+    deadline = time.monotonic() + PROOF_SECONDS
+    say("Making a proof on this computer. It can take many minutes. Nothing is sent before it is done.")
+    lost = 0
+    while time.monotonic() < deadline:
+        try:
+            status = module.call("proofStatus", {"proofId": proof}, 60)
+        except NoAnswer:
+            lost += 1
+            if lost >= 20:
+                break
+        except Failure as failure:
+            if failure.code == "proof_not_found" or failure.code == "submission_unknown":
+                break
+            notes.clear()
+            raise
+        else:
+            lost = 0
+            if status["state"] == "sent":
+                note["transactionId"] = status["transactionId"]
+                notes.write(note)
+                return True
+        time.sleep(note.get("poll", 5))
+    return False
+
+
+def send(module, action, options):
+    notes = Note(options.state)
+    if notes.read() is not None:
+        known = settle_note(module, notes, 0)
+        if notes.read() is not None:
+            return known
+        say("That was the last one. Now this one.")
+    if action.kind == "bid" and options.yes and "minimumCollateral" not in action.request:
+        return usage("--yes needs --minimum: nobody else looks at the least you accept")
+    preview = preview_of(module, action)
+    if not preview.get("fee"):
+        action.show(preview)
+        raise Failure(preview.get("feeError") or "dry_run_failed", preview)
+    action.show(preview)
+    fee = preview["fee"]
+    most = fee["maximum"] if options.maximum_fee is None else str(options.maximum_fee)
+    if int(fee["held"]) > int(most):
+        raise Failure("fee_rose")
+    if not options.yes:
+        try:
+            answer = input("Send it? [y/N] ")
+        except EOFError:
+            answer = ""
+        if answer.strip().lower() not in ("y", "yes"):
+            say("Nothing was sent.")
+            return FAILED
+    if action.kind == "bid":
+        action.request.setdefault("minimumCollateral", preview["suggestedMinimum"])
+    agreed = {key: preview[key] for key in action.agreed_keys} | {"maximumFee": most}
+    request = dict(action.request, agreed=agreed)
+    nonces = module.read("accountNonces", {"accountIds": action.signers(preview)})["nonces"]
+    note = {"kind": action.kind, "nonces": nonces, "poll": options.poll}
+    if not notes.claim(note):
+        return usage("Another run of this tool is sending. Wait for it, or ask with `status`.")
+    try:
+        reply = module.call(action.method, request)
+    except Failure as failure:
+        if failure.code == "submission_unknown":
+            return settle_note(module, notes, options.wait)
+        # Everything else is said before it is handed over.
+        notes.clear()
+        raise
+    except NoAnswer as lost:
+        print(f"No answer: {lost}", file=sys.stderr)
+        return settle_note(module, notes, options.wait)
+    if proof := reply.get("proofId"):
+        note["proofId"] = proof
+        notes.write(note)
+        if not wait_for_proof(module, notes, note, proof):
+            print("What came of the proof isn't known.", file=sys.stderr)
+            return settle_note(module, notes, 0)
+    else:
+        note["transactionId"] = reply["transactionId"]
+        notes.write(note)
+    say(f"Sent: {note['transactionId']}")
+    return settle_note(module, notes, options.wait)
+
+
+def status_of(module, options):
+    notes = Note(options.state)
+    if options.transaction:
+        status = module.read("transactionStatus", {"transactionId": options.transaction})
+        say(f"{options.transaction}: {status['transactionStatus']}")
+        return {"applied": DONE, "reverted": FAILED}.get(status["transactionStatus"], UNKNOWN)
+    if notes.read() is None:
+        say("Nothing is under way.")
+        return DONE
+    if options.forget:
+        notes.clear()
+        say("Forgotten. If it does go through later, sending it again makes two.")
+        return DONE
+    return settle_note(module, notes, options.wait)
+
+
+# ── Arguments ───────────────────────────────────────────────────────────────────
+
+
+def amount(text):
+    if not text.isascii() or not text.isdigit() or int(text) >= 2**128:
+        raise argparse.ArgumentTypeError("a whole number in the token's smallest unit")
+    return int(text)
+
+
+def arguments():
+    parser = argparse.ArgumentParser(prog="liquidation", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--logosctl", default=os.environ.get("LOGOSCTL", "logosctl"))
+    parser.add_argument("--session", default=os.environ.get("LOGOSCORE_CONFIG_DIR"),
+                        help="logoscore's config dir")
+    parser.add_argument("--state", default=os.environ.get("LIQUIDATION_CLI_STATE") or os.path.join(
+        os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "liquidation-cli"),
+        help="where the note about the last transaction is kept")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    listing = commands.add_parser("list", help="loans, the riskiest first, and auctions")
+    listing.add_argument("--at-risk", action="store_true", help="only loans that can be liquidated")
+    listing.add_argument("--json", action="store_true")
+
+    def fields(into, kind, payer):
+        if kind == "liquidate":
+            into.add_argument("position")
+            into.add_argument("--reward-to", required=True, help="a holding of the collateral token")
+        elif kind == "bid":
+            into.add_argument("auction")
+            into.add_argument("--pay", required=True, type=amount, help="stablecoins to offer")
+            into.add_argument("--from", dest="bidder", required=True, help="holding that pays")
+            into.add_argument("--collateral-to", required=True, help="public collateral holding")
+            into.add_argument("--change-to", help="public stablecoin holding; the bidder if left out")
+            into.add_argument("--minimum", type=amount, help="the least collateral for all of --pay")
+        else:
+            into.add_argument("auction")
+            into.add_argument("--to", required=True, help="holding that gets the collateral")
+        into.add_argument("--payer", required=payer, help="the account that pays the network fee")
+
+    preview = commands.add_parser("preview", help="what one of the three would do, sending nothing")
+    previews = preview.add_subparsers(dest="kind", required=True)
+    for kind in ("liquidate", "bid", "claim"):
+        shown = previews.add_parser(kind)
+        fields(shown, kind, False)
+        shown.add_argument("--json", action="store_true")
+        sender = commands.add_parser(kind, help={"liquidate": "open the auction of a risky loan",
+                                                 "bid": "buy collateral",
+                                                 "claim": "send the owner what is left"}[kind])
+        fields(sender, kind, True)
+        sender.add_argument("--yes", action="store_true", help="don't ask")
+        sender.add_argument("--maximum-fee", type=amount)
+        sender.add_argument("--wait", type=float, default=180, help="seconds to wait for the network")
+        sender.add_argument("--poll", type=float, default=5, help=argparse.SUPPRESS)
+
+    status = commands.add_parser("status", help="what came of the last one, or of a transaction")
+    status.add_argument("transaction", nargs="?")
+    status.add_argument("--wait", type=float, default=0)
+    status.add_argument("--forget", action="store_true", help="stop waiting for the last one")
+    return parser.parse_args()
+
+
+def main():
+    options = arguments()
+    module = Module(options.logosctl, options.session)
+    try:
+        if options.command == "list":
+            return list_all(module, options)
+        if options.command == "status":
+            return status_of(module, options)
+        if options.command == "preview":
+            return preview_only(module, Action(options.kind, options), options)
+        return send(module, Action(options.command, options), options)
+    except Failure as failure:
+        explain(failure)
+        return FAILED
+    except KeyboardInterrupt:
+        print("\nStopped. `status` tells what came of anything that was sent.", file=sys.stderr)
+        return UNKNOWN
+
+
+if __name__ == "__main__":
+    sys.exit(main())

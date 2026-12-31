@@ -1,0 +1,239 @@
+"""python3 -m unittest discover modules/liquidation/cli/tests"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOOL = os.path.join(HERE, "..", "liquidation")
+DONE, FAILED, USAGE, UNKNOWN = 0, 1, 2, 3
+
+
+def ok(**fields):
+    return {"status": "ok", "error": "", **fields}
+
+
+def error(code, **fields):
+    return {"status": "error", "error": code, **fields}
+
+
+FEE = {"expected": "10", "held": "40", "maximum": "50", "enforced": True}
+BID = ok(accepted=True, refusals=[], paid="60", collateral="66", change="0",
+         suggestedMinimum="65", fee=FEE)
+CLAIM = ok(accepted=True, refusals=[], collateral="7", ownerId="owner", auctionId="lot", fee=FEE)
+LIQUIDATION = ok(accepted=True, refusals=[], collateralSeized="100", reward="4", debtToCover="50",
+                 auctionId="lot", fee=FEE)
+APPLIED = ok(transactionStatus="applied", feePaid="9")
+PENDING = ok(transactionStatus="pending", feePaid=None)
+
+
+def nonces(**values):
+    return ok(nonces=values, block=5)
+
+
+class Cli(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.path = os.path.join(self.folder.name, "module.json")
+        self.state = os.path.join(self.folder.name, "state")
+        self.answers({})
+
+    def answers(self, answers):
+        with open(self.path, "w", encoding="utf-8") as file:
+            json.dump({"answers": answers, "calls": []}, file)
+
+    def calls(self, *methods):
+        with open(self.path, encoding="utf-8") as file:
+            return [call for call in json.load(file)["calls"] if not methods or call[0] in methods]
+
+    def run_tool(self, *arguments, answer="", code=DONE):
+        fake = os.path.join(HERE, "fake_logosctl.py")
+        run = subprocess.run([sys.executable, TOOL, "--logosctl", fake, "--state", self.state,
+                              *arguments], input=answer, capture_output=True, text=True, check=False,
+                             env={**os.environ, "FAKE_LOGOSCTL": self.path}, timeout=60)
+        self.assertEqual(run.returncode, code, run.stdout + run.stderr)
+        self.assertNotIn("Traceback", run.stderr)
+        return run.stdout + run.stderr
+
+    def bid(self, *more, code=DONE, answer="", wait="0"):
+        return self.run_tool("bid", "lot", "--pay", "60", "--from", "purse", "--collateral-to",
+                             "chest", "--payer", "payer", "--poll", "0.01", "--wait", wait, *more,
+                             code=code, answer=answer)
+
+    def note(self):
+        try:
+            with open(os.path.join(self.state, "last-transaction.json"), encoding="utf-8") as file:
+                return json.load(file)
+        except FileNotFoundError:
+            return None
+
+    def test_the_list_is_read_up_to_the_last_block(self):
+        scan = {"scanError": "", "behind": False, "scannedTo": 5, "lastBlock": 9, "unchecked": 0}
+        loan = {"positionId": "debtor", "debt": "50", "collateral": "100", "health": 990000000,
+                "liquidatable": True}
+        safe = {**loan, "positionId": "calm", "health": None, "liquidatable": False}
+        auction = {"auctionId": "lot", "status": "open", "collateralLeft": "9", "debtLeft": "8",
+                   "discount": str(25 * 10**24)}
+        self.answers({"sync": [ok(upToDate=False, **scan), ok(upToDate=True, **scan)],
+                      "overview": [ok(coverage="debt_unlisted", unlistedDebt="3", loans=[loan, safe],
+                                      auctions=[auction], deployment={"blockers": []})]})
+        shown = self.run_tool("list")
+        self.assertIn("reading block 5 of 9", shown)
+        for text in ("debtor", "calm", "99.00 %", "CAN BE LIQUIDATED", "2.50 %", "debt_unlisted"):
+            self.assertIn(text, shown)
+        self.assertNotIn("calm", self.run_tool("list", "--at-risk"))
+        self.assertEqual(len(self.calls("sync")), 3)
+
+    def test_a_preview_sends_nothing(self):
+        self.answers({"previewClaim": [CLAIM]})
+        shown = self.run_tool("preview", "claim", "lot", "--to", "chest")
+        self.assertIn("owner owner signs, and everyone can see that", shown)
+        self.answers({"previewClaim": [ok(accepted=False, refusals=[
+            {"code": "auction_running", "message": "this auction is still running"}])]})
+        shown = self.run_tool("preview", "claim", "lot", "--to", "chest", code=FAILED)
+        self.assertIn("still running", shown)
+        self.assertEqual([call[0] for call in self.calls()], ["previewClaim"])
+
+    def test_each_is_sent_once_with_what_was_shown(self):
+        self.answers({"previewBid": [BID], "accountNonces": [nonces(payer="1", purse="2")],
+                      "placeBid": [ok(transactionId="aa")], "transactionStatus": [PENDING, APPLIED]})
+        shown = self.bid(answer="y\n", wait="20")
+        self.assertIn("Done: aa. Fee paid: 9.", shown)
+        self.assertEqual(self.calls("placeBid"), [["placeBid", {
+            "auctionId": "lot", "bidderId": "purse", "pay": "60", "collateralToId": "chest",
+            "minimumCollateral": "65", "feePayerId": "payer", "agreed": {"maximumFee": "50"}}]])
+        self.assertIsNone(self.note())
+
+        self.answers({"previewClaim": [CLAIM], "accountNonces": [nonces(payer="1", owner="2")],
+                      "claimCollateral": [ok(transactionId="bb")], "transactionStatus": [APPLIED]})
+        self.run_tool("claim", "lot", "--to", "chest", "--payer", "payer", "--yes")
+        self.assertEqual(self.calls("accountNonces")[0][1], {"accountIds": ["owner", "payer"]})
+        self.assertEqual(self.calls("claimCollateral")[0][1]["agreed"],
+                         {"auctionId": "lot", "collateral": "7", "maximumFee": "50"})
+
+        self.answers({"previewLiquidate": [LIQUIDATION], "accountNonces": [nonces(payer="1")],
+                      "liquidate": [ok(transactionId="cc")], "transactionStatus": [APPLIED]})
+        self.run_tool("liquidate", "debtor", "--reward-to", "chest", "--payer", "payer", "--yes",
+                      "--maximum-fee", "45")
+        self.assertEqual(self.calls("liquidate")[0][1]["agreed"],
+                         {"auctionId": "lot", "reward": "4", "maximumFee": "45"})
+
+    def test_nothing_is_sent_without_a_yes(self):
+        for answer in ("", "n\n", "\n"):
+            self.answers({"previewBid": [BID]})
+            self.assertIn("Nothing was sent.", self.bid(answer=answer, code=FAILED))
+            self.assertEqual(len(self.calls()), 1)
+        self.bid("--yes", code=USAGE)
+        self.assertEqual(self.calls("placeBid"), [])
+
+    def test_a_refusal_or_a_high_fee_sends_nothing(self):
+        self.answers({"previewBid": [ok(accepted=False, refusals=[
+            {"code": "auction_over", "message": "this auction is over"}])]})
+        self.assertIn("The auction is over.", self.bid(code=FAILED))
+        self.answers({"previewBid": [BID]})
+        self.assertIn("fee_rose", self.bid("--maximum-fee", "39", code=FAILED))
+        self.answers({"previewBid": [ok(accepted=True, refusals=[], feeError="dry_run_failed",
+                                        paid="1", collateral="1", change="0", suggestedMinimum="1")]})
+        self.assertIn("dry_run_failed", self.bid(code=FAILED))
+        self.assertEqual(self.calls("placeBid"), [])
+
+    def test_a_refused_send_leaves_no_note(self):
+        self.answers({"previewBid": [BID], "accountNonces": [nonces(payer="1", purse="2")],
+                      "placeBid": [error("preview_changed", refusals=[])]})
+        self.assertIn("preview_changed", self.bid(answer="y\n", code=FAILED))
+        self.assertIsNone(self.note())
+
+    def test_a_lost_answer_is_not_sent_again(self):
+        self.answers({"previewBid": [BID], "accountNonces": [nonces(payer="1", purse="2")],
+                      "placeBid": ["silence"]})
+        self.assertIn("Nobody knows yet", self.bid(answer="y\n", code=UNKNOWN))
+        self.assertIsNotNone(self.note())
+        self.bid(answer="y\n", code=UNKNOWN)
+        self.run_tool("status", code=UNKNOWN)
+        self.assertEqual(len(self.calls("placeBid")), 1)
+        # An account it needed was used since: it can't be on its way any more.
+        self.answers({"accountNonces": [nonces(payer="2", purse="2")]})
+        self.assertIn("can't go through any more, or it did", self.run_tool("status", code=UNKNOWN))
+        self.assertIsNone(self.note())
+
+    def test_a_note_that_cannot_be_read_stops_the_next_one(self):
+        os.makedirs(self.state)
+        with open(os.path.join(self.state, "last-transaction.json"), "w", encoding="utf-8") as file:
+            file.write("{")
+        self.answers({"previewBid": [BID]})
+        self.bid(answer="y\n", code=UNKNOWN)
+        self.assertEqual(self.calls("placeBid"), [])
+        self.run_tool("status", "--forget")
+        self.assertIsNone(self.note())
+
+    def test_reverted_and_overtaken_are_told_apart(self):
+        sent = {"previewBid": [BID], "accountNonces": [nonces(payer="1", purse="2")],
+                "placeBid": [ok(transactionId="aa")]}
+        self.answers({**sent, "transactionStatus": [ok(transactionStatus="reverted", feePaid="9")]})
+        self.assertIn("Reverted: aa. Only the fee is gone: 9.", self.bid(answer="y\n", code=FAILED))
+        self.answers({**sent, "transactionStatus": [PENDING],
+                      "accountNonces": [nonces(payer="1", purse="2"), nonces(payer="2", purse="2")]})
+        self.assertIn("Another transaction of the same", self.bid(answer="y\n", code=FAILED))
+        self.assertIsNone(self.note())
+
+    def test_a_proof_is_waited_for(self):
+        fee = {**FEE, "enforced": False}
+        start = {"previewBid": [{**BID, "fee": fee}], "accountNonces": [nonces(secret="1")],
+                 "placeBid": [ok(proofId="p1")]}
+        proving = ok(state="proving", seconds=3)
+        self.answers({**start, "proofStatus": [proving, "silence", proving,
+                                               ok(state="sent", transactionId="aa")],
+                      "transactionStatus": [APPLIED]})
+        shown = self.bid("--change-to", "purse", answer="y\n")
+        self.assertIn("can't cap it", shown)
+        self.assertIn("Nothing is sent before it is done", shown)
+        self.assertEqual(len(self.calls("placeBid")), 1)
+
+        self.answers({**start, "proofStatus": [proving, error("would_revert", state="failed")]})
+        self.assertIn("would_revert", self.bid("--change-to", "purse", answer="y\n", code=FAILED))
+        self.assertIsNone(self.note())
+
+        # The module started again, and doesn't know the proof: it may have been sent.
+        self.answers({**start, "proofStatus": [error("proof_not_found")]})
+        self.bid("--change-to", "purse", answer="y\n", code=UNKNOWN)
+        self.assertIsNotNone(self.note())
+
+    def test_a_proof_goes_on_when_the_tool_is_stopped(self):
+        os.makedirs(self.state)
+        note = {"kind": "bid", "nonces": {"secret": "1"}, "proofId": "p1", "poll": 0.01}
+
+        def left():
+            with open(os.path.join(self.state, "last-transaction.json"), "w", encoding="utf-8") as file:
+                json.dump(note, file)
+
+        left()
+        self.answers({"proofStatus": [ok(state="proving", seconds=3)], "previewBid": [BID],
+                      "accountNonces": [nonces(secret="1")]})
+        self.bid(answer="y\n", code=UNKNOWN)
+        self.assertEqual(self.calls("placeBid"), [])
+        self.answers({"proofStatus": [ok(state="sent", transactionId="aa")],
+                      "transactionStatus": [APPLIED]})
+        self.assertIn("Done: aa", self.run_tool("status"))
+        left()
+        self.answers({"proofStatus": [error("would_revert", state="failed")]})
+        self.assertIn("nothing was sent: would_revert", self.run_tool("status", code=FAILED))
+        self.assertIsNone(self.note())
+
+    def test_amounts_are_whole_numbers(self):
+        for wrong in ("-1", "1.5", "1e3", "", "٣", str(2**128)):
+            self.bid("--minimum", wrong, code=USAGE)
+        self.assertEqual(self.calls(), [])
+
+    def test_a_missing_logosctl_is_said(self):
+        run = subprocess.run([sys.executable, TOOL, "--logosctl", "/nowhere/logosctl", "list"],
+                             capture_output=True, text=True, check=False)
+        self.assertEqual(run.returncode, USAGE)
+        self.assertIn("not found", run.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
