@@ -17,6 +17,7 @@
 extern bool walletBalancesUnread;
 extern QString walletUnreadAccount;
 extern QString walletPoorAccount;
+extern bool walletHasPrivate;
 
 namespace {
 
@@ -27,6 +28,7 @@ struct App {
     {
         backend = std::make_unique<LiquidationUiBackend>();
         backend->readMilliseconds = 30;
+        backend->proofMilliseconds = 10;
         backend->setModules(&modules);
         backend->onContextReady();
         // Shorter waits than the user's.
@@ -42,6 +44,13 @@ struct App {
         return { { QStringLiteral("action"), QStringLiteral("bid") }, { QStringLiteral("auctionId"), QStringLiteral("lot") },
                  { QStringLiteral("bidderId"), QStringLiteral("purse") }, { QStringLiteral("collateralToId"), QStringLiteral("chest") },
                  { QStringLiteral("pay"), QString::number(pay) }, { QStringLiteral("minimumCollateral"), QString::number(minimum) } };
+    }
+    QVariantMap privateBid(int pay, int minimum) const
+    {
+        QVariantMap request = bid(pay, minimum);
+        request[QStringLiteral("bidderId")] = QStringLiteral("secret");
+        request[QStringLiteral("changeToId")] = QStringLiteral("purse");
+        return request;
     }
     static QVariantMap liquidation()
     {
@@ -81,6 +90,7 @@ private slots:
         walletBalancesUnread = false;
         walletUnreadAccount.clear();
         walletPoorAccount.clear();
+        walletHasPrivate = false;
     }
 
     void aBidIsSentOnceWithTheMinimumTheUserSaw()
@@ -593,6 +603,155 @@ private slots:
         modules.chain.oldOverview[QStringLiteral("behind")] = false;
         app.backend->refresh();
         QTRY_COMPARE(app.backend->overview().value(QStringLiteral("block")).toInt(), 100);
+    }
+
+    void aPrivateBidIsProvenThenSentOnce()
+    {
+        walletHasPrivate = true;
+        // Nobody else could pay, and it doesn't matter: a private bid pays its own fee.
+        walletPoorAccount = QStringLiteral("payer");
+        LogosModules modules;
+        FakeChain& chain = modules.chain;
+        chain.hiddenStablecoins = 500;
+        App app(modules);
+        app.ready();
+        QTRY_VERIFY(app.backend->privateRead());
+        chain.proofLeft = 8;
+        QStringList seconds;
+        QStringList refused;
+        int read = 0;
+        QObject::connect(app.backend.get(), &LiquidationUiBackend::flowChanged, app.backend.get(), [&] {
+            if (const QString now = text(app.backend->flow(), "provingSeconds"); !now.isEmpty()) seconds << now;
+        });
+        QTimer::singleShot(40, app.backend.get(), [&] {
+            // The app is usable meanwhile, but sends nothing else.
+            read = chain.overviews;
+            refused << text(app.backend->startAction(app.bid(10, 10)), "error");
+        });
+        QCOMPARE(text(app.press(app.privateBid(60, 55)), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(app.state(), QStringLiteral("done"));
+        QCOMPARE(refused, QStringList { QStringLiteral("operation_running") });
+        QVERIFY(seconds.contains(QStringLiteral("7")));
+        QVERIFY(chain.overviews > read && read > 0);
+        QCOMPARE(chain.proofs, 1);
+        QCOMPARE(chain.accepted.size(), 1);
+        const QVariantMap sent = chain.accepted.first().request;
+        QCOMPARE(text(sent, "feePayerId"), QStringLiteral("secret"));
+        QCOMPARE(text(sent, "changeToId"), QStringLiteral("purse"));
+        QCOMPARE(text(sent, "minimumCollateral"), QStringLiteral("55"));
+        QCOMPARE(chain.hiddenStablecoins, 440);
+        QVERIFY(text(app.backend->flow(), "provingSeconds").isEmpty());
+    }
+
+    void aProofThatSentNothingSaysSo()
+    {
+        walletHasPrivate = true;
+        LogosModules modules;
+        FakeChain& chain = modules.chain;
+        chain.hiddenStablecoins = 500;
+        App app(modules);
+        app.ready();
+        QTRY_VERIFY(app.backend->privateRead());
+        const std::pair<const char*, const char*> cases[] = {
+            { "would_revert", "not_sent:refused_after_proof" },
+            { "fee_payer_short", "not_sent:fee_payer_short" },
+            { "wallet_submission_failed", "wallet_submission_failed" },
+        };
+        for (const auto& [answer, shown] : cases) {
+            chain.proofLeft = 2;
+            chain.proofFails = QLatin1String(answer);
+            QCOMPARE(text(app.press(app.privateBid(60, 55)), "status"), QStringLiteral("ok"));
+            QTRY_COMPARE(app.state(), QStringLiteral("failed"));
+            QCOMPARE(app.error(), QLatin1String(shown));
+            app.backend->dismissFlow();
+        }
+        QVERIFY(chain.accepted.isEmpty());
+        // A few lost answers are not the end of a proof.
+        chain.proofSilence = 5;
+        QCOMPARE(text(app.press(app.privateBid(60, 55)), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(app.state(), QStringLiteral("done"));
+        QCOMPARE(chain.accepted.size(), 1);
+    }
+
+    void aProofNobodyKnowsAboutMayHaveBeenSent()
+    {
+        walletHasPrivate = true;
+        LogosModules modules;
+        FakeChain& chain = modules.chain;
+        chain.hiddenStablecoins = 500;
+        App app(modules);
+        app.ready();
+        QTRY_VERIFY(app.backend->privateRead());
+        chain.proofForgotten = true;
+        QCOMPARE(text(app.press(app.privateBid(60, 55)), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(app.state(), QStringLiteral("unknown"));
+        QCOMPARE(app.error(), QStringLiteral("submission_unknown"));
+        QCOMPARE(text(app.press(app.privateBid(60, 55)), "error"), QStringLiteral("operation_unresolved"));
+        QCOMPARE(chain.proofs, 1);
+    }
+
+    void anAppClosedDuringAProofSendsNothingTwice()
+    {
+        walletHasPrivate = true;
+        LogosModules modules;
+        FakeChain& chain = modules.chain;
+        chain.hiddenStablecoins = 500;
+        {
+            App app(modules);
+            app.ready();
+            QTRY_VERIFY(app.backend->privateRead());
+            chain.proofLeft = 1000000;
+            QCOMPARE(text(app.press(app.privateBid(60, 55)), "status"), QStringLiteral("ok"));
+            QTimer::singleShot(80, qApp, [&] { app.backend.reset(); });
+            QTRY_VERIFY(!app.backend);
+        }
+        QCOMPARE(chain.proofs, 1);
+        chain.proving = nullptr;
+        // The next start finds the note, sends nothing by itself, and lets the user go on later.
+        App next(modules);
+        QTRY_COMPARE(next.state(), QStringLiteral("unknown"));
+        QCOMPARE(next.error(), QStringLiteral("restored"));
+        QVERIFY(chain.accepted.isEmpty());
+        next.ready();
+        QTRY_VERIFY(next.backend->privateRead());
+        QCOMPARE(text(next.press(next.privateBid(60, 55)), "error"), QStringLiteral("operation_unresolved"));
+        QTRY_VERIFY(next.backend->flow().value(QStringLiteral("canStopWaiting")).toBool());
+        next.backend->stopWaiting();
+        QTRY_COMPARE(int(next.backend->earlierTransactions().size()), 1);
+        chain.proofLeft = 0;
+        QCOMPARE(text(next.press(next.privateBid(60, 55)), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(next.state(), QStringLiteral("done"));
+        QCOMPARE(chain.accepted.size(), 1);
+    }
+
+    void aPrivateAccountIsPreparedAndFilled()
+    {
+        walletHasPrivate = true;
+        LogosModules modules;
+        FakeChain& chain = modules.chain;
+        chain.hiddenReady = false;
+        App app(modules);
+        app.ready();
+        QTRY_VERIFY(app.backend->privateRead());
+        const QVariantMap prepare { { QStringLiteral("action"), QStringLiteral("prepare") },
+                                    { QStringLiteral("accountId"), QStringLiteral("secret") }, { QStringLiteral("asset"), QStringLiteral("stablecoins") } };
+        QCOMPARE(text(app.press(prepare), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(app.state(), QStringLiteral("done"));
+        QVERIFY(chain.hiddenReady);
+        const QVariantMap move { { QStringLiteral("action"), QStringLiteral("move") }, { QStringLiteral("fromId"), QStringLiteral("purse") },
+                                 { QStringLiteral("toId"), QStringLiteral("secret") }, { QStringLiteral("asset"), QStringLiteral("stablecoins") },
+                                 { QStringLiteral("amount"), QStringLiteral("300") } };
+        QCOMPARE(text(app.press(move), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(app.state(), QStringLiteral("done"));
+        QCOMPARE(text(chain.accepted.last().request, "feePayerId"), QStringLiteral("payer"));
+        QTRY_COMPARE(text(app.backend->privateAccounts().first().toMap(), "stablecoins"), QStringLiteral("300"));
+        // What it sends itself, it pays itself.
+        QVariantMap out = move;
+        out[QStringLiteral("fromId")] = QStringLiteral("secret");
+        out[QStringLiteral("toId")] = QStringLiteral("purse");
+        QCOMPARE(text(app.press(out), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(app.state(), QStringLiteral("done"));
+        QCOMPARE(text(chain.accepted.last().request, "feePayerId"), QStringLiteral("secret"));
     }
 
 private:

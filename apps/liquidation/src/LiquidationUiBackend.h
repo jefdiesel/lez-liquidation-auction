@@ -42,6 +42,8 @@ public:
 
     // How often to look for new blocks once all are read. Tests shorten it.
     int readMilliseconds = 10000;
+    // How often to ask whether a proof is done.
+    int proofMilliseconds = 2000;
 
 public slots:
     QString createAccountPublic() override;
@@ -73,6 +75,12 @@ private:
     bool readOverview();
     // False when the holdings are as before.
     bool readHoldings();
+    // The same for the private accounts, which only the wallet can read.
+    void readPrivateAccounts();
+    bool isPrivate(const QString& id) const;
+    // Who pays for what a private account sends: itself. Any public payer would be named beside
+    // it. Empty when the wallet's chosen payer does.
+    QString privatePayer(const QVariantMap& question) const;
     // The height from which on the overview includes the last settled transaction: -1 while the
     // signers are still where they were, 0 when nothing is awaited.
     int heightPastAwaited();
@@ -95,6 +103,9 @@ private:
     QString chosenPayerProblem() const;
     bool isOpen() const;
     QVariantMap submit(const QString& kind, const QVariantMap& context);
+    // Waits while the wallet makes a proof and sends it, and gives what the module would have
+    // answered to a public transaction. The app goes on meanwhile.
+    QVariantMap waitForProof(const QString& id);
 
     // modules(), shared with the wallet provider. Set in onContextReady().
     LogosModules* m_logos = nullptr;
@@ -108,6 +119,9 @@ private:
     QTimer m_readTimer;
     bool m_reading = false;
     bool m_starting = false;
+    // The wallet answers nothing while it makes a proof.
+    bool m_proving = false;
+    int m_provingSeconds = 0;
     // Counts what makes answers to earlier reads old.
     quint64 m_refreshes = 0;
     bool m_readAgain = false;

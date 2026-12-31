@@ -185,6 +185,8 @@ function actionTitle(kind) {
     case "liquidate": return qsTr("Liquidate a loan")
     case "bid": return qsTr("Bid")
     case "claim": return qsTr("Claim collateral")
+    case "prepare": return qsTr("Prepare a private account")
+    case "move": return qsTr("Move tokens")
     default: return ""
     }
 }
@@ -194,8 +196,34 @@ function stepTitle(name) {
     case "liquidate": return qsTr("Liquidate the loan and open its auction")
     case "bid": return qsTr("Pay the stablecoins and take the collateral")
     case "claim": return qsTr("Send the collateral to your account")
+    case "prepare": return qsTr("Make the private account able to hold the token")
+    case "move": return qsTr("Send the tokens")
     default: return clean(name)
     }
+}
+
+// While the wallet makes a proof.
+function proving(seconds, kind) {
+    return (Number(seconds) < 60 ? qsTr("Making a proof on this computer.")
+            : qsTr("Making a proof on this computer, for %1 so far.").arg(duration(Number(seconds) * 1000)))
+        + " " + qsTr("Nothing is sent yet. Keep Basecamp open: if you close it before the proof is done, nothing is sent.")
+        + (kind === "bid" ? " " + qsTr("The auction goes on meanwhile.") : "")
+        + " " + qsTr("The wallet can't do anything else until then.")
+}
+
+// How long that takes, before it starts.
+function proofTime() {
+    return qsTr("Making the proof takes this computer several minutes, and a slow one much longer.")
+}
+
+// The accounts to choose from, private ones that can hold the token last.
+function withPrivate(open, accounts, token) {
+    var rows = Array.from(open || [])
+    Array.from(accounts || []).forEach(function(account) {
+        if (clean(account[token]) !== "")
+            rows.push({ id: account.id, balance: account[token], hidden: true, native: account.native })
+    })
+    return rows
 }
 
 // The rule behind a code, in words.
@@ -252,6 +280,30 @@ function explain(code, reason) {
         return qsTr("Another account would pay the network fee now than when you pressed the button. Look at the numbers, then press it again.")
     case "wallet_unavailable": return qsTr("Connect your wallet first.")
     case "account_not_in_wallet": return qsTr("The account that has to sign this isn't in the open wallet.")
+    case "refused_after_proof":
+        return qsTr("While the proof was made something changed, and the program would refuse this now. Look at the numbers as they are, then try again if you still want to.")
+    case "wallet_busy":
+        return qsTr("The wallet is making a proof and can't do anything else until it is done.")
+    case "private_payer_missing":
+        return qsTr("A private bid has to pay its own network fee, or the fee payer's name would be on it.")
+    case "private_payer_not_possible":
+        return qsTr("A private account can't pay the network fee of this. Choose a public one.")
+    case "holding_must_be_public":
+        return qsTr("That has to be a public account: how much it gets is only known when the transaction is settled, and a private account can't take that.")
+    case "change_holding_missing":
+        return qsTr("Choose a public account for the change of a private bid.")
+    case "invalid_private_account":
+    case "private_account_unread":
+    case "private_sync_failed":
+        return qsTr("Your private accounts couldn't be read. The app keeps trying.")
+    case "private_state_not_saved":
+        return qsTr("The app couldn't write down where your private account stands, and without that it couldn't tell later whether something went through. Check that the disk isn't full.")
+    case "program_header_unavailable":
+    case "program_binary_mismatch":
+        return qsTr("The program's code couldn't be read from the network, or isn't what the network says it is. The app doesn't run it.")
+    case "holding_exists": return qsTr("This account already holds a token. An account can hold only one.")
+    case "nothing_moved": return qsTr("Enter how much to move.")
+    case "recipient_not_ready": return qsTr("The account can't hold this token yet.")
     case "refused_by_program":
         return qsTr("The program refused this when the wallet tried it out.")
             + (clean(reason) !== "" ? " " + qsTr("It said: %1").arg(clean(reason)) : "")

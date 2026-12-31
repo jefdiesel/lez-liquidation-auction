@@ -38,6 +38,11 @@ Item {
         property var stablecoinHoldings: []
         property bool holdingsRead: true
         property string holdingsError: ""
+        property var privateAccounts: []
+        property bool privateRead: true
+        property string privateError: ""
+        property int created: 0
+        function createAccountPrivate() { ++created; return "hiddenAccount0002" }
         property int holdingsUnread: 0
         property string recordsError: ""
         property string recordsFile: "/config/LiquidationUI.transactions"
@@ -126,6 +131,10 @@ Item {
             fake.holdingsRead = true
             fake.holdingsError = ""
             fake.holdingsUnread = 0
+            fake.privateAccounts = []
+            fake.privateRead = true
+            fake.privateError = ""
+            fake.created = 0
             fake.recordsError = ""
             fake.earlierTransactions = []
             fake.behindId = ""
@@ -206,6 +215,9 @@ Item {
             open(data.width)
             const visit = [function() {}, function() { app.showLoan("riskyOwnerAccount1") }, function() { app.showAuction("") },
                 function() { app.showAuction("openLotAccount0001") }, function() { shown("liqPay").text = "123456789012345678901234"; wait(700) },
+                function() { shown("liqPrivateOpen").clicked() },
+                function() { fake.privateAccounts = [{ id: "hiddenAccount0001", native: "7", stablecoins: "123456789012345678901234", collateral: null }]; shown("liqPrivateAmount").text = "5" },
+                function() { shown("liqPayFrom").activated(1) },
                 function() { app.showAuction("restLotAccount0001") }, function() { fake.collateralHoldings = [] }]
             for (let i = 0; i < visit.length; ++i) {
                 visit[i]()
@@ -373,6 +385,103 @@ Item {
             compare(fake.started.minimumCollateral, "127872")
             compare(fake.started.bidderId, "purseAccount000001")
             compare(shown("liqPay").text, "")
+        }
+
+        function test_a_private_bid_says_what_is_public_and_how_long_it_takes_first() {
+            fake.privateAccounts = [{ id: "hiddenAccount0001", native: "5000000", stablecoins: "90000", collateral: null },
+                { id: "hiddenAccount0002", native: "0", stablecoins: null, collateral: "4" }]
+            fake.respond = function(request) {
+                return request.test ? { fee: { expected: "900000", held: "1100000", maximum: "2200000", enforced: false } } : {} }
+            bidPage()
+            verify(!shown("liqPrivatePublic") && !shown("liqChangeTo"))
+            // Only an account that holds stablecoins can pay.
+            compare(shown("liqPayFrom").model.length, 3)
+            verify(shown("liqPayFrom").model[2].indexOf("Private hidden") === 0)
+            shown("liqPayFrom").activated(2)
+            wait(20)
+            verify(shown("liqPrivatePublic").text.indexOf("Your private account isn't named.") > 0)
+            verify(shown("liqPrivateTime").text.indexOf("others can bid first") > 0)
+            shown("liqPay").text = "80000"
+            tryVerify(function() { return shown("liqBidButton").enabled })
+            compare(shown("liqBidButton").text, "Make the proof and bid")
+            compare(shown("liqBidFeeMaximum").label, "Won't start if the fee is above")
+            press("liqBidButton")
+            compare(fake.started.bidderId, "hiddenAccount0001")
+            compare(fake.started.changeToId, "purseAccount000001")
+            // The other way round, no change account is sent.
+            shown("liqPayFrom").activated(0)
+            shown("liqPay").text = "80000"
+            tryVerify(function() { return shown("liqBidButton").enabled })
+            press("liqBidButton")
+            compare(fake.started.changeToId, undefined)
+        }
+
+        function test_a_private_bid_needs_a_public_account_for_its_change() {
+            fake.stablecoinHoldings = []
+            fake.privateAccounts = [{ id: "hiddenAccount0001", native: "5000000", stablecoins: "90000", collateral: null }]
+            bidPage()
+            verify(!shown("liqPay"))
+            verify(!shown("liqBidButton") || !shown("liqBidButton").enabled)
+        }
+
+        function test_a_proof_says_that_nothing_is_sent_yet() {
+            open()
+            fake.flow = { kind: "bid", ownerId: "openLotAccount0001", state: "running", provingSeconds: "130", steps: [{ name: "bid", status: "pending" }] }
+            wait(20)
+            verify(shown("liqFlowWorking").text.indexOf("Nothing is sent yet.") > 0)
+            verify(shown("liqFlowWorking").text.indexOf("2 minutes") > 0, shown("liqFlowWorking").text)
+            fake.flow = { kind: "bid", ownerId: "openLotAccount0001", state: "running", provingSeconds: "", steps: [{ name: "bid", status: "pending" }] }
+            wait(20)
+            compare(shown("liqFlowWorking").text.indexOf("Nothing is sent yet."), -1)
+        }
+
+        function test_a_private_account_is_set_up_in_two_steps_and_filled() {
+            bidPage()
+            press("liqPrivateOpen")
+            press("liqPrivateCreate")
+            compare(fake.created, 1)
+            // One that holds the other token can't hold this one as well.
+            fake.privateAccounts = [{ id: "hiddenAccount0002", native: "0", stablecoins: null, collateral: "4" }]
+            wait(20)
+            verify(shown("liqPrivateCreate"))
+            fake.privateAccounts = fake.privateAccounts.concat([{ id: "hiddenAccount0001", native: "0", stablecoins: null, collateral: null }])
+            wait(20)
+            verify(shown("liqPrivatePrepare") && !shown("liqPrivateAmount"))
+            tryVerify(function() { return shown("liqPrivateSendButton") !== null && shown("liqPrivateSendButton").enabled })
+            press("liqPrivateSendButton")
+            compare(fake.started.action, "prepare")
+            compare(fake.started.accountId, "hiddenAccount0001")
+            compare(fake.started.asset, "stablecoins")
+            fake.privateAccounts = [{ id: "hiddenAccount0001", native: "30", stablecoins: "0", collateral: null }]
+            wait(20)
+            verify(!shown("liqPrivateSendButton").enabled)
+            const moves = [["stablecoins", "purseAccount000001", "hiddenAccount0001"], ["native", "payer", "hiddenAccount0001"],
+                ["stablecoins", "hiddenAccount0001", "purseAccount000001"], ["native", "hiddenAccount0001", "payer"]]
+            for (let i = 0; i < moves.length; ++i) {
+                shown("liqPrivateMove").currentIndex = i
+                shown("liqPrivateMove").activated(i)
+                shown("liqPrivateAmount").text = "20"
+                tryVerify(function() { return shown("liqPrivateSendButton").enabled })
+                compare(shown("liqPrivateMovePublic").text.indexOf("Putting") === 0, i < 2)
+                press("liqPrivateSendButton")
+                compare(fake.started.action, "move")
+                compare([fake.started.asset, fake.started.fromId, fake.started.toId].join(), moves[i].join())
+                compare(fake.started.amount, "20")
+            }
+        }
+
+        function test_a_claim_to_a_private_account_says_that_the_owner_is_named() {
+            fake.privateAccounts = [{ id: "hiddenAccount0002", native: "0", stablecoins: null, collateral: "4" }]
+            open()
+            app.showAuction("restLotAccount0001")
+            tryVerify(function() { return shown("liqClaimButton") !== null && shown("liqClaimButton").enabled })
+            verify(!shown("liqClaimPublic"))
+            shown("liqClaimTo").activated(1)
+            tryVerify(function() { return shown("liqClaimPublic") !== null })
+            verify(shown("liqClaimPublic").text.indexOf("the owner of this loan claimed") > 0)
+            tryVerify(function() { return shown("liqClaimButton").enabled })
+            press("liqClaimButton")
+            compare(fake.started.toId, "hiddenAccount0002")
         }
 
         function test_a_minimum_of_ones_own_stays() {

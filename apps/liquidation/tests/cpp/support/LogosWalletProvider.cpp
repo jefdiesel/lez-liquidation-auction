@@ -13,6 +13,8 @@ bool walletBalancesUnread = false;
 QString walletUnreadAccount;
 // And one that holds less than any fee.
 QString walletPoorAccount;
+// Whether the wallet also has a private account.
+bool walletHasPrivate = false;
 
 namespace {
 
@@ -22,6 +24,8 @@ WalletSnapshot opened()
     snapshot.accounts = { { QStringLiteral("payer"), QStringLiteral("99999999999"), true },
                           { QStringLiteral("other"), QStringLiteral("88888888888"), true },
                           { QStringLiteral("me"), QStringLiteral("0"), true } };
+    if (walletHasPrivate)
+        snapshot.accounts.append({ QStringLiteral("secret"), QStringLiteral("5000"), false });
     for (WalletAccount& account : snapshot.accounts)
         if (account.address == walletUnreadAccount)
             account.balance.clear();

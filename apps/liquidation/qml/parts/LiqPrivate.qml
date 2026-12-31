@@ -1,0 +1,207 @@
+import QtQuick
+import QtQuick.Layouts
+
+import Logos.Theme
+import Logos.Controls
+import Logos.Layouts
+
+import "LiqText.js" as T
+
+// A private account of the wallet's, made ready for a private bid or claim, and the way to put
+// tokens in and to take them out.
+LiqCard {
+    id: root
+
+    property var backend: null
+    property var runtime: null
+    // What it is to hold: "stablecoins" to bid with, or "collateral" to claim to.
+    property string token: "stablecoins"
+
+    signal started()
+    signal explained(Item notice)
+
+    property bool open: false
+    property bool creating: false
+    readonly property var accounts: backend ? Array.from(backend.privateAccounts || []) : []
+    // One that holds the token already, or else one that holds nothing.
+    readonly property var account: {
+        for (let row = 0; row < accounts.length; ++row)
+            if (T.clean(accounts[row][token]) !== "") return accounts[row]
+        for (let row = 0; row < accounts.length; ++row)
+            if (T.clean(accounts[row].stablecoins) === "" && T.clean(accounts[row].collateral) === "") return accounts[row]
+        return null
+    }
+    readonly property string accountId: account ? account.id : ""
+    readonly property bool prepared: account !== null && T.clean(account[token]) !== ""
+    readonly property bool bidding: token === "stablecoins"
+    readonly property var publicTokens: backend ? Array.from((bidding ? backend.stablecoinHoldings : backend.collateralHoldings) || []) : []
+    readonly property string payer: backend ? T.clean(backend.feePayerId) : ""
+    readonly property var moves: [
+        { text: bidding ? qsTr("Put stablecoins in") : qsTr("Put collateral in"), asset: token, into: true },
+        { text: qsTr("Put network tokens in, for the fee"), asset: "native", into: true },
+        { text: bidding ? qsTr("Take stablecoins out") : qsTr("Take collateral out"), asset: token, into: false },
+        { text: qsTr("Take network tokens out"), asset: "native", into: false }
+    ]
+    readonly property var move: moves[Math.max(0, moveBox.currentIndex)]
+    readonly property string outside: move.asset === "native" ? payer : openAccount.accountId
+    readonly property string available: move.into ? (move.asset === "native" ? "" : openAccount.balance)
+        : account ? T.clean(account[move.asset]) : ""
+    readonly property string held: previewer.fee ? T.clean(previewer.fee.held) : ""
+
+    objectName: "liqPrivate"
+    title: bidding ? qsTr("Bid from a private account") : qsTr("Claim to a private account")
+
+    onAccountIdChanged: amount.clear()
+
+    LogosText {
+        Layout.fillWidth: true
+        wrapMode: Text.WordWrap
+        color: Theme.palette.textSecondary
+        text: root.bidding
+            ? qsTr("A bid from a private account doesn't name it. The account needs stablecoins to bid with and network tokens for its own fee.")
+            : qsTr("You can send the collateral to a private account. The claim names you and that account. What the account does later isn't public.")
+    }
+    LogosButton {
+        objectName: "liqPrivateOpen"
+        visible: !root.open
+        text: root.prepared ? qsTr("Show the private account") : qsTr("Set one up")
+        onClicked: root.open = true
+    }
+
+    ColumnLayout {
+        Layout.fillWidth: true
+        visible: root.open
+        spacing: Theme.spacing.medium
+
+        LogosText {
+            objectName: "liqPrivateProblem"
+            Layout.fillWidth: true
+            visible: text !== ""
+            wrapMode: Text.WordWrap
+            text: !root.backend ? "" : T.clean(root.backend.privateError) !== "" ? T.explain(root.backend.privateError)
+                : root.backend.privateRead !== true ? qsTr("Reading your private accounts.") : ""
+        }
+        LogosText {
+            Layout.fillWidth: true
+            visible: root.backend !== null && root.backend.privateRead === true && root.account === null
+            wrapMode: Text.WordWrap
+            text: qsTr("Step 1: create a private account in this wallet. It costs nothing. An account holds only one kind of token, so it has to be a new one.")
+        }
+        LogosButton {
+            objectName: "liqPrivateCreate"
+            visible: root.backend !== null && root.backend.privateRead === true && root.account === null
+            enabled: !root.creating
+            text: root.creating ? qsTr("Creating…") : qsTr("Create a private account")
+            variant: LogosButton.Variant.Primary
+            onClicked: {
+                root.creating = true
+                root.runtime.watch(root.backend.createAccountPrivate(), function() {
+                    root.creating = false
+                    root.backend.refresh()
+                }, function() { root.creating = false })
+            }
+        }
+        LiqValue {
+            objectName: "liqPrivateAccount"
+            visible: root.account !== null
+            label: qsTr("Private account")
+            value: T.shortId(root.accountId)
+            full: root.accountId
+        }
+        LiqValue {
+            objectName: "liqPrivateTokens"
+            visible: root.prepared
+            label: root.bidding ? qsTr("Stablecoins in it") : qsTr("Collateral in it")
+            value: root.prepared ? T.amount(root.account[root.token]) : ""
+            full: root.prepared ? T.clean(root.account[root.token]) : ""
+        }
+        LiqValue {
+            objectName: "liqPrivateNative"
+            visible: root.prepared
+            label: qsTr("Network tokens in it")
+            value: root.prepared ? T.amount(root.account.native) : ""
+            full: root.prepared ? T.clean(root.account.native) : ""
+        }
+        LogosText {
+            objectName: "liqPrivatePrepare"
+            Layout.fillWidth: true
+            visible: root.account !== null && !root.prepared
+            wrapMode: Text.WordWrap
+            text: (root.bidding ? qsTr("Step 2: make it able to hold this stablecoin.") : qsTr("Step 2: make it able to hold the collateral token."))
+                + " " + qsTr("Everyone can see which public account paid the fee and which token it is about, but not your private account.") + " " + T.proofTime()
+        }
+
+        LogosFormField {
+            Layout.fillWidth: true
+            visible: root.prepared
+            label: qsTr("Move tokens")
+            LogosComboBox {
+                id: moveBox
+                objectName: "liqPrivateMove"
+                Layout.fillWidth: true
+                model: root.moves.map(function(entry) { return entry.text })
+                Accessible.name: qsTr("Move tokens")
+                onActivated: amount.clear()
+            }
+        }
+        LiqAccountPicker {
+            id: openAccount
+            visible: root.prepared && root.move.asset !== "native"
+            fieldName: "liqPrivateOther"
+            label: root.move.into ? qsTr("From your public account") : qsTr("To your public account")
+            holdings: root.publicTokens
+        }
+        LiqAmountField {
+            id: amount
+            visible: root.prepared
+            fieldName: "liqPrivateAmount"
+            label: qsTr("How much")
+            maximum: root.available
+            maximumText: qsTr("All of it")
+            hint: root.move.asset === "native" && root.move.into && root.held !== ""
+                ? T.breakable(qsTr("A transaction like this holds %1 for the fee. A private bid needs about as much. Put in a few times that.").arg(T.amount(root.held))) : ""
+        }
+        LogosText {
+            objectName: "liqPrivateMovePublic"
+            Layout.fillWidth: true
+            visible: root.prepared
+            wrapMode: Text.WordWrap
+            text: (root.move.into
+                ? qsTr("Putting tokens in is public: everyone can see which public account sent how much, and to which private account. What the private account does with them isn't. Bidding the same amount right after makes it easy to guess, so do this early.")
+                : qsTr("Taking tokens out doesn't name the private account. Everyone can see how much arrived, and where."))
+                + " " + T.proofTime()
+        }
+
+        readonly property string key: !root.visible || !root.open || root.account === null ? ""
+            : !root.prepared ? "prepare/" + root.accountId + "/" + root.token
+            : amount.amount !== "" && !T.isZero(amount.amount) && root.outside !== ""
+                ? ["move", root.move.into, root.move.asset, root.accountId, root.outside, amount.amount].join("/") : ""
+        onKeyChanged: previewer.request = key === "" ? null
+            : !root.prepared ? { action: "prepare", accountId: root.accountId, asset: root.token }
+            : { action: "move", asset: root.move.asset, amount: amount.amount,
+                fromId: root.move.into ? root.outside : root.accountId, toId: root.move.into ? root.accountId : root.outside }
+        LiqPreviewer {
+            id: previewer
+            backend: root.backend
+            runtime: root.runtime
+            revision: [root.backend ? root.backend.feePayerId : "", root.backend ? root.backend.flow.state : ""].join("/")
+        }
+        LiqSend {
+            Layout.fillWidth: true
+            visible: root.account !== null
+            name: "liqPrivateSend"
+            backend: root.backend
+            runtime: root.runtime
+            previewer: previewer
+            subjectId: root.accountId
+            missing: !root.visible || !root.open || root.account === null || !root.prepared ? ""
+                : root.outside === "" ? (root.move.asset === "native" ? T.explain("fee_payer_required") : qsTr("This wallet has no public account that holds this token.")) : ""
+            text: root.prepared ? qsTr("Make the proof and move them") : qsTr("Make the proof and prepare it")
+            onStarted: {
+                amount.clear()
+                root.started()
+            }
+            onExplained: function(notice) { root.explained(notice) }
+        }
+    }
+}

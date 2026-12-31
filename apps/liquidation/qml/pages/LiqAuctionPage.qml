@@ -169,5 +169,15 @@ ColumnLayout {
             onStarted: root.started()
             onExplained: function(notice) { root.explained(notice) }
         }
+        LiqPrivate {
+            Layout.alignment: Qt.AlignTop
+            Layout.columnSpan: root.windowClass === "desktop" ? 2 : 1
+            visible: root.backend !== null && root.backend.isWalletOpen && (root.open || root.mine && root.auction.status === "claimable")
+            backend: root.backend
+            runtime: root.runtime
+            token: root.open ? "stablecoins" : "collateral"
+            onStarted: root.started()
+            onExplained: function(notice) { root.explained(notice) }
+        }
     }
 }

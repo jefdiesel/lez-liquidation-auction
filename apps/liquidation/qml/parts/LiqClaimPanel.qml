@@ -60,8 +60,15 @@ LiqCard {
         visible: root.something && root.mine && root.missing === ""
         fieldName: "liqClaimTo"
         label: qsTr("Send it to")
-        holdings: root.backend ? root.backend.collateralHoldings : []
+        holdings: root.backend ? T.withPrivate(root.backend.collateralHoldings, root.backend.privateAccounts, "collateral") : []
         unread: root.backend ? root.backend.holdingsUnread : 0
+    }
+    LogosText {
+        objectName: "liqClaimPublic"
+        Layout.fillWidth: true
+        visible: sendTo.visible && sendTo.hidden
+        wrapMode: Text.WordWrap
+        text: qsTr("The claim itself is public: everyone can see that the owner of this loan claimed, how much, and which private account got it. What that account does afterwards isn't public. If you use the same private account twice, everyone can see that too.") + " " + T.proofTime()
     }
     LiqPreviewer {
         id: previewer
@@ -80,7 +87,7 @@ LiqCard {
         previewer: previewer
         subjectId: root.auction ? T.clean(root.auction.auctionId) : ""
         missing: root.missing
-        text: qsTr("Claim")
+        text: sendTo.hidden ? qsTr("Make the proof and claim") : qsTr("Claim")
         onStarted: root.started()
         onExplained: function(notice) { root.explained(notice) }
     }

@@ -71,6 +71,17 @@ struct FakeChain {
     std::function<void(const QString&)> during;
     // Accounts of the wallet that couldn't be read.
     QStringList unread;
+    // The private account "secret", and the transaction that is being proven for it: how many
+    // questions it still takes, and what comes of it instead of a transaction.
+    int hiddenStablecoins = 0;
+    bool hiddenReady = true;
+    std::function<QVariantMap()> proving;
+    int proofLeft = 0;
+    int proofs = 0;
+    QString proofFails;
+    bool proofForgotten = false;
+    // How many answers about a proof get lost.
+    int proofSilence = 0;
     // What happens while the overview's answer is on its way.
     std::function<void()> duringOverview;
 
@@ -106,6 +117,10 @@ struct FakeChain {
         } else {
             if (lotDebt != 0) refusal = QStringLiteral("auction_running");
             else if (lotCollateral == 0) refusal = QStringLiteral("nothing_to_claim");
+            if (kind != QStringLiteral("claim")) {
+                refusal = kind == QStringLiteral("prepare") && hiddenReady ? QStringLiteral("holding_exists")
+                    : kind == QStringLiteral("move") && of(request, "amount").toInt() > stablecoins ? QStringLiteral("insufficient_balance") : QString();
+            }
             result = { { QStringLiteral("collateral"), QString::number(lotDebt == 0 ? lotCollateral : 0) },
                        { QStringLiteral("auctionId"), QStringLiteral("lot") }, { QStringLiteral("ownerId"), QStringLiteral("me") } };
         }
@@ -130,9 +145,18 @@ struct FakeChain {
         } else if (sent.kind == QStringLiteral("bid")) {
             const int paid = filled(of(sent.request, "pay").toInt());
             stablecoins -= paid;
+            if (of(sent.request, "bidderId") == QStringLiteral("secret")) {
+                stablecoins += paid;
+                hiddenStablecoins -= paid;
+            }
             collateral += paid;
             lotDebt -= paid;
             lotCollateral -= paid;
+        } else if (sent.kind == QStringLiteral("prepare")) {
+            hiddenReady = true;
+        } else if (sent.kind == QStringLiteral("move")) {
+            stablecoins -= of(sent.request, "amount").toInt();
+            hiddenStablecoins += of(sent.request, "amount").toInt();
         } else {
             collateral += lotCollateral;
             lotCollateral = 0;
@@ -169,6 +193,32 @@ struct FakeChain {
         QVariantMap result = preview(kind, request);
         result[QStringLiteral("transactionId")] = sent.id;
         return result;
+    }
+    // Proves it when a private account takes part, and sends it otherwise.
+    QVariantMap proveOrSend(const QString& kind, const QVariantMap& request, logos::CallError* error)
+    {
+        bool hidden = false;
+        for (const char* key : { "bidderId", "accountId", "toId", "fromId" })
+            hidden = hidden || of(request, key) == QStringLiteral("secret");
+        if (!hidden) return send(kind, request, error);
+        ++proofs;
+        proving = [this, kind, request] { return send(kind, request, nullptr); };
+        return ok({ { QStringLiteral("proofId"), QStringLiteral("proof%1").arg(proofs) } });
+    }
+    QVariantMap proofStatus(const QString& id, logos::CallError* error)
+    {
+        if (proofSilence > 0) {
+            --proofSilence;
+            if (error) error->code = "timeout";
+            return {};
+        }
+        if (proofForgotten || !proving || id != QStringLiteral("proof%1").arg(proofs)) return failed("proof_not_found");
+        if (proofLeft-- > 0)
+            return ok({ { QStringLiteral("state"), QStringLiteral("proving") }, { QStringLiteral("seconds"), 7 } });
+        const auto finish = std::exchange(proving, nullptr);
+        QVariantMap done = proofFails.isEmpty() ? finish() : failed(std::exchange(proofFails, {}).toLatin1().constData());
+        done[QStringLiteral("state")] = done.contains(QStringLiteral("transactionId")) ? QStringLiteral("sent") : QStringLiteral("failed");
+        return done;
     }
     QVariantMap overview() const
     {
@@ -222,8 +272,21 @@ struct FakeLiquidationModule {
     QVariantMap previewBid(const QVariantMap& r, Error = nullptr, Timeout = Timeout()) { return preview("bid", r); }
     QVariantMap previewClaim(const QVariantMap& r, Error = nullptr, Timeout = Timeout()) { return preview("claim", r); }
     QVariantMap liquidate(const QVariantMap& r, Error e = nullptr, Timeout = Timeout()) { return chain->send(QStringLiteral("liquidate"), r, e); }
-    QVariantMap placeBid(const QVariantMap& r, Error e = nullptr, Timeout = Timeout()) { return chain->send(QStringLiteral("bid"), r, e); }
-    QVariantMap claimCollateral(const QVariantMap& r, Error e = nullptr, Timeout = Timeout()) { return chain->send(QStringLiteral("claim"), r, e); }
+    QVariantMap placeBid(const QVariantMap& r, Error e = nullptr, Timeout = Timeout()) { return chain->proveOrSend(QStringLiteral("bid"), r, e); }
+    QVariantMap claimCollateral(const QVariantMap& r, Error e = nullptr, Timeout = Timeout()) { return chain->proveOrSend(QStringLiteral("claim"), r, e); }
+    QVariantMap previewPrepareHolding(const QVariantMap& r, Error = nullptr, Timeout = Timeout()) { return preview("prepare", r); }
+    QVariantMap previewMoveTokens(const QVariantMap& r, Error = nullptr, Timeout = Timeout()) { return preview("move", r); }
+    QVariantMap prepareHolding(const QVariantMap& r, Error e = nullptr, Timeout = Timeout()) { return chain->proveOrSend(QStringLiteral("prepare"), r, e); }
+    QVariantMap moveTokens(const QVariantMap& r, Error e = nullptr, Timeout = Timeout()) { return chain->proveOrSend(QStringLiteral("move"), r, e); }
+    QVariantMap proofStatus(const QVariantMap& r, Error e = nullptr, Timeout = Timeout()) { return chain->proofStatus(FakeChain::of(r, "proofId"), e); }
+    QVariantMap privateHoldings(Error = nullptr, Timeout = Timeout())
+    {
+        if (chain->down) return FakeChain::failed("private_sync_failed");
+        return FakeChain::ok({ { QStringLiteral("block"), chain->block }, { QStringLiteral("accounts"), QVariantList { QVariantMap {
+            { QStringLiteral("id"), QStringLiteral("secret") }, { QStringLiteral("native"), QStringLiteral("5000") },
+            { QStringLiteral("stablecoins"), chain->hiddenReady ? QVariant(QString::number(chain->hiddenStablecoins)) : QVariant() },
+            { QStringLiteral("collateral"), QVariant() } } } } });
+    }
     QVariantMap transactionStatus(const QVariantMap& request)
     {
         if (chain->down) return FakeChain::failed("sequencer_unreachable");

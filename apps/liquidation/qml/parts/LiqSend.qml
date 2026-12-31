@@ -30,6 +30,8 @@ ColumnLayout {
 
     property bool starting: false
     property string startError: ""
+    // For a private payer the wallet keeps to no maximum.
+    readonly property bool enforced: !previewer || !previewer.fee || previewer.fee.enforced !== false
     readonly property bool busy: backend !== null && (backend.flow.state === "running" || backend.flow.state === "unknown")
     readonly property string objection: startError !== "" ? startError : missing !== "" ? missing
         : previewer && !busy ? previewer.objection : ""
@@ -81,7 +83,7 @@ ColumnLayout {
     LiqValue {
         objectName: root.name + "FeeMaximum"
         visible: root.previewer !== null && root.previewer.fee !== null
-        label: qsTr("Network fee, at most")
+        label: root.enforced ? qsTr("Network fee, at most") : qsTr("Won't start if the fee is above")
         value: visible ? T.amount(root.previewer.fee.maximum) : ""
         full: visible ? T.clean(root.previewer.fee.maximum) : ""
     }
@@ -91,7 +93,9 @@ ColumnLayout {
         wrapMode: Text.WordWrap
         color: Theme.palette.textSecondary
         font.pixelSize: Theme.typography.secondaryText
-        text: visible ? T.breakable(qsTr("The network holds %1 while it runs and returns what it doesn't use.").arg(T.amount(root.previewer.fee.held))) : ""
+        text: !visible ? "" : T.breakable((root.enforced
+            ? qsTr("The network holds %1 while it runs and returns what it doesn't use.")
+            : qsTr("The private account pays it. The wallet holds %1 of its money and gets back what the network doesn't use, with your next private transaction. If the network's price rises during the proof, the wallet holds more and proves again. The app can't stop it from that.")).arg(T.amount(root.previewer.fee.held)))
     }
     LogosText {
         Layout.fillWidth: true

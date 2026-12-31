@@ -26,10 +26,13 @@ LiquidationProgress {
         if (flow.kind === "liquidate")
             return loanGone ? qsTr("Someone else liquidated or repaid this loan first.")
                 : qsTr("Most likely the owner added collateral or repaid, or the price feed went out of date.")
+        if (flow.kind === "prepare" || flow.kind === "move")
+            return qsTr("Most likely one of the accounts changed first.")
         return qsTr("Most likely it was claimed before.")
     }
 
     namePrefix: "liqFlow"
+    workText: T.clean(flow.provingSeconds) !== "" ? T.proving(flow.provingSeconds, flow.kind) : ""
     titleOf: T.actionTitle
     stepTitleOf: T.stepTitle
     explain: function(error, reason) {

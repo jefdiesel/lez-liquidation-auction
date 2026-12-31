@@ -34,6 +34,7 @@ LiqCard {
         : backend.holdingsUnread > 0 && (payFrom.accountId === "" || sendTo.accountId === "") ? T.unreadHoldings(backend.holdingsUnread)
         : payFrom.accountId === "" ? qsTr("This wallet has no account that holds this stablecoin, so there is nothing to bid with.")
         : sendTo.accountId === "" ? qsTr("This wallet has no account that holds the collateral token, so there is nowhere to send what you buy. Create one with the Token app, then come back.")
+        : payFrom.hidden && changeTo.accountId === "" ? qsTr("What a private bid has left goes to a public account that holds this stablecoin, and this wallet has none. Create one with the Token app, then come back.")
         : ""
 
     objectName: "liqBidPanel"
@@ -71,7 +72,7 @@ LiqCard {
         visible: root.missing === ""
         fieldName: "liqPayFrom"
         label: qsTr("Pay from")
-        holdings: root.backend ? root.backend.stablecoinHoldings : []
+        holdings: root.backend ? T.withPrivate(root.backend.stablecoinHoldings, root.backend.privateAccounts, "stablecoins") : []
         unread: root.backend ? root.backend.holdingsUnread : 0
     }
     LiqAccountPicker {
@@ -81,15 +82,41 @@ LiqCard {
         label: qsTr("Send the collateral to")
         holdings: root.backend ? root.backend.collateralHoldings : []
     }
+    LiqAccountPicker {
+        id: changeTo
+        visible: root.missing === "" && payFrom.hidden
+        fieldName: "liqChangeTo"
+        label: qsTr("Send the change to")
+        holdings: root.backend ? root.backend.stablecoinHoldings : []
+    }
+    ColumnLayout {
+        Layout.fillWidth: true
+        visible: root.missing === "" && payFrom.hidden
+        spacing: Theme.spacing.small
+
+        LogosText {
+            objectName: "liqPrivatePublic"
+            Layout.fillWidth: true
+            wrapMode: Text.WordWrap
+            text: qsTr("Everyone can see this auction, how much was bid, and the public accounts that get the collateral and the change. Your private account isn't named. Whoever knows that one of those public accounts is yours knows that you bid.")
+        }
+        LogosText {
+            objectName: "liqPrivateTime"
+            Layout.fillWidth: true
+            wrapMode: Text.WordWrap
+            text: T.proofTime() + " " + qsTr("The auction goes on meanwhile. The price only falls, so your stablecoins buy as much or more. But others can bid first: then you get what is left, and the rest comes back. If nothing is left, your stablecoins stay where they are, and the network fee is gone.")
+        }
+    }
 
     readonly property bool asks: visible && auctionId !== "" && missing === "" && pay.amount !== "" && !T.isZero(pay.amount)
-    readonly property string key: asks ? [auctionId, payFrom.accountId, sendTo.accountId, pay.amount].join("/") : ""
+    readonly property string key: asks ? [auctionId, payFrom.accountId, sendTo.accountId, payFrom.hidden ? changeTo.accountId : "", pay.amount].join("/") : ""
 
     // Without a minimum, for the suggestion.
     onKeyChanged: suggester.request = key === "" ? null : question("")
     function question(least) {
         const asked = { action: "bid", auctionId: root.auctionId, bidderId: payFrom.accountId,
                         collateralToId: sendTo.accountId, pay: pay.amount }
+        if (payFrom.hidden) asked.changeToId = changeTo.accountId
         if (least !== "") asked.minimumCollateral = least
         return asked
     }
@@ -221,7 +248,7 @@ LiqCard {
         missing: !root.visible ? "" : root.missing !== "" ? root.missing
             : root.minimumIsMine && minimum.amount === "" ? qsTr("Enter the least collateral you accept, or press Suggest.") : ""
         follow: true
-        text: qsTr("Bid")
+        text: payFrom.hidden ? qsTr("Make the proof and bid") : qsTr("Bid")
         onStarted: {
             root.reset()
             root.started()
