@@ -2417,7 +2417,10 @@ dependencies = [
  "nft_ffi",
  "oracle_ffi",
  "program-revert",
+ "program_loader_core",
  "programs",
+ "risc0-binfmt",
+ "sequencer_reads",
  "serde",
  "serde_json",
  "spel-framework-core",
@@ -4224,7 +4227,10 @@ version = "0.1.0"
 dependencies = [
  "hex",
  "lee_core",
+ "program_loader_core",
  "reqwest",
+ "risc0-binfmt",
+ "risc0-zkos-v1compat",
  "serde",
  "serde_json",
 ]
