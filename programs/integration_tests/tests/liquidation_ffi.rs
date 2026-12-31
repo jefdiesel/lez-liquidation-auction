@@ -1504,7 +1504,7 @@ fn prepared(world: &mut World, byte: u8, asset: Asset) -> PrivateAccount {
     prove_plan(world, &preview, &private, &[], None).expect("the holding is prepared");
     let definition = match asset {
         Asset::Collateral => world.collateral_definition,
-        _ => definition_id(world),
+        Asset::Stablecoins | Asset::Native => definition_id(world),
     };
     settles(world, &mut private, definition, 0);
 
