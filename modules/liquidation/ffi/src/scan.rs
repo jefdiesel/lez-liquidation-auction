@@ -30,6 +30,9 @@ use crate::{
 const BROKEN_BLOCK: LiquidationError = LiquidationError("block_unavailable");
 const FIRST_RANGE: u64 = 16;
 const MAXIMUM_RANGE: u64 = 512;
+/// A range that took longer isn't followed by a larger one: it might not come in time, and then
+/// everything it brought is thrown away.
+const COMFORTABLE: Duration = Duration::from_secs(4);
 /// The newest anchors are all kept, older ones ever further apart, and the first one always.
 const NEWEST_ANCHORS: usize = 16;
 /// With so many accounts to look at first, no more blocks are read.
@@ -271,13 +274,16 @@ pub fn advance(
             .saturating_add(cursor.pace)
             .saturating_sub(1)
             .min(head);
+        let asked = Instant::now();
         match chain.blocks(first, last) {
             Ok(blocks) => {
+                let slow = asked.elapsed() > COMFORTABLE;
                 let expected = last.saturating_sub(first).saturating_add(1);
                 if u64::try_from(blocks.len()) != Ok(expected) {
                     return Err(BROKEN_BLOCK);
                 }
                 match cursor.read(first, &blocks, &programs) {
+                    Outcome::Read if slow => cursor.pace = (cursor.pace / 2).max(1),
                     Outcome::Read => cursor.pace = cursor.pace.saturating_mul(2).min(MAXIMUM_RANGE),
                     Outcome::ChainChanged if cursor.anchors.is_empty() => return Err(BROKEN_BLOCK),
                     Outcome::ChainChanged => {
