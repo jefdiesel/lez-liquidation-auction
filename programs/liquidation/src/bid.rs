@@ -6,8 +6,8 @@
 //! 3. On the reply it settles the bid at the discount of that moment: it burns what it takes from
 //!    the proceeds holding, sends the change back and the collateral out.
 //!
-//! Paying first keeps the bidder's authority at its own account. The seat is this program's code, so
-//! the auction believes it about the token program it paid through and refuses any but its own.
+//! Paying first keeps the bidder's authority at its own account. The seat is this program's code,
+//! so the auction believes it about the token program it paid through and refuses any but its own.
 //! With that one, the whole payment is in the proceeds holding or the transaction has failed, and
 //! what is burned plus the change is exactly the payment. Stablecoin a stranger sends to the
 //! proceeds holding pays for nothing and never leaves it.

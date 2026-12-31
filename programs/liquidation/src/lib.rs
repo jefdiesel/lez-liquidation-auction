@@ -2,9 +2,9 @@
 //!
 //! `Liquidate`, in one transaction, depth first ([`liquidate`]):
 //!
-//! 1. Anyone sends the house `Liquidate`. The house initializes the auction's two token
-//!    holdings under their seeds, prepares the auction, asks the host's engine to liquidate
-//!    the position into the holding, and last makes the auction assert that it opened.
+//! 1. Anyone sends the house `Liquidate`. The house initializes the auction's two token holdings
+//!    under their seeds, prepares the auction, asks the host's engine to liquidate the position
+//!    into the holding, and last makes the auction assert that it opened.
 //! 2. The host checks the position by its own rules, moves its collateral and replies to the house,
 //!    which tells the auction.
 //! 3. The auction reads the price feed. A price it cannot use fails the whole transaction, so the

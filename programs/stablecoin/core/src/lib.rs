@@ -220,8 +220,8 @@ pub enum Message {
     },
 
     // At the engine, from the configured liquidation actor: seize the whole collateral of
-    // `position`, if it is under the liquidation ratio, into the collateral holding `collateral_to`,
-    // and remove its debt. The engine replies with a `LiquidationReply`.
+    // `position`, if it is under the liquidation ratio, into the collateral holding
+    // `collateral_to`, and remove its debt. The engine replies with a `LiquidationReply`.
     Liquidate {
         position: AccountId,
         collateral_to: AccountId,

@@ -18,8 +18,8 @@
 //!
 //! The health check has the arithmetic of the one a withdrawal or a mint must pass (`checks`), with
 //! the redemption price, but its own, lower ratio: a position borrowed to the limit has a margin
-//! before it can be liquidated. No market price is read here; a liquidation program that wants one checks it before it
-//! asks.
+//! before it can be liquidated. No market price is read here; a liquidation program that wants one
+//! checks it before it asks.
 
 use lee_core::{
     account::{AccountId, Actor},
@@ -186,8 +186,8 @@ pub(crate) fn request(
 ///
 /// # Failures
 /// - `"Redemption price projected to zero"` when the projected price is zero.
-/// - `"Position is not undercollateralized"` when the position meets the liquidation ratio, which one without
-///   debt always does.
+/// - `"Position is not undercollateralized"` when the position meets the liquidation ratio, which
+///   one without debt always does.
 pub(crate) fn finish(
     input: &ReceiveInput,
     mut engine: Engine,
