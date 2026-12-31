@@ -79,7 +79,9 @@ it immutable too.
 
 Each suite is its own job, `E2E → spel-cli → <program>`, `E2E → spel-cli → <program> (private)`
 or `E2E → logoscore → <module>`, which runs `run.sh <suite>` against its own sequencer and
-uploads `WORK_DIR/logs` when it fails. `scripts/ci-plan.py` picks the suites a PR touches: a
+uploads `WORK_DIR/logs` when it fails. The public suites run with
+`RISC0_DEV_MODE=0`, the private ones in dev mode, because a runner takes many minutes for one
+proof. `scripts/ci-plan.py` picks the suites a PR touches: a
 change to the suite, to `e2e/lib/` or `run.sh`, to a program the suite deploys, to a module
 suite's module, or to a global file. Three jobs build what the suites share once, in parallel:
 `E2E → build → sequencer and wallet` and `E2E → build → spel` run `build-tools.sh` at the

@@ -379,7 +379,9 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.e2e) }}
     env:
-      RISC0_DEV_MODE: 1
+      # Public calls need no proof, so their suites run with development mode off. A private call
+      # takes many minutes to prove on these runners, so those suites run with it on.
+      RISC0_DEV_MODE: ${{ endsWith(matrix.name, '-private') && '1' || '0' }}
     steps:
       - uses: actions/checkout@v5
 
