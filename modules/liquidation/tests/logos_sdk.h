@@ -53,10 +53,13 @@ struct TestLezCore {
                                                 const std::string& payer,
                                                 const std::vector<std::string>& programs,
                                                 const std::string& fee_params, bool dry_run,
-                                                logos::CallError*) {
+                                                logos::CallError*, int timeout_ms) {
+        send_timeout_ms = timeout_ms;
         (dry_run ? dry_runs : submissions).push_back({ids, root, grants, message, payer, programs, fee_params});
         return dry_run ? dry_run_reply : reply;
     }
+
+    int send_timeout_ms = 0;
 
     // Private accounts, as get_account_private returns them, and what was proven for them.
     std::map<std::string, nlohmann::json> private_accounts;

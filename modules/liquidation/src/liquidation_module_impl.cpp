@@ -41,6 +41,9 @@ constexpr int PROOF_TIMEOUT_MILLISECONDS = 3600000;
 constexpr int SYNC_TIMEOUT_MILLISECONDS = 1200000;
 // A first run loads the programs.
 constexpr int DRY_RUN_TIMEOUT_MILLISECONDS = 300000;
+// The wallet reads every program and account from the network before it tries or sends a public
+// transaction, which on a slow network takes longer than the SDK's usual 20 seconds.
+constexpr int SEND_TIMEOUT_MILLISECONDS = 120000;
 const std::string NATIVE_PROGRAM(64, '0');
 constexpr char SCAN_FILE[] = "liquidation-scan.json";
 constexpr char NONCES_FILE[] = "liquidation-private-nonces.json";
@@ -717,7 +720,8 @@ LogosMap LiquidationModuleImpl::sendPlan(const LogosMap& plan, const std::string
         plan.at("rootMention").get<std::uint64_t>(),
         plan.at("signingRequirements").get<std::vector<bool>>(),
         plan.at("message").get<std::vector<std::uint8_t>>(), payer,
-        plan.at("actorProgramIds").get<std::vector<std::string>>(), fee, dry_run, &call_error);
+        plan.at("actorProgramIds").get<std::vector<std::string>>(), fee, dry_run, &call_error,
+        SEND_TIMEOUT_MILLISECONDS);
     if (!call_error.ok()) return json::object();
     const json document = json::parse(reply, nullptr, false);
     return document.is_object() ? document : json::object();

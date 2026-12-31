@@ -401,6 +401,8 @@ LOGOS_TEST(a_preview_never_sends_and_asks_the_programs_only_with_a_payer) {
     LOGOS_ASSERT_EQ(preview.at("fee").at("maximum"), json("4000000"));
     LOGOS_ASSERT_EQ(preview.at("refusals").at(0).at("code"), json("position_healthy"));
     LOGOS_ASSERT_EQ(f.wallet().dry_runs.size(), std::size_t{1});
+    // The SDK's usual 20 seconds are too few on a slow network.
+    LOGOS_ASSERT(f.wallet().send_timeout_ms >= 120000);
 
     // Without the wallet the amounts are still there, and the fee says it is not known.
     f.wallet().dry_run_reply = "";
@@ -489,6 +491,7 @@ LOGOS_TEST(a_bid_is_signed_by_its_holding_and_needs_a_minimum) {
         LOGOS_ASSERT_EQ(static_cast<bool>(sent.grants[i]), sent.accounts[i] == fixture::BIDDER_HEX);
     // What was sent is what the wallet ran first.
     LOGOS_ASSERT(f.wallet().dry_runs.back().message == sent.message);
+    LOGOS_ASSERT(f.wallet().send_timeout_ms >= 120000);
 }
 
 LOGOS_TEST(no_more_is_signed_for_than_the_fee_that_was_agreed_to) {
