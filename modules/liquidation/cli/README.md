@@ -1,0 +1,45 @@
+# Command line tool
+
+`liquidation` lists loans and auctions, shows what an action would do, and sends it, through [`liquidation_module`](../README.md) in a headless `logoscore`. It needs Python 3.9 or newer and nothing else. A first version, not audited, not for real funds.
+
+## Before the first use
+
+`logosctl` starts the daemon, loads both modules and opens the wallet:
+
+```sh
+export LOGOSCORE_CONFIG_DIR=~/liquidation-session     # with lez_core and liquidation_module in modules/
+export LIQUIDATION_PROGRAM_ID=6yBK3JRxATvSmQfEqoiniEa1zPvEeLfTGX4cYZ9rRN6s LIQUIDATION_START_BLOCK=33392
+logosctl --config-dir "$LOGOSCORE_CONFIG_DIR" -D -d
+logosctl --config-dir "$LOGOSCORE_CONFIG_DIR" module load lez_core
+logosctl --config-dir "$LOGOSCORE_CONFIG_DIR" module load liquidation_module
+logosctl --config-dir "$LOGOSCORE_CONFIG_DIR" call lez_core open <wallet_config.json> <storage.json> "$PASSWORD" true
+```
+
+The first `list` reads the blocks since the start block, which can take an hour or more on a slow connection. It continues where it was when it is stopped.
+
+## Commands
+
+```sh
+liquidation list [--at-risk] [--json]
+liquidation preview liquidate|bid|claim ... [--json]        # sends nothing
+liquidation liquidate <loan> --reward-to <collateral account> --payer <account>
+liquidation bid <auction> --pay <amount> --from <stablecoin account> --collateral-to <account> --payer <account>
+                          [--minimum <amount>] [--change-to <account>]
+liquidation claim <auction> --to <collateral account> --payer <account>
+liquidation status [<transaction>] [--wait <seconds>] [--forget]
+```
+
+Amounts are whole numbers in the token's smallest unit. Each of the three actions shows the numbers and asks before it sends. `--yes` skips the question, and a bid then needs `--minimum`. `--maximum-fee` refuses to start when the network holds more than that.
+
+A bid from a private account pays its own fee and needs a public account for its change: `--from P --payer P --change-to C`. The tool waits for the proof, which takes minutes. What becomes public is in the [module's README](../README.md#private-accounts).
+
+## Nothing is sent twice
+
+Before it sends, the tool writes a note, and it sends nothing else until the network has settled that transaction. A lost answer, Ctrl-C or a crash leaves the note behind: `status` finds out what came of it. `--forget` drops the note; do that only if you know that it can't go through any more. The note is in `~/.local/state/liquidation-cli` (`--state`), with the transaction id and the accounts that signed, a private one included. No key or password is in it. Use one folder for a wallet: two folders don't know of each other.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | It worked. |
+| 1 | Refused, or failed, or reverted. After a revert only the fee is gone. |
+| 2 | Wrong usage, or another run is sending. |
+| 3 | Nobody knows yet what came of it. `status` asks again. |

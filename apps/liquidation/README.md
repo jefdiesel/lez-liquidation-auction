@@ -13,7 +13,19 @@ It uses [`liquidation_module`](../../modules/liquidation) for every read, amount
 | Auctions | Open auctions, then those with collateral to claim, then finished ones. |
 | Auction | What is left, and the discount and price the next block gives. A block prices bids at the time of the one before it, so these don't move between blocks. The app also estimates what comes after. Bid here, or claim if the loan was yours. |
 
-Not in it: debt and surplus auctions, private bids, a bot, a command line tool, and creating a token account. The reward, the collateral and the claim need an account that already holds the collateral token; the Token app creates one.
+Not in it: debt and surplus auctions, a bot, and creating a public token account. The reward, the collateral and the claim need an account that already holds the collateral token; the Token app creates one.
+
+## Private accounts
+
+A bid can be paid from a private account, and a claim can go to one. The card *Bid from a private account* on the auction's page creates the account, makes it able to hold the token, and moves tokens in and out.
+
+- **Bid.** Everyone sees the auction, the amount and the public accounts that get the collateral and the change. The private account isn't named.
+- **Claim.** The owner still signs in public, and the private account that receives is named with the amount. Only what it does later is hidden.
+- **Time.** The wallet makes a proof on this computer, which takes minutes. The page says so before the click, and *Nothing is sent yet* while it runs. If the app is closed before the proof is done, nothing is sent; when it opens again it finds its note and asks the network before it sends anything else.
+- **Meanwhile the auction goes on.** The price only falls, so the bid buys at least what was agreed to. Somebody else can be first: then it buys what is left, or nothing, and the fee is gone.
+- **The fee** isn't capped after the proof has started: the wallet proves again with a higher one if the network's price rose. The page says so.
+
+What is public for each step is in the [module's README](../../modules/liquidation/README.md#private-accounts).
 
 ## What it promises
 
@@ -39,9 +51,9 @@ Not in it: debt and surplus auctions, private bids, a bot, a command line tool, 
 
 ## What it keeps on the device
 
-In plain text, in the folder `Logos` of the user's configuration folder: the shared wallet's settings in `LiquidationUI`, and in `LiquidationUI.transactions` a note about the transaction that isn't settled yet and about those the user stopped waiting for. A note has the action, the accounts, the amounts, the transaction id, the signers' nonces and the time. It links public accounts to this device; no key or password is in it. It is removed when the transaction is settled. A damaged file is kept under another name.
+In plain text, in the folder `Logos` of the user's configuration folder: the shared wallet's settings in `LiquidationUI`, and in `LiquidationUI.transactions` a note about the transaction that isn't settled yet and about those the user stopped waiting for. A note has the action, the accounts, the amounts, the transaction id, the signers' nonces and the time. It links these accounts to this device, private ones too; no key or password is in it. It is removed when the transaction is settled. A damaged file is kept under another name.
 
-The module keeps its own file, `liquidation-scan.json`, in the data folder that Basecamp gives it: how far it has read the chain, and the accounts it found there. That is public data, and the same for everybody who uses the same stablecoin. Without it the module reads the chain from the start block again.
+The module keeps its own file, `liquidation-scan.json`, in the data folder that Basecamp gives it: how far it has read the chain, and the accounts it found there. That is public data, and the same for everybody who uses the same stablecoin. In `liquidation-private-nonces.json` it counts the states of the private accounts that were used, with their ids. Without it the module reads the chain from the start block again.
 
 ## Build and test
 

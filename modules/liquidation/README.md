@@ -2,7 +2,7 @@
 
 `liquidation_module` 0.1 gives Logos applications the collateral auctions of one stablecoin deployment, through `lez_core` 0.8.1 at the revision `flake.nix` pins. It lists the loans by how close they are to liquidation, shows the auctions, previews a liquidation, a bid and a claim, and sends them through the connected wallet.
 
-**A first version: not audited, not for real funds.** Not in this version: debt and surplus auctions, private bids, a bot and a command line tool. It works with public accounts only.
+**A first version: not audited, not for real funds.** Not in this version: debt and surplus auctions and a bot ([plan](../../docs/liquidation/next-auctions-and-bot.md)). Bids can be paid from a private account and claims can go to one; see [Private accounts](#private-accounts). The [command line tool](cli/README.md) uses this module.
 
 The C++ adapter holds the settings and talks to the wallet. Its Rust library, `liquidation_ffi`, reads the chain, computes every amount with `liquidation_core`, `stablecoin_core` and `twap_oracle_core`, and encodes the messages.
 
@@ -16,6 +16,7 @@ Set these on the module host.
 | `LIQUIDATION_START_BLOCK` | The block to start reading at: the one the stablecoin was deployed in, or an earlier one. Default 1, which reads the whole chain. |
 | `LIQUIDATION_SEQUENCER_RPC_URL` | The sequencer's endpoint. Default: the one the wallet is configured with. Required when the wallet runs its own sequencer. It must be the network the wallet is on. Basic Auth credentials go in the URL. The wallet's own are read only for receipts and nonces, and only when its configuration names the same URL. |
 | `LIQUIDATION_WALLET_CONFIG` | The path of the wallet's configuration, when it is not in the wallet's usual place. |
+| `LIQUIDATION_PROGRAM_IMAGES` | The image IDs of programs, `address=image` separated by commas, the image in lowercase hex. A private transaction runs the code of the programs on this device, and code with another image than the one listed is refused. The programs of the testnet deployment below are known without it. For any other deployment, list them. |
 | `LIQUIDATION_DEBUG` | Any value prints unexpected adapter errors. |
 
 For the deployment on Logos's public testnet: program `6yBK3JRxATvSmQfEqoiniEa1zPvEeLfTGX4cYZ9rRN6s`, start block `33392`.
@@ -69,6 +70,10 @@ Every reply has `status` and `error`: `ok` and an empty string, or `error` and a
 | `transactionStatus({transactionId})` | `transactionStatus`: `pending`, `applied` or `reverted`, and `feePaid`. Pending is also the answer for a transaction the sequencer does not know. |
 | `accountNonces({accountIds})` | `nonces` by the ids they were asked for, and the chain's `block`. A transaction is good for one nonce of each signer, so these tell when it can't be waiting any more. |
 | `tokenHoldings({accountIds})` | `collateral` and `stablecoins`: which of the accounts hold these tokens, with `id` and `balance`, the largest first. `unreadAccounts` names the accounts that couldn't be read; any other that is left out holds neither. If none can be read, the call fails. |
+| `privateHoldings()` | `accounts`: the wallet's private accounts, with `native`, `stablecoins` and `collateral`. `null` means that the account can't hold that token. Syncs the wallet first. |
+| `previewPrepareHolding({accountId, asset, feePayerId?})`, `prepareHolding` | An empty holding of `collateral` or `stablecoins` on an account of the wallet, private ones included. An account holds one token only. |
+| `previewMoveTokens({fromId, toId, asset, amount, feePayerId?})`, `moveTokens` | Moves `collateral`, `stablecoins` or `native`, the network's own token, between accounts. |
+| `proofStatus({proofId})` | What came of a transaction that this device proves: `state` is `proving`, `sent` with the `transactionId`, or `failed` with the error. `seconds` is how long it has taken. |
 | `liquidate`, `placeBid`, `claimCollateral` | The same requests, with `feePayerId`, sent. The reply is the preview it was sent with, and `transactionId`. `placeBid` needs `minimumCollateral`. `agreed` is optional: what the user saw, see [Sending](#sending). |
 
 A loan has `collateral`, `debt`, `collateralizationRatio`, `estimatedReward`, `liquidatable` and `health`: how far its ratio is above the line, where 1000000000 is exactly at the line and less can be liquidated. Loans are sorted by it, riskiest first. `health` is null when the engine takes no liquidations from this program. `liquidatable` is about the loan alone: check `blockers` as well, which stop every liquidation, for example a stale price or a frozen engine.
@@ -104,6 +109,25 @@ The wallet must hold the fee payer and whoever signs: the bidder's holding for a
 
 Other errors: `config_missing`, `invalid_start_block`, `sequencer_unknown`, `sequencer_not_configured`, `invalid_sequencer_url`, `sequencer_unreachable`, `sequencer_bad_reply`, `response_too_big`, `block_unavailable`, `start_block_ahead_of_chain`, `chain_moved_while_reading` (try again), `not_scanned_yet`, `not_initialized`, `auction_not_found`, `too_many_auctions`, `invalid_house_data`, `invalid_engine_data`, `invalid_clock`, `invalid_account_id`, `invalid_transaction_id`, `invalid_amount`, `bad_request`, `invalid_fee_payer`, `fee_payer_unread`, `minimum_missing`, `preview_changed`, `fee_rose`, `account_not_in_wallet`, `wallet_unavailable`, `dry_run_failed` and `backend_error`.
 
+### Private accounts
+
+| Action | From a private account | What it does instead, and what is public |
+| --- | --- | --- |
+| Bid | Yes. `bidderId` is a private stablecoin holding, and it pays its own fee: `feePayerId` is the same account. | The auction, the amount, the minimum, the collateral bought, and the public accounts that get the collateral and the change. The bidder isn't named. |
+| Claim | The collateral can go to a private holding. The owner signs in public. | The loan and its owner are public from the start, so the owner stays named. So is the private account that receives, and the amount. What that account does later isn't public. Use a new one each time: two claims to the same account can be linked. |
+| Liquidate | Not in this module. The program allows it. | The payer and the account for the reward are public. |
+
+- **`changeToId` is required for a private bid**, and it, like `collateralToId`, must be a public account. How much each gets is worked out when the bid settles. A private account can only receive an amount that is known when the proof is made.
+- **A private bid isn't anonymous against somebody who knows your public accounts.** Neither is one that bids exactly the amount a public account put in just before.
+- **Time.** A private transaction is proven on this device by the wallet. That takes minutes. The call returns at once with a `proofId`, and `proofStatus` tells the rest. Until it is `sent`, nothing has left the device. If the host stops first, nothing is sent, or it was sent in the last moment; `accountNonces` tells which. During a proof everything that needs the wallet is `wallet_busy`. `sync`, `overview`, `deployment` and the balances of public accounts go on.
+- **The auction goes on meanwhile.** The price only falls, so the bid buys at least as much as its minimum. If somebody else bids first it buys what is left at no worse a rate, with change, or is refused as a whole: then the fee is gone and the stablecoins stay.
+- **The fee.** The wallet doesn't keep to a maximum for a private payer (`fee.enforced` is `false`). If the network's price rises during the proof, it holds more and proves again. `agreed.maximumFee` is compared before the proof starts, and not after. The part of the fee that isn't used comes back to the private account with its next transaction.
+- **Not twice.** A private account's transactions all spend its last state, so the network takes only one of two that are made from the same state. `accountNonces` counts the states this module has seen of a private account. The count is only good on this device. It is in `liquidation-private-nonces.json` in the module's data folder, with the ids of the private accounts it counted.
+- **What the sequencer learns.** It is never asked for the wallet's private accounts. It is asked for the programs' code at the first private transaction.
+- **The code of the programs** is read from the chain, and is run only if it has the image ID in its program's header. The header comes from the same node, so the image must also be the known one: from `LIQUIDATION_PROGRAM_IMAGES`, or for the testnet deployment from the official build (`ffi/src/pins.rs`). Without a known image, only the network is left to refuse a proof of other code.
+
+Errors of their own: `wallet_busy`, `proof_not_found`, `holding_must_be_public`, `change_holding_missing`, `private_payer_missing`, `private_payer_not_possible`, `private_sync_failed`, `private_account_unread`, `private_state_not_saved`, `invalid_private_account`, `holding_exists`, `nothing_moved`, `recipient_not_ready`, `program_header_unavailable`, `program_binary_mismatch`, `program_not_the_pinned_one` and `invalid_program_images`.
+
 ## Where the arithmetic comes from
 
 Fees, redemption price, collateral ratios, the discount, a bid's result and the opening price are the programs' own functions. Three things are private to the program binaries, so the module repeats them: the checks on the feed's price before it becomes an opening price, the order and conditions of the refusals, and the engine's last step that takes the collateral and clears the debt. `programs/integration_tests/tests/liquidation_ffi.rs` runs the module's plans on the real guests. It compares the amounts with the state afterwards, and submits the refused transactions to see them refused. The guests give those tests an exit code and not the reason, so a wrong reason for a right refusal would not show there.
@@ -114,6 +138,7 @@ Fees, redemption price, collateral ratios, the discount, a bid's result and the 
 RISC0_SKIP_BUILD=1 cargo test -p liquidation_ffi
 RISC0_DEV_MODE=1 cargo test -p integration_tests --test liquidation_ffi
 nix build -L .#liquidation-module-tests
+python3 -m unittest discover modules/liquidation/cli/tests
 LEZ_DIR=<LEZ checkout> e2e/run.sh liquidation-module
 ```
 

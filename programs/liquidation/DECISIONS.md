@@ -1,6 +1,6 @@
 # Decisions: liquidation, first version (RFP-014)
 
-One collateral auction, from the liquidation to the owner's claim. This is a first version. It is not audited and not for real funds. A [core module](../../modules/liquidation/README.md) and an [app](../../apps/liquidation/README.md) use it. Surplus and debt auctions, a command line tool and a bot are not built. "Tested" means through the real guests in dev mode, in `programs/integration_tests/tests/stablecoin_auction.rs` and `stablecoin_liquidation.rs`; anything else says so. To run them all, with the checks of the compute limit:
+One collateral auction, from the liquidation to the owner's claim. This is a first version. It is not audited and not for real funds. Surplus and debt auctions and a bot are not built ([plan](../../docs/liquidation/next-auctions-and-bot.md)). The [core module](../../modules/liquidation), its [command line tool](../../modules/liquidation/cli) and the [app](../../apps/liquidation) are. "Tested" means through the real guests in dev mode, in `programs/integration_tests/tests/stablecoin_auction.rs` and `stablecoin_liquidation.rs`; anything else says so. To run them all, with the checks of the compute limit:
 
 ```sh
 RISC0_DEV_MODE=1 cargo test -p integration_tests --test stablecoin_auction \
@@ -123,6 +123,10 @@ With real proofs (`RISC0_DEV_MODE=0`, r0vm 3.1.0, Mac mini M4 with 16 GB):
 - The bidder does not know the exact fill in advance. The minimum protects them.
 - A private bid takes 5 to 8 minutes to prove on that machine. A public bid can land first and take the rest of the lot; the private one may then fail.
 - The private bidder of the sequencer suite pays its fee privately too. The tests on a `V03State` do not cover that.
+
+**Which code a private transaction runs.** The wallet runs the programs on the user's device and proves that, so it needs their code. The core module reads it from the chain. Code that doesn't have the image ID of its program's header is refused, but the header comes from the same node, and a node that lies can make both fit. So the module also knows the images of this repository's testnet deployment, from the official build of section 9 and from LEZ for the clock, and refuses any other (`modules/liquidation/ffi/src/pins.rs`, tested with a node that serves another program and its header). An operator names the images of another deployment in `LIQUIDATION_PROGRAM_IMAGES`.
+- **Without a known image the module falls back to the header, and the network is the only check left:** it verifies a private transaction against the image it has itself, so a proof of other code is refused there. What the wallet showed before the proof could still be wrong, and time is lost.
+- A program that its administrator replaces is refused until the list has its new image. That is on purpose.
 
 ## 7. Loan accounts are public
 
