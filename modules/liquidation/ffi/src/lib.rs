@@ -13,6 +13,7 @@ mod ffi;
 mod found;
 pub mod ids;
 mod overview;
+pub mod pins;
 mod plan;
 mod preview;
 mod private;
@@ -32,7 +33,9 @@ pub use private::{
     move_tokens, prepare, preview_move, preview_prepare, Asset, MoveRequest, PrepareRequest,
     PrivateAccount, PrivateState, WithPrivate,
 };
-pub use reads::{holdings, nonces, program, read_holdings, receipt, HoldingsRequest};
+pub use reads::{
+    holdings, nonces, program, read_holdings, receipt, HoldingsRequest, ProgramRequest,
+};
 pub use scan::{advance, sync, Cursor, SyncRequest};
 use serde_json::Value;
 

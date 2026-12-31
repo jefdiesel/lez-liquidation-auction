@@ -16,6 +16,7 @@ use crate::{
     chain::{readable_accounts, Chain, Rpc, UNREACHABLE},
     deployment::read_house,
     ids::parse_id,
+    pins,
     private::{PrivateAccount, WithPrivate},
     LiquidationError, LiquidationResult,
 };
@@ -34,9 +35,25 @@ pub fn receipt(request: ReceiptRequest) -> LiquidationResult {
     sequencer_reads::read_receipt(&request, WALLET_CONFIG).map_err(code)
 }
 
-/// The code of a deployed program, for a private transaction to run on this device.
-pub fn program(request: PublicAccountRequest) -> LiquidationResult {
-    sequencer_reads::read_program(&request, WALLET_CONFIG).map_err(code)
+/// `images` is the host's own list, `address=image id` in hex, separated by commas.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgramRequest {
+    pub id: String,
+    pub sequencer: String,
+    #[serde(default)]
+    pub images: String,
+}
+
+/// The code of a deployed program, for a private transaction to run on this device. Where this
+/// deployment's image ID is known, from the host's list or [`crate::pins`], no other is taken.
+pub fn program(request: ProgramRequest) -> LiquidationResult {
+    let pinned = pins::image_of(&request.id, &request.images)?;
+    let account = PublicAccountRequest {
+        id: request.id,
+        sequencer: request.sequencer,
+    };
+    sequencer_reads::read_program(&account, pinned, WALLET_CONFIG).map_err(code)
 }
 
 /// `{nonces, block}`. The height is read after the nonces, so it is never below the state they

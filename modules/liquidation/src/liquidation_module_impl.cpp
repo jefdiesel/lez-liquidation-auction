@@ -29,6 +29,7 @@ namespace {
 using json = nlohmann::json;
 
 constexpr char PROGRAM_ID_ENV[] = "LIQUIDATION_PROGRAM_ID";
+constexpr char PROGRAM_IMAGES_ENV[] = "LIQUIDATION_PROGRAM_IMAGES";
 constexpr char START_BLOCK_ENV[] = "LIQUIDATION_START_BLOCK";
 // The most rows of a kind that the library lists besides the wallet's own.
 constexpr std::size_t LONG_LIST = 200;
@@ -723,12 +724,14 @@ LogosMap LiquidationModuleImpl::sendPlan(const LogosMap& plan, const std::string
 }
 
 // The code comes from the chain, and is only used if it makes the program its header names. The
-// header is taken on the node's word; the network checks a private transaction against its own.
+// header has to name the image this deployment is known by. For a program without a known one it is
+// taken on the node's word, and the network checks a private transaction against its own.
 std::vector<std::uint8_t> LiquidationModuleImpl::programCode(const std::string& program_id) {
     json input = settings(false);
     input["id"] = program_id;
     const auto known = programs_.find(program_id);
     if (known != programs_.end()) return known->second;
+    input["images"] = setting(PROGRAM_IMAGES_ENV);
     auto code = hexBytes(jsonString(callFfi(liquidation_program, input), "elf"));
     if (code.empty()) throw Failure("backend_error");
     return programs_[program_id] = std::move(code);

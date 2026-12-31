@@ -3,13 +3,13 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
 };
 
-use sequencer_reads::{NoncesRequest, PublicAccountRequest, ReceiptRequest};
+use sequencer_reads::{NoncesRequest, ReceiptRequest};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
 use crate::{
     BidRequest, ClaimRequest, DeploymentRequest, HoldingsRequest, LiquidateRequest,
-    LiquidationResult, MoveRequest, OverviewRequest, PrepareRequest, SyncRequest,
+    LiquidationResult, MoveRequest, OverviewRequest, PrepareRequest, ProgramRequest, SyncRequest,
 };
 
 /// `{"ok":true,"value":…}` or `{"ok":false,"error":"code"}`.
@@ -129,7 +129,7 @@ pub unsafe extern "C" fn liquidation_preview_move(request_json: *const c_char) -
 /// `request_json` must be null or point to a live NUL-terminated byte string.
 pub unsafe extern "C" fn liquidation_program(request_json: *const c_char) -> *mut c_char {
     // SAFETY: Forwarded from this function's caller contract.
-    unsafe { call::<PublicAccountRequest>(request_json, crate::program) }
+    unsafe { call::<ProgramRequest>(request_json, crate::program) }
 }
 
 #[unsafe(no_mangle)]

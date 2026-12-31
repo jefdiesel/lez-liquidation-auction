@@ -231,7 +231,14 @@ json privateRun(const char* held = "900000") {
 json error(const char* reason) { return {{"success", false}, {"error", reason}}; }
 
 // The bidder's account is a private one of the wallet's: the chain doesn't have it.
+// The image of the fixture's programs, as whoever runs the module would name it.
+const std::string IMAGE = "898242161ff9f50824e6f4d4a5a1081220edebd88c5e3a859f732219cd199b4e";
+const std::string IMAGES = std::string(fixture::PROGRAM) + "=" + IMAGE + ", " + fixture::TOKEN + "=" + IMAGE + ","
+    + CLOCK_PROGRAM + "=" + IMAGE;
+
 struct PrivateFixture : Fixture {
+    ScopedEnvironment images{"LIQUIDATION_PROGRAM_IMAGES", IMAGES.c_str()};
+
     PrivateFixture() {
         wallet().base58_ids[fixture::BIDDER] = fixture::BIDDER_HEX;
         wallet().base58_ids[fixture::REWARD] = fixture::REWARD_HEX;
@@ -806,6 +813,16 @@ LOGOS_TEST(what_a_private_account_cannot_do_is_refused_before_a_proof) {
     request["rewardToId"] = fixture::BIDDER;
     LOGOS_ASSERT_EQ(f.module.liquidate(request).at("error"), json("holding_must_be_public"));
     LOGOS_ASSERT(f.wallet().submissions.empty() && f.wallet().dry_runs.empty());
+
+    // The node serves a program and the header that fits it. It isn't the one that is known.
+    {
+        const auto other = std::string(fixture::PROGRAM) + "=" + std::string(64, '7');
+        ScopedEnvironment pinned{"LIQUIDATION_PROGRAM_IMAGES", other.c_str()};
+        LOGOS_ASSERT_EQ(f.module.placeBid(f.privateBid()).at("error"), json("program_not_the_pinned_one"));
+        ScopedEnvironment mistyped{"LIQUIDATION_PROGRAM_IMAGES", "nonsense"};
+        LOGOS_ASSERT_EQ(f.module.placeBid(f.privateBid()).at("error"), json("invalid_program_images"));
+        LOGOS_ASSERT(f.wallet().submissions.empty() && f.wallet().dry_runs.empty());
+    }
 
     // The wallet's own words for a private payer: no reason, or no money.
     f.wallet().dry_run_reply = error("x: wallet FFI error 26").dump();

@@ -300,7 +300,8 @@ function explain(code, reason) {
         return qsTr("The app couldn't write down where your private account stands, and without that it couldn't tell later whether something went through. Check that the disk isn't full.")
     case "program_header_unavailable":
     case "program_binary_mismatch":
-        return qsTr("The program's code couldn't be read from the network, or isn't what the network says it is. The app doesn't run it.")
+    case "program_not_the_pinned_one":
+        return qsTr("The program's code couldn't be read from the network, or isn't the code this app knows it by. The app doesn't run it.")
     case "holding_exists": return qsTr("This account already holds a token. An account can hold only one.")
     case "nothing_moved": return qsTr("Enter how much to move.")
     case "recipient_not_ready": return qsTr("The account can't hold this token yet.")
