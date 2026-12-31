@@ -15,6 +15,8 @@ use crate::{LiquidationError, LiquidationResult};
 
 pub const UNREACHABLE: LiquidationError = LiquidationError("sequencer_unreachable");
 pub const TOO_BIG: LiquidationError = LiquidationError("response_too_big");
+/// The connection was there, but the answer didn't arrive in time.
+pub const TOO_SLOW: LiquidationError = LiquidationError("sequencer_too_slow");
 const BAD_REPLY: LiquidationError = LiquidationError("sequencer_bad_reply");
 
 /// jsonrpsee's code for a response over its size limit.
@@ -29,8 +31,8 @@ pub const ACCOUNTS_PER_ROUND: usize = ACCOUNTS_PER_REQUEST * REQUESTS_AT_ONCE;
 /// Reads of a chain. Tests run the module against an in-process chain through it.
 pub trait Chain {
     fn last_block(&self) -> LiquidationResult<u64>;
-    /// The Borsh bytes of the blocks `first..=last`, in order. [`TOO_BIG`] when a smaller range
-    /// may work.
+    /// The Borsh bytes of the blocks `first..=last`, in order. [`TOO_BIG`] or [`TOO_SLOW`] when a
+    /// smaller range may work.
     fn blocks(&self, first: u64, last: u64) -> LiquidationResult<Vec<Vec<u8>>>;
     /// The accounts of `ids`, in order; the default account for one that doesn't exist.
     fn accounts(&self, ids: &[AccountId]) -> LiquidationResult<Vec<Account>>;
@@ -114,16 +116,31 @@ impl Rpc {
     }
 
     fn post(&self, body: &Value) -> LiquidationResult<String> {
+        self.exchange(body).map_err(|error| match error {
+            // Only a range of blocks can be asked for in smaller parts.
+            TOO_SLOW => UNREACHABLE,
+            other => other,
+        })
+    }
+
+    fn exchange(&self, body: &Value) -> LiquidationResult<String> {
+        let failure = |error: reqwest::Error| {
+            if error.is_timeout() && !error.is_connect() {
+                TOO_SLOW
+            } else {
+                UNREACHABLE
+            }
+        };
         let response = self
             .client
             .post(self.endpoint.clone())
             .json(body)
             .send()
-            .map_err(|_| UNREACHABLE)?;
+            .map_err(failure)?;
         if !response.status().is_success() {
             return Err(UNREACHABLE);
         }
-        response.text().map_err(|_| UNREACHABLE)
+        response.text().map_err(failure)
     }
 
     fn batch(&self, ids: &[AccountId]) -> LiquidationResult<Vec<Account>> {
@@ -189,7 +206,10 @@ impl Chain for Rpc {
     }
 
     fn blocks(&self, first: u64, last: u64) -> LiquidationResult<Vec<Vec<u8>>> {
-        let reply = self.call("getBlockRange", json!([first, last]))?;
+        let body =
+            json!({"jsonrpc": "2.0", "id": 0, "method": "getBlockRange", "params": [first, last]});
+        let text = self.exchange(&body)?;
+        let reply = result(serde_json::from_str(&text).map_err(|_| BAD_REPLY)?)?;
         let blocks: Vec<&str> = serde_json::from_str(reply.get()).map_err(|_| BAD_REPLY)?;
         blocks
             .into_iter()

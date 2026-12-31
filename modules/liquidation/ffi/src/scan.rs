@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
-    chain::{Chain, Rpc, TOO_BIG},
+    chain::{Chain, Rpc, TOO_BIG, TOO_SLOW, UNREACHABLE},
     deployment::read_house,
     found::{check, Kind, Unchecked},
     ids::{hex_id, parse_id},
@@ -28,6 +28,7 @@ use crate::{
 };
 
 const BROKEN_BLOCK: LiquidationError = LiquidationError("block_unavailable");
+const FIRST_RANGE: u64 = 16;
 const MAXIMUM_RANGE: u64 = 512;
 /// The newest anchors are all kept, older ones ever further apart, and the first one always.
 const NEWEST_ANCHORS: usize = 16;
@@ -70,6 +71,9 @@ pub struct Cursor {
     /// How large each listed debt or auction is, in bits.
     #[serde(default)]
     pub(crate) sizes: BTreeMap<String, u32>,
+    /// How many blocks to ask for next, found out by asking; 0 for the first time.
+    #[serde(default)]
+    pace: u64,
 }
 
 impl Cursor {
@@ -258,10 +262,15 @@ pub fn advance(
             _ => return Ok(head),
         }
     }
-    let mut range = 16;
+    if cursor.pace == 0 {
+        cursor.pace = FIRST_RANGE;
+    }
     while cursor.next_block <= head && cursor.waiting() < MAXIMUM_WAITING {
         let first = cursor.next_block;
-        let last = first.saturating_add(range).saturating_sub(1).min(head);
+        let last = first
+            .saturating_add(cursor.pace)
+            .saturating_sub(1)
+            .min(head);
         match chain.blocks(first, last) {
             Ok(blocks) => {
                 let expected = last.saturating_sub(first).saturating_add(1);
@@ -269,7 +278,7 @@ pub fn advance(
                     return Err(BROKEN_BLOCK);
                 }
                 match cursor.read(first, &blocks, &programs) {
-                    Outcome::Read => range = range.saturating_mul(2).min(MAXIMUM_RANGE),
+                    Outcome::Read => cursor.pace = cursor.pace.saturating_mul(2).min(MAXIMUM_RANGE),
                     Outcome::ChainChanged if cursor.anchors.is_empty() => return Err(BROKEN_BLOCK),
                     Outcome::ChainChanged => {
                         // Its blocks don't follow each other, or this node has yet others.
@@ -281,9 +290,16 @@ pub fn advance(
                 }
             }
             Err(TOO_BIG) if last > first => {
-                range = last.saturating_sub(first).saturating_add(1) / 2;
+                cursor.pace = last.saturating_sub(first).saturating_add(1) / 2;
                 continue;
             }
+            // A slow connection, or blocks with whole programs in them. Straight to one block: each
+            // try takes as long as the last.
+            Err(TOO_SLOW) if last > first => {
+                cursor.pace = 1;
+                continue;
+            }
+            Err(TOO_SLOW) => return Err(UNREACHABLE),
             // One block that can't be read is a hole, never skipped.
             Err(TOO_BIG) => return Err(BROKEN_BLOCK),
             Err(error) => return Err(error),
@@ -372,6 +388,8 @@ mod tests {
         head: Cell<u64>,
         largest: u64,
         unreadable: Option<u64>,
+        /// More blocks than this take too long.
+        quick: u64,
         requests: RefCell<Vec<(u64, u64)>>,
     }
 
@@ -384,6 +402,7 @@ mod tests {
                 head: Cell::new(head),
                 largest: u64::MAX,
                 unreadable: None,
+                quick: u64::MAX,
                 requests: RefCell::default(),
             }
         }
@@ -415,6 +434,9 @@ mod tests {
 
         fn blocks(&self, first: u64, last: u64) -> LiquidationResult<Vec<Vec<u8>>> {
             self.requests.borrow_mut().push((first, last));
+            if last - first + 1 > self.quick {
+                return Err(TOO_SLOW);
+            }
             if last - first + 1 > self.largest
                 || self
                     .unreadable
@@ -459,6 +481,27 @@ mod tests {
 
     fn all(chain: &Blocks, cursor: &mut Cursor) -> LiquidationResult<u64> {
         advance(chain, cursor, || true)
+    }
+
+    #[test]
+    fn a_slow_connection_is_asked_for_fewer_blocks() {
+        let mut chain = Blocks::new(40);
+        chain.quick = 3;
+        let mut cursor = cursor();
+        // One range a call, as when the time is up: it still gets on.
+        for _ in 0..20 {
+            advance(&chain, &mut cursor, || false).expect("the blocks can be read");
+        }
+        assert_eq!(cursor.scanned_to(), 30);
+        let first = [(1, 16), (1, 1), (2, 3), (4, 7), (4, 4), (5, 6)];
+        assert_eq!(chain.requests.borrow()[..6], first);
+        all(&chain, &mut cursor).expect("the blocks can be read");
+        assert_eq!(cursor.scanned_to(), 40);
+
+        chain.quick = 0;
+        chain.head.set(41);
+        assert_eq!(all(&chain, &mut cursor), Err(UNREACHABLE));
+        assert_eq!(cursor.scanned_to(), 40);
     }
 
     #[test]
