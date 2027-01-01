@@ -178,12 +178,12 @@ pub fn handle_message(input: &ReceiveInput) -> Response {
             },
         ),
         Message::Claim { auction, to } => claim::claim(input, auction, to),
-        Message::Settle => ledger::begin(input, ledger_state(input), LedgerStep::Settle),
+        Message::Settle => ledger::begin(ledger_state(input), LedgerStep::Settle),
         Message::StartSurplusAuction => {
-            ledger::begin(input, ledger_state(input), LedgerStep::StartSurplusAuction)
+            ledger::begin(ledger_state(input), LedgerStep::StartSurplusAuction)
         }
         Message::StartDebtAuction => {
-            ledger::begin(input, ledger_state(input), LedgerStep::StartDebtAuction)
+            ledger::begin(ledger_state(input), LedgerStep::StartDebtAuction)
         }
         Message::Close => match state {
             Some(LiquidationState::SurplusAuction(auction)) => {
@@ -232,12 +232,18 @@ fn handle_internal(input: &ReceiveInput) -> Response {
         Internal::InitializeLedger(terms) => ledger::initialize_ledger(input, terms),
         Internal::OpenSurplusAuction(auction) => surplus_auction::open(input, auction),
         Internal::OpenDebtAuction(auction) => debt_auction::open(input, auction),
-        Internal::ReportShortfall { .. }
-        | Internal::CancelBadDebt { .. }
-        | Internal::ReleaseSurplus { .. }
-        | Internal::SurplusAuctionEnded { .. }
-        | Internal::DebtAuctionEnded { .. } => {
-            revert!(INVALID_INPUT, "the ledger is not built yet")
+        Internal::ReportShortfall {
+            position,
+            nonce,
+            shortfall,
+        } => ledger::report_shortfall(input, ledger_state(input), position, nonce, shortfall),
+        Internal::CancelBadDebt { amount } => ledger::cancel_bad_debt(input, amount),
+        Internal::ReleaseSurplus { to, amount } => ledger::release_surplus(input, to, amount),
+        Internal::SurplusAuctionEnded { id } => {
+            ledger::surplus_auction_ended(input, ledger_state(input), id)
+        }
+        Internal::DebtAuctionEnded { id, debt_returned } => {
+            ledger::debt_auction_ended(input, ledger_state(input), id, debt_returned)
         }
     }
 }

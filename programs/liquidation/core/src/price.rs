@@ -69,6 +69,12 @@ impl PriceSchedule {
             .is_some_and(|age| self.price_at(age) == self.limit)
     }
 
+    /// What `amount` is worth at the limit; `None` above `u128::MAX`.
+    #[must_use]
+    pub fn at_limit(&self, amount: u128) -> Option<u128> {
+        scaled(amount, self.limit)
+    }
+
     /// `price`, or the limit when it is past it. `None` is a price above every `u128`.
     fn within_limit(&self, price: Option<u128>) -> u128 {
         if self.step_ratio < ONE {

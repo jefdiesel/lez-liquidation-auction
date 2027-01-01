@@ -231,6 +231,7 @@ pub fn liquidate_actors_but_feed(
         token(world, surplus_id(world)),
         token(world, vault_id(world, position)),
         Actor::new(auction, program),
+        ledger(program),
         token(world, keeper_id()),
     ]
 }

@@ -82,6 +82,10 @@ name = "stablecoin_liquidation"
 path = "tests/stablecoin_liquidation.rs"
 
 [[test]]
+name = "system_auctions"
+path = "tests/system_auctions.rs"
+
+[[test]]
 name = "liquidation_ffi"
 path = "tests/liquidation_ffi.rs"
 

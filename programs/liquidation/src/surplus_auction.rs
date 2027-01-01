@@ -11,7 +11,6 @@ use program_revert::{revert, INVALID_INPUT};
 
 /// At the ledger, which has checked that there is no bad debt and enough surplus: add to `response`
 /// what starts the auction `id`.
-#[expect(dead_code, reason = "the ledger calls it once it is built")]
 pub(crate) fn start(
     _input: &ReceiveInput,
     _response: Response,

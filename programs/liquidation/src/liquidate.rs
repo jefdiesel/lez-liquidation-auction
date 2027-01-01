@@ -17,7 +17,10 @@ use program_revert::{require, revert, UnwrapOrRevert as _, INVALID_INPUT};
 use stablecoin_core::LiquidationReply;
 use twap_oracle_core::{OraclePrice, PriceReply, ReadPrice};
 
-use crate::{house_actor, own_actor, program_id, save_auction, save_opening};
+use crate::{
+    bid::shortfall_report, house_actor, ledger_actor, own_actor, program_id, save_auction,
+    save_opening,
+};
 
 /// At the house, from anyone.
 ///
@@ -190,7 +193,11 @@ pub(crate) fn on_price(input: &ReceiveInput, opening: &Opening) -> Response {
     if auction.remaining_collateral() == 0 {
         auction.shortfall = auction.remaining_debt();
     }
-    let opened = save_auction(auction);
+    let report = shortfall_report(&auction);
+    let mut opened = save_auction(auction);
+    if let Some(report) = report {
+        opened = opened.send_sync(ledger_actor(input), &report);
+    }
     if reward == 0 {
         return opened;
     }

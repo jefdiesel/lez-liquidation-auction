@@ -150,6 +150,8 @@ fn bid_actors(world: &World, auction: AccountId) -> Vec<Actor> {
         clock_actor(),
         token(world, definition_id(world)),
         token(world, auction),
+        // Reached only by a bid that ends the auction with a shortfall.
+        ledger(liquidation_id()),
     ]
 }
 

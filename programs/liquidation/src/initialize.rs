@@ -117,6 +117,7 @@ const NO_AUCTIONS: AuctionTerms = AuctionTerms {
 /// - `"the surplus must leave room for the threshold and a lot"`: their sum would not fit.
 /// - `"the surplus price must fall to a floor above zero"`.
 /// - `"the debt auction's offer must rise to a cap"`.
+/// - `"the tokens for a whole debt auction must fit"`.
 fn assert_usable(house: &House, terms: &AuctionTerms) {
     let token = terms.protocol_token_definition_id;
     require!(
@@ -148,6 +149,11 @@ fn assert_usable(house: &House, terms: &AuctionTerms) {
         INVALID_INPUT,
         terms.debt_price.is_rising(),
         "the debt auction's offer must rise to a cap"
+    );
+    require!(
+        INVALID_INPUT,
+        terms.debt_price.at_limit(terms.debt_lot).is_some(),
+        "the tokens for a whole debt auction must fit"
     );
 }
 
@@ -320,17 +326,34 @@ mod tests {
     }
 
     #[test]
-    fn the_ledger_starts_empty() {
+    #[should_panic(expected = "the tokens for a whole debt auction must fit")]
+    fn a_debt_lot_worth_too_many_tokens_panics() {
+        let _ = initialize_with(
+            house(),
+            Some(AuctionTerms {
+                debt_lot: u128::MAX / 8 + 1,
+                ..auction_terms()
+            }),
+        );
+    }
+
+    /// With a protocol token it first asks who may mint: see the ledger's own tests.
+    #[test]
+    fn without_a_protocol_token_the_ledger_starts_at_once() {
+        let terms = SystemTerms {
+            auctions: None,
+            ..system_terms()
+        };
         let response = run(
             ledger_actor(),
             Some(own(LIQUIDATION)),
             true,
             None,
-            &Internal::InitializeLedger(system_terms()),
+            &Internal::InitializeLedger(terms.clone()),
         );
         assert_eq!(
             response,
-            Response::set_state(LiquidationState::Ledger(ledger()).encode())
+            Response::set_state(LiquidationState::Ledger(Ledger { terms, ..ledger() }).encode())
         );
     }
 
@@ -424,6 +447,7 @@ mod tests {
     }
 
     use liquidation_core::{
-        auction::ONE, compute_house_pda_seed, compute_ledger_pda_seed, AuctionTerms, SystemTerms,
+        auction::ONE, compute_house_pda_seed, compute_ledger_pda_seed, AuctionTerms, Ledger,
+        SystemTerms,
     };
 }

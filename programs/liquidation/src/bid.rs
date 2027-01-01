@@ -26,7 +26,7 @@ use liquidation_core::{
 };
 use program_revert::{require, revert, UnwrapOrRevert as _, INVALID_INPUT};
 
-use crate::{auction_state, own_actor, program_id, save_auction};
+use crate::{auction_state, ledger_actor, own_actor, program_id, save_auction};
 
 /// The previous block's timestamp in milliseconds, unrounded.
 const GRANULARITY: u64 = 1;
@@ -158,6 +158,7 @@ pub(crate) fn on_clock(input: &ReceiveInput, mut auction: Auction) -> Response {
         .checked_sub(fill.paid)
         .expect("a bid pays at most its offer");
 
+    let report = shortfall_report(&auction);
     let token = auction.token_program_id;
     let lot_seed = compute_auction_pda_seed(auction.position, auction.nonce);
     let id = input.receiver.account_id;
@@ -191,7 +192,20 @@ pub(crate) fn on_clock(input: &ReceiveInput, mut auction: Auction) -> Response {
             .with_pda_seeds([lot_seed]),
         );
     }
-    response
+    match report {
+        Some(report) => response.send_sync(ledger_actor(input), &report),
+        None => response,
+    }
+}
+
+/// What an auction that has just ended tells the ledger, if it leaves debt uncovered. An ended
+/// auction takes no more bids, so this is sent once.
+pub(crate) fn shortfall_report(auction: &Auction) -> Option<Internal> {
+    (auction.shortfall > 0).then_some(Internal::ReportShortfall {
+        position: auction.position,
+        nonce: auction.nonce,
+        shortfall: auction.shortfall,
+    })
 }
 
 const fn reason(refusal: BidRefusal) -> &'static str {
@@ -358,7 +372,19 @@ mod tests {
         // 950 × 0.98 / 1.25 = 744.8
         assert_eq!(
             response.sync_messages,
-            vec![burn(745), change(255), collateral(950)]
+            vec![
+                burn(745),
+                change(255),
+                collateral(950),
+                SyncMessage::new(
+                    ledger_actor(),
+                    &Internal::ReportShortfall {
+                        position: OWNER,
+                        nonce: NONCE,
+                        shortfall: 1_255,
+                    }
+                )
+            ]
         );
         let after = saved_auction(&response);
         assert_eq!(after.remaining_collateral(), 0);
