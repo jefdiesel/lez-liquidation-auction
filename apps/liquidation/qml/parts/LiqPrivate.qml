@@ -43,7 +43,8 @@ LiqCard {
     ]
     readonly property var move: moves[Math.max(0, moveBox.currentIndex)]
     readonly property string outside: move.asset === "native" ? payer : openAccount.accountId
-    readonly property string available: move.into ? (move.asset === "native" ? "" : openAccount.balance)
+    // Not for network tokens: the fee has to come out of them too.
+    readonly property string available: move.asset === "native" ? "" : move.into ? openAccount.balance
         : account ? T.clean(account[move.asset]) : ""
     readonly property string held: previewer.fee ? T.clean(previewer.fee.held) : ""
 
@@ -174,7 +175,10 @@ LiqCard {
             maximum: root.available
             maximumText: qsTr("All of it")
             hint: root.move.asset === "native" && root.move.into && root.held !== ""
-                ? T.breakable(qsTr("A transaction like this holds %1 for the fee. A private bid needs about as much. Put in a few times that.").arg(T.amount(root.held))) : ""
+                ? T.breakable(qsTr("A transaction like this holds %1 for the fee. A private bid needs about as much. Put in a few times that.").arg(T.amount(root.held)))
+                : root.move.asset === "native" && !root.move.into
+                ? qsTr("The private account pays the fee for this itself, so a part has to stay in it.") + (root.held === "" ? ""
+                    : " " + T.breakable(qsTr("The network holds %1 for it.").arg(T.amount(root.held)))) : ""
         }
         LogosText {
             objectName: "liqPrivateMovePublic"

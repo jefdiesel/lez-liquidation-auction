@@ -502,6 +502,7 @@ Item {
                 shown("liqPrivateAmount").text = "20"
                 tryVerify(function() { return shown("liqPrivateSendButton").enabled })
                 compare(shown("liqPrivateMovePublic").text.indexOf("Putting") === 0, i < 2)
+                compare(shown("liqPrivateAmountMax") !== null, i % 2 === 0)
                 press("liqPrivateSendButton")
                 compare(fake.started.action, "move")
                 compare([fake.started.asset, fake.started.fromId, fake.started.toId].join(), moves[i].join())
