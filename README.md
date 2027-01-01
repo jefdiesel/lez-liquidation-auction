@@ -18,11 +18,11 @@ What was added:
 - `programs/integration_tests/tests`: `stablecoin_auction.rs`, `stablecoin_liquidation.rs` and `private_borrow.rs`.
 - `e2e/suites/liquidation.sh` and `liquidation-private.sh`: a whole auction through `spel` on a local sequencer.
 - `scripts/configure-liquidation.sh`: checks both programs before they are tied together for good.
-- `modules/liquidation`: a Logos core module that finds the risky loans and the auctions, previews a liquidation, a bid and a claim, and sends them through the wallet. [Its README](modules/liquidation/README.md) says how it finds them and what it can't see.
-- `apps/liquidation`: a Basecamp app on top of it to find loans, liquidate, bid and claim. [Its README](apps/liquidation/README.md) says what it promises, and [app-screens.md](docs/liquidation/app-screens.md) has the plan behind it.
+- `modules/liquidation`: a Logos core module that finds the risky loans and the auctions, previews a liquidation, a bid, a claim and the steps of the surplus and debt auctions, and sends them through the wallet. It comes with a [command line tool](modules/liquidation/cli/README.md) and a [liquidator bot](modules/liquidation/bot/README.md). [Its README](modules/liquidation/README.md) says how it finds them and what it can't see.
+- `apps/liquidation`: a Basecamp app on top of it to find loans, liquidate, bid and claim, and for the surplus and debt auctions. [Its README](apps/liquidation/README.md) says what it promises, and [app-screens.md](docs/liquidation/app-screens.md) has the plan behind it.
 - `apps/stablecoin` and `modules/stablecoin`: the [stablecoin app](https://github.com/jefdiesel/lez-stablecoin-app) for RFP-033, which has its own repository.
 
-Not built: surplus and debt auctions, a command line tool and a bot. The program takes bids from private accounts, but the app can't send them. The packages are unsigned.
+The surplus and debt auctions are newer than the deployment on the testnet, which doesn't have them. The packages are unsigned.
 
 AI agents wrote most of the added code, and separate AI agents reviewed it: the programs, and the app up to `fe362ab`. The last code commit, `06b42de`, fixes what that review found. It has been tested, not separately reviewed. These reviews are not an audit.
 
