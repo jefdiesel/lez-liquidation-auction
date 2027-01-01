@@ -36,7 +36,7 @@ constexpr std::size_t LONG_LIST = 200;
 constexpr char SEQUENCER_ENV[] = "LIQUIDATION_SEQUENCER_RPC_URL";
 
 // Proving takes minutes, and on a slow device much longer.
-constexpr int PROOF_TIMEOUT_MILLISECONDS = 3600000;
+constexpr int PROOF_TIMEOUT_MILLISECONDS = 14400000;
 // A wallet that was closed for long has many blocks to read.
 constexpr int SYNC_TIMEOUT_MILLISECONDS = 1200000;
 // A first run loads the programs.
@@ -188,6 +188,14 @@ std::string submissionError(const json& reply) {
     case 18: case 19: case 20: case 22: case 25: return "wallet_submission_failed";
     default: return "submission_unknown";
     }
+}
+
+// What went wrong with a call goes along under a name of its own: it proves nothing about whether
+// the wallet sent the transaction.
+json walletReply(const logos::CallError& call_error, const std::string& reply) {
+    if (!call_error.ok()) return {{"callError", call_error.code + ": " + call_error.message}};
+    const json document = json::parse(reply, nullptr, false);
+    return document.is_object() ? document : json::object();
 }
 
 json callFfi(char* (*operation)(const char*), const json& request) {
@@ -446,8 +454,15 @@ LogosMap LiquidationModuleImpl::privateHoldings() {
     return guarded([&]() -> LogosMap {
         requireWallet();
         const auto ids = walletAccounts(false);
-        if (!ids.empty()) syncPrivate();
         json input = settings(true);
+        if (!ids.empty()) {
+            syncPrivate();
+        } else {
+            // No accounts, or no wallet: only an open one has an address to ask.
+            logos::CallError call_error;
+            if (modules().lez_core.get_sequencer_addr(&call_error).empty() || !call_error.ok())
+                throw Failure("wallet_unavailable");
+        }
         input["ids"] = ids;
         input["privateAccounts"] = json::array();
         for (const auto& id : ids)
@@ -458,12 +473,14 @@ LogosMap LiquidationModuleImpl::privateHoldings() {
                 if (row.at("id") == id) return row.at("balance");
             return json();
         };
+        const auto& others = held.at("others");
         json rows = json::array();
         for (const auto& row : held.at("native"))
             rows.push_back({{"id", row.at("id")},
                             {"native", row.at("balance")},
                             {"stablecoins", balance("stablecoins", row.at("id"))},
-                            {"collateral", balance("collateral", row.at("id"))}});
+                            {"collateral", balance("collateral", row.at("id"))},
+                            {"otherToken", std::find(others.begin(), others.end(), row.at("id")) != others.end()}});
         if (rows.size() != ids.size()) throw Failure("private_account_unread");
         return publicOk({{"accounts", std::move(rows)}, {"block", held.at("block")}});
     });
@@ -722,16 +739,14 @@ LogosMap LiquidationModuleImpl::sendPlan(const LogosMap& plan, const std::string
         plan.at("message").get<std::vector<std::uint8_t>>(), payer,
         plan.at("actorProgramIds").get<std::vector<std::string>>(), fee, dry_run, &call_error,
         SEND_TIMEOUT_MILLISECONDS);
-    if (!call_error.ok()) return json::object();
-    const json document = json::parse(reply, nullptr, false);
-    return document.is_object() ? document : json::object();
+    return walletReply(call_error, reply);
 }
 
 // The code comes from the chain, and is only used if it makes the program its header names. The
 // header has to name the image this deployment is known by. For a program without a known one it is
 // taken on the node's word, and the network checks a private transaction against its own.
 std::vector<std::uint8_t> LiquidationModuleImpl::programCode(const std::string& program_id) {
-    json input = settings(false);
+    json input = settings(true);
     input["id"] = program_id;
     const auto known = programs_.find(program_id);
     if (known != programs_.end()) return known->second;
@@ -791,9 +806,10 @@ LogosMap LiquidationModuleImpl::sendPrivately(const LogosMap& plan, const std::s
         const auto reply = wallet.send_generic_private_transaction_with_accounts(
             described, root, message, root_code, disclosed(root_program), codes, kinds, programs, fee.dump(), true,
             &call_error, DRY_RUN_TIMEOUT_MILLISECONDS);
-        const json document = json::parse(reply, nullptr, false);
-        return call_error.ok() && document.is_object() ? document : json::object();
+        return walletReply(call_error, reply);
     }
+    // Reading the programs lets other calls in, and one of those can have started a proof.
+    requireWallet();
     // While it proves the wallet can't say what this is in hex, and the reads need it.
     normalizeAccountId(setting(PROGRAM_ID_ENV));
     auto proof = std::make_shared<Proof>();
@@ -825,6 +841,9 @@ void LiquidationModuleImpl::addDryRun(LogosMap& preview, const LogosMap& plan, c
     preview["fee"] = nullptr;
     auto reason = jsonString(report, "revert_reason");
     const bool finished = reply.value("is_dry_run", false) && report.is_object();
+    // An administrator may have replaced a program: the next run reads them again.
+    if (!finished && !reply.contains("callError") && submissionError(reply) == "submission_unknown")
+        programs_.clear();
     if (private_payer && !finished) {
         // Paid for privately, a refusal is an error of the wallet's, without the program's words.
         const auto error = submissionError(reply);
@@ -836,7 +855,9 @@ void LiquidationModuleImpl::addDryRun(LogosMap& preview, const LogosMap& plan, c
             preview["feeError"] = "";
             return;
         }
-        if (error == "fee_payer_short") {
+        // LEZ 0.4.1 has one number for every way that a private run can fail. With nothing to pay
+        // from, it is that.
+        if (error == "fee_payer_short" || hasNothing(payer)) {
             if (preview.at("accepted").get<bool>()) preview["refusals"] = payerShort();
             preview["accepted"] = false;
             preview["feeError"] = "";
@@ -847,7 +868,9 @@ void LiquidationModuleImpl::addDryRun(LogosMap& preview, const LogosMap& plan, c
     // payer's balance, a key or the network.
     if (!finished || (!reply.value("success", false) && reason.empty())) {
         preview["feeError"] = "dry_run_failed";
-        preview["feeErrorMessage"] = jsonString(reply, "error");
+        // Its words, or else all of the answer: with neither nobody could look for the cause.
+        const auto words = jsonString(reply, reply.contains("callError") ? "callError" : "error");
+        preview["feeErrorMessage"] = words.empty() ? reply.dump().substr(0, 400) : words;
         return;
     }
     preview["feeError"] = "";
@@ -903,20 +926,29 @@ bool LiquidationModuleImpl::payerIsShort(const std::string& payer, const std::st
     return isLess(balance, held);
 }
 
+bool LiquidationModuleImpl::hasNothing(const std::string& private_id) {
+    logos::CallError call_error;
+    return modules().lez_core.get_balance(private_id, false, &call_error) == "0" && call_error.ok();
+}
+
 std::string LiquidationModuleImpl::normalizeAccountId(const std::string& id) {
     std::string text = id;
     std::transform(text.begin(), text.end(), text.begin(), [](unsigned char character) {
         return static_cast<char>(std::tolower(character));
     });
     if (!isHex64(text) && !id.empty()) {
-        const std::lock_guard<std::mutex> lock(knownMutex_);
-        auto& known = knownIds_[id];
-        if (known.empty()) {
-            requireWallet();
-            known = modules().lez_core.account_id_from_base58(id);
+        {
+            const std::lock_guard<std::mutex> lock(knownMutex_);
+            const auto known = knownIds_.find(id);
+            text = known == knownIds_.end() ? std::string() : known->second;
         }
-        text = known;
-        if (known.empty()) knownIds_.erase(id);
+        if (text.empty()) {
+            // Without the lock: another request can come in on this thread while the wallet answers.
+            requireWallet();
+            text = modules().lez_core.account_id_from_base58(id);
+            const std::lock_guard<std::mutex> lock(knownMutex_);
+            if (!text.empty()) knownIds_[id] = text;
+        }
     }
     return isHex64(text) && text.find_first_not_of('0') != std::string::npos ? text : std::string();
 }
@@ -936,16 +968,25 @@ std::vector<std::string> LiquidationModuleImpl::walletAccounts(bool are_public) 
     return ids;
 }
 
+// The sequencer is never asked about one of these, so none may be missing. The wallet's list is
+// also empty while it isn't open. So whatever was private once stays so, also after a restart.
 std::set<std::string> LiquidationModuleImpl::privateIds() {
+    std::vector<std::string> held;
     try {
-        requireWallet();
-    } catch (const Failure&) {
-        const std::lock_guard<std::mutex> lock(knownMutex_);
-        return knownPrivate_;
+        held = walletAccounts(false);
+    } catch (const Failure& failure) {
+        if (std::string(failure.what()) != "wallet_busy") throw;
     }
-    const auto held = walletAccounts(false);
+    json noted;
+    {
+        const std::lock_guard<std::mutex> lock(noncesMutex_);
+        noted = json::parse(readFile(dataFile(NONCES_FILE)), nullptr, false);
+    }
     const std::lock_guard<std::mutex> lock(knownMutex_);
-    return knownPrivate_ = {held.begin(), held.end()};
+    knownPrivate_.insert(held.begin(), held.end());
+    if (noted.is_object())
+        for (const auto& [id, count] : noted.items()) knownPrivate_.insert(id);
+    return knownPrivate_;
 }
 
 bool LiquidationModuleImpl::walletHolds(const std::vector<std::string>& account_ids) {

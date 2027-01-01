@@ -106,6 +106,7 @@ private:
     void syncPrivate();
     LogosMap preview(Operation operation, Kind kind, const LogosMap& request);
     LogosMap submit(Operation operation, Kind kind, const LogosMap& request);
+    bool hasNothing(const std::string& private_id);
     LogosMap sendPlan(const LogosMap& plan, const std::string& payer, bool dry_run,
                       const std::string& maximum_fee, const std::set<std::string>& owned);
     // Runs or proves the programs on this device. Without `dry_run` the answer comes in `proof_`.

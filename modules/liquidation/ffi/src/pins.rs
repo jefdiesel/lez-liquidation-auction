@@ -4,6 +4,7 @@
 //! can serve code of its own with a header to match. The image IDs here come from the builds, so
 //! they don't depend on any node.
 
+use clock_core::clock_actor;
 use sequencer_reads::image_id;
 
 use crate::{ids::parse_id, LiquidationError, LiquidationResult};
@@ -66,9 +67,50 @@ pub fn image_of(program: &str, images: &str) -> LiquidationResult<Option<Image>>
         .transpose()
 }
 
+/// [`image_of`], in the deployment of `liquidation`. Where that is a known one, all of its programs
+/// are. Which programs those are comes from the node too, so it could name another one that is
+/// really deployed.
+///
+/// # Errors
+/// `program_not_known` for one that isn't, but for the network's clock.
+pub fn image_in(
+    liquidation: &str,
+    program: &str,
+    images: &str,
+) -> LiquidationResult<Option<Image>> {
+    let image = image_of(program, images)?;
+    if image.is_none()
+        && image_of(liquidation, "")?.is_some()
+        && parse_id(program)? != clock_actor().program_account_id
+    {
+        return Err(LiquidationError("program_not_known"));
+    }
+    Ok(image)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_known_deployment_has_only_known_programs() {
+        let clock = hex(clock_actor().program_account_id.value());
+        let (other, own) = ("22".repeat(32), "11".repeat(32));
+        let known = KNOWN[3].0;
+        assert_eq!(
+            image_in(known, &other, ""),
+            Err(LiquidationError("program_not_known"))
+        );
+        assert_eq!(image_in(known, &clock, ""), Ok(None));
+        assert!(image_in(known, KNOWN[0].0, "").unwrap().is_some());
+        let list = format!("{other}={own}");
+        assert_eq!(image_in(known, &other, &list).unwrap(), image_id(&own));
+        assert_eq!(image_in(&own, &other, ""), Ok(None));
+    }
+
+    fn hex(bytes: &[u8; 32]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
 
     #[test]
     fn known_programs_have_one_image_and_the_hosts_list_goes_first() {

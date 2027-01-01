@@ -1008,6 +1008,7 @@ fn one_account_that_cannot_be_read_is_named_and_hides_no_other() {
         read["unreadAccounts"],
         serde_json::json!([user.stable_id().to_string()])
     );
+    assert_eq!(read["others"], serde_json::json!([]));
     // None of them: that says nothing about any.
     let chain = Broken(shown(&world), ids.to_vec());
     assert_eq!(

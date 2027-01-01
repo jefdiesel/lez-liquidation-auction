@@ -41,6 +41,8 @@ pub fn receipt(request: ReceiptRequest) -> LiquidationResult {
 pub struct ProgramRequest {
     pub id: String,
     pub sequencer: String,
+    #[serde(rename = "liquidationProgramId")]
+    pub liquidation_program_id: String,
     #[serde(default)]
     pub images: String,
 }
@@ -48,7 +50,11 @@ pub struct ProgramRequest {
 /// The code of a deployed program, for a private transaction to run on this device. Where this
 /// deployment's image ID is known, from the host's list or [`crate::pins`], no other is taken.
 pub fn program(request: ProgramRequest) -> LiquidationResult {
-    let pinned = pins::image_of(&request.id, &request.images)?;
+    let pinned = pins::image_in(
+        &request.liquidation_program_id,
+        &request.id,
+        &request.images,
+    )?;
     let account = PublicAccountRequest {
         id: request.id,
         sequencer: request.sequencer,
@@ -134,6 +140,15 @@ pub fn read_holdings(
                 let balance = native_token::decode_balance(state).ok()?;
                 Some(json!({"id": id.to_string(), "balance": balance.to_string()}))
             })
+            .collect::<Vec<_>>(),
+        // They hold another token, and an account holds only one.
+        "others": held
+            .iter()
+            .filter(|(_, holding)| {
+                holding.definition_id != house.collateral_definition_id
+                    && holding.definition_id != house.stablecoin_definition_id
+            })
+            .map(|(id, _)| id.to_string())
             .collect::<Vec<_>>(),
         "unreadAccounts": ids
             .iter()

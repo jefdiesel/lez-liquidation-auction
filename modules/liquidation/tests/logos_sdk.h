@@ -30,7 +30,10 @@ struct TestLezCore {
     std::string balance = "2000000";
     bool local_sequencer = false;
 
+    // Another request that comes in while this module waits for the wallet's answer.
+    std::function<void()> on_base58;
     std::string account_id_from_base58(const std::string& id) {
+        if (auto nested = std::exchange(on_base58, nullptr)) nested();
         const auto entry = base58_ids.find(id);
         return entry == base58_ids.end() ? std::string() : entry->second;
     }
@@ -53,13 +56,19 @@ struct TestLezCore {
                                                 const std::string& payer,
                                                 const std::vector<std::string>& programs,
                                                 const std::string& fee_params, bool dry_run,
-                                                logos::CallError*, int timeout_ms) {
+                                                logos::CallError* error, int timeout_ms) {
         send_timeout_ms = timeout_ms;
+        if (!dry_run && late && error) {
+            error->code = "timeout";
+            return "";
+        }
         (dry_run ? dry_runs : submissions).push_back({ids, root, grants, message, payer, programs, fee_params});
         return dry_run ? dry_run_reply : reply;
     }
 
     int send_timeout_ms = 0;
+    // The wallet answers a real send too late.
+    bool late = false;
 
     // Private accounts, as get_account_private returns them, and what was proven for them.
     std::map<std::string, nlohmann::json> private_accounts;
