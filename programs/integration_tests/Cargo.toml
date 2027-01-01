@@ -86,6 +86,10 @@ name = "system_auctions"
 path = "tests/system_auctions.rs"
 
 [[test]]
+name = "surplus_auction"
+path = "tests/surplus_auction.rs"
+
+[[test]]
 name = "liquidation_ffi"
 path = "tests/liquidation_ffi.rs"
 
