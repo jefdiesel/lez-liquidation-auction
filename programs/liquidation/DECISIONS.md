@@ -282,15 +282,17 @@ Compute units, metered on the same guests (`every_step_fits_the_compute_limit` i
 
 | Step | Cycles |
 |---|---|
-| Settle | 317,935 |
-| StartDebtAuction, which settles first | 419,071 |
-| Debt bid, partial | 197,695 |
-| Debt bid, the last one, with change | 255,059 |
-| Close a debt auction | 96,855 |
-| Collateral bid, the last one, with a shortfall | 238,421 |
+| Settle | 317,665 |
+| StartDebtAuction, which settles first | 419,268 |
+| Debt bid, partial | 198,381 |
+| Debt bid, the last one, with change | 255,702 |
+| Close a debt auction | 97,499 |
+| Collateral bid, the last one, with a shortfall | 238,121 |
 | StartSurplusAuction | 464,310 |
 | Surplus bid, partial | 199,496 |
 | Surplus bid, the last one, with change | 257,987 |
 | Close a surplus auction | 134,458 |
 
-Not tested: a surplus or debt auction on a sequencer or with real proofs, and a protocol token whose supply is near the limit of its 128 bits. There, minting would fail, and the auction would end only at its cap.
+On a local sequencer, `modules/liquidation/tests/e2e/liquidation-module-system.sh` runs one round with public accounts: a collateral auction that ends short, a debt auction that two bidders cover, settling, and a surplus auction that is closed before all of it is sold.
+
+Not tested: real proofs of either auction, private bids on them on a sequencer, and a protocol token whose supply is near the limit of its 128 bits. There, minting would fail, and the auction would end only at its cap.
