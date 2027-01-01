@@ -82,7 +82,7 @@ The limits hold for the bot and its `--state` folder. They know nothing of what 
 - Refresh a price whose source stands still. The oracle dates an average by the moment it is published, not by how old the source is. Without this check a bot would keep a dead feed looking new, and loans would be liquidated on it. `maximum_source_age_seconds` is that check. A source that never moved since it was made counts as standing still, and that is how the testnet deployment's is.
 - Choose what to trust. It believes the module, the module believes the node, and the feed is the house's.
 
-It doesn't claim collateral for anybody. Settling a shortfall and starting the auctions of surplus and debt aren't built yet. `DUTIES` in the program is the place for them.
+It doesn't claim collateral for anybody. It doesn't send the stablecoin's `RefreshGlobals` either. After seven days without any use of the stablecoin, its fees and its redemption price stand still until somebody does something with it. The module has no method for that yet. Settling a shortfall and starting the auctions of surplus and debt aren't built yet. `DUTIES` in the program is the place for them.
 
 ## When it stops or does nothing
 
