@@ -15,8 +15,12 @@
 # - each program runs the code of the binary you give for it, if you give one. An immutable program
 #   can still be the wrong one, so give both.
 #
-# It prints the feed, the discount and the reward, which are set for good too, and which it can't
-# judge. `spel program-info <address>` shows a header, `spel finalize` makes one immutable. Borrowers
+# From then on the liquidation program may also spend the engine's surplus: it burns it against bad
+# debt and sells it in surplus auctions.
+#
+# It prints the feed, the discount, the reward and the terms of the surplus and debt auctions, which
+# are set for good too, and which it can't judge. The program itself has checked that it can mint the
+# protocol token and nobody else can. `spel program-info <address>` shows a header, `spel finalize` makes one immutable. Borrowers
 # should look at all this themselves, and at the token program's and the feed's programs.
 #
 # Required (base58 account ids; the admin can be a wallet label):
@@ -85,7 +89,9 @@ pda() {
 }
 engine="$(pda stablecoin_program stablecoin_pdas engine "$STABLECOIN_PROGRAM_ID")"
 house="$(pda liquidation_program liquidation_pdas house "$LIQUIDATION_PROGRAM_ID")"
-[ -n "$engine" ] && [ -n "$house" ] || die "cannot derive the engine's and the house's accounts"
+ledger="$(pda liquidation_program liquidation_pdas ledger "$LIQUIDATION_PROGRAM_ID")"
+[ -n "$engine" ] && [ -n "$house" ] && [ -n "$ledger" ] \
+  || die "cannot derive the accounts of the engine, the house and the ledger"
 
 # inspect <what> <account@program> <idl>: the actor's state as JSON; `null` when it has none.
 inspect() {
@@ -113,6 +119,12 @@ case "$(jq -r 'if . == null then "none" else keys[0] end' <<<"$house_state")" in
   House) ;;
   none) die "the house $house is not initialized: LIQUIDATION_PROGRAM_ID needs its Initialize first" ;;
   *) die "cannot parse the house $house" ;;
+esac
+ledger_state="$(inspect ledger "$ledger@$LIQUIDATION_PROGRAM_ID" liquidation)"
+case "$(jq -r 'if . == null then "none" else keys[0] end' <<<"$ledger_state")" in
+  Ledger) ;;
+  none) die "the ledger $ledger does not exist: LIQUIDATION_PROGRAM_ID runs an older program" ;;
+  *) die "cannot parse the ledger $ledger" ;;
 esac
 
 # All the differences, not only the first.
@@ -154,6 +166,41 @@ The house's terms, which nobody can change. This script does not judge them:
   discount     $start, growing by $growth a second to $most
   reward       $reward of the collateral, to the liquidator
 TERMS
+
+# auction_term <path>; number <path> <scale>: the same, divided by the scale.
+auction_term() { get ledger "$ledger_state" ".Ledger.terms.auctions.$1"; }
+number() {
+  local value
+  value="$(auction_term "$1")" || exit 1
+  awk -v value="$value" -v scale="$2" 'BEGIN { printf "%.6g", value / scale }'
+}
+if [ "$(jq -r '.Ledger.terms.auctions == null' <<<"$ledger_state")" = true ]; then
+  cat >&2 <<TERMS
+No protocol token: no surplus and no debt auctions. Only stability fees pay bad debt.
+TERMS
+else
+  token="$(auction_term protocol_token_definition_id)"
+  threshold="$(auction_term surplus_threshold)"
+  surplus_lot="$(auction_term surplus_lot)"
+  surplus_start="$(number surplus_price.initial_price 1e27)"
+  surplus_floor="$(number surplus_price.limit 1e27)"
+  surplus_step="$(number surplus_price.step_ratio 1e27)"
+  surplus_seconds="$(number surplus_price.step_milliseconds 1000)"
+  debt_lot="$(auction_term debt_lot)"
+  debt_start="$(number debt_price.initial_price 1e27)"
+  debt_cap="$(number debt_price.limit 1e27)"
+  debt_step="$(number debt_price.step_ratio 1e27)"
+  debt_seconds="$(number debt_price.step_milliseconds 1000)"
+  cat >&2 <<TERMS
+The auctions' terms, which nobody can change either. Amounts and prices are in the tokens' smallest
+units, prices in protocol tokens for one stablecoin:
+  protocol token   $token
+  surplus auction  $surplus_lot at a time, above $threshold;
+                   from $surplus_start, times $surplus_step every $surplus_seconds s, to $surplus_floor
+  debt auction     $debt_lot at a time;
+                   from $debt_start, times $debt_step every $debt_seconds s, to $debt_cap
+TERMS
+fi
 
 exec spel --idl artifacts/stablecoin-idl.json --program "$STABLECOIN_PROGRAM_ID" \
   --fee-payer "${FEE_PAYER:-$STABLECOIN_ADMIN}" send --root "$STABLECOIN_ADMIN" \
