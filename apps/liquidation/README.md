@@ -55,6 +55,11 @@ In plain text, in the folder `Logos` of the user's configuration folder: the sha
 
 The module keeps its own file, `liquidation-scan.json`, in the data folder that Basecamp gives it: how far it has read the chain, and the accounts it found there. That is public data, and the same for everybody who uses the same stablecoin. In `liquidation-private-nonces.json` it counts the states of the private accounts that were used, with their ids. Without it the module reads the chain from the start block again.
 
+## What a release needs
+
+- **A `lez_core` that signs private transactions.** The published `lez_core` 0.8.1 (commit `55c5bda9`) doesn't: every private bid, claim and preparation fails before it is sent, with `Fee payer … does not sign this transaction` in the log. Commit `c4a403de`, which this repository pins, does. Both call themselves 0.8.1, so Basecamp can't tell them apart and the app can't ask for the right one. The published module has to be replaced first, or the app's page has to say that private bids need the newer build. `testnet-auction.mjs <app> private-look <loan>` shows which one is installed, without sending anything.
+- **A wallet that asks for fewer blocks at once.** With 100 blocks in one request (`seq_block_poll_max_amount`) the public testnet answers `Response is too big` as soon as they are over 10 MB. Then the wallet doesn't open (`read_failed`), and trying again doesn't help. Until the shared wallet lowers the setting itself, the app must not be released. By hand, 5 in the wallet's `wallet_config.json` works.
+
 ## Build and test
 
 ```sh
