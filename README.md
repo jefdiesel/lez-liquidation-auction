@@ -9,7 +9,7 @@ This is independent work on Logos's `lez-programs`, starting from their commit `
 **Status: a first version. Not audited, not for real funds.**
 
 - **The programs:** tested on local chains, and in [one whole auction on the public testnet](programs/liquidation/TESTNET.md), sent from the command line. All the accounts and the price there were ours.
-- **The app:** find loans that can be liquidated, liquidate, bid and claim. Tested in headless Basecamp 0.4.2 on local LEZ v0.4.1 chains, with development-mode proofs, at three window sizes. That includes outages, slow blocks, restarts, someone else being first, a node that is behind and a transaction that names 5,000 made-up accounts. On the public testnet it has only read the loan and the auction; it has not sent a transaction there.
+- **The app:** find loans that can be liquidated, liquidate, bid and claim. Tested in headless Basecamp 0.4.2 on local LEZ v0.4.1 chains, with development-mode proofs, at three window sizes. That includes outages, slow blocks, restarts, someone else being first, a node that is behind and a transaction that names 5,000 made-up accounts. On the public testnet it ran [one whole auction](apps/liquidation/TESTNET.md) with three wallets of ours.
 
 What was added:
 
