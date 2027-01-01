@@ -1,7 +1,7 @@
 //! What became of a transaction, and the signers' nonces that tell when it can't be waiting any
 //! more. The questions are the shared crate's; the errors are this module's codes.
 
-use std::cmp::Reverse;
+use std::{cmp::Reverse, thread::sleep, time::Duration};
 
 use lee_core::{
     account::AccountId,
@@ -62,11 +62,32 @@ pub fn program(request: ProgramRequest) -> LiquidationResult {
     sequencer_reads::read_program(&account, pinned, WALLET_CONFIG).map_err(code)
 }
 
+const PAUSE: Duration = Duration::from_secs(1);
+
+/// Asks up to six times while no answer comes. The reader waits five seconds, which a name lookup
+/// that got lost takes by itself, and nothing can be sent without these reads.
+fn insist<T>(
+    pause: Duration,
+    mut read: impl FnMut() -> LiquidationResult<T>,
+) -> LiquidationResult<T> {
+    for _ in 0..5 {
+        let answer = read();
+        if answer.as_ref().err() != Some(&UNREACHABLE) {
+            return answer;
+        }
+        sleep(pause);
+    }
+    read()
+}
+
 /// `{nonces, block}`. The height is read after the nonces, so it is never below the state they
 /// are from.
 pub fn nonces(request: NoncesRequest) -> LiquidationResult {
-    let mut read = sequencer_reads::read_nonces(&request, WALLET_CONFIG).map_err(code)?;
-    let block = Rpc::new(&request.sequencer)?.last_block()?;
+    let mut read = insist(PAUSE, || {
+        sequencer_reads::read_nonces(&request, WALLET_CONFIG).map_err(code)
+    })?;
+    let rpc = Rpc::new(&request.sequencer)?;
+    let block = insist(PAUSE, || rpc.last_block())?;
     read["block"] = json!(block);
     Ok(read)
 }
@@ -158,4 +179,26 @@ pub fn read_holdings(
             .collect::<Vec<_>>(),
         "block": block,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_is_asked_again_only_while_no_answer_comes() {
+        let asked = |answers: &[LiquidationResult<u64>]| {
+            let mut count = 0;
+            let last = insist(Duration::ZERO, || {
+                count += 1;
+                answers[count - 1]
+            });
+            (last, count)
+        };
+        let bad = Err(LiquidationError("sequencer_bad_reply"));
+        assert_eq!(asked(&[Err(UNREACHABLE), Ok(7)]), (Ok(7), 2));
+        assert_eq!(asked(&[bad]), (bad, 1));
+        let silent = vec![Err(UNREACHABLE); 6];
+        assert_eq!(asked(&silent), (Err(UNREACHABLE), 6));
+    }
 }

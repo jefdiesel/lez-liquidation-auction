@@ -443,7 +443,8 @@ int LiquidationUiBackend::heightPastAwaited()
     if (m_awaited.isEmpty())
         return 0;
     const QVariantMap now = m_logos->liquidation_module.accountNonces(
-        { { QStringLiteral("accountIds"), QVariantList(m_awaited.keyBegin(), m_awaited.keyEnd()) } });
+        { { QStringLiteral("accountIds"), QVariantList(m_awaited.keyBegin(), m_awaited.keyEnd()) } },
+        nullptr, Timeout(READ_TIMEOUT_MILLISECONDS));
     if (!isOk(now))
         return -1;
     const QVariantMap nonces = now.value(QStringLiteral("nonces")).toMap();
@@ -592,7 +593,8 @@ QVariantMap LiquidationUiBackend::signerNonces(const QVariantMap& context)
 {
     // The module reads the height after the nonces, so it is never below their state.
     return m_logos->liquidation_module.accountNonces(
-        { { QStringLiteral("accountIds"), context.value(QStringLiteral("signerIds")) } });
+        { { QStringLiteral("accountIds"), context.value(QStringLiteral("signerIds")) } },
+        nullptr, Timeout(READ_TIMEOUT_MILLISECONDS));
 }
 
 void LiquidationUiBackend::showFlow()
