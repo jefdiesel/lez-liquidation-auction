@@ -52,6 +52,14 @@ char *liquidation_sync(const char *request_json);
 char *liquidation_overview(const char *request_json);
 
 /**
+ * Reads every auction of some positions, the finished ones too.
+ *
+ * # Safety
+ * `request_json` must be null or point to a live NUL-terminated byte string.
+ */
+char *liquidation_own_auctions(const char *request_json);
+
+/**
  * Previews `Liquidate` and builds its submission plan.
  *
  * # Safety

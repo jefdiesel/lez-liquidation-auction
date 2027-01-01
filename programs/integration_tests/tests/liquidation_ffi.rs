@@ -44,13 +44,13 @@ use lee_core::{
 use liquidation_core::{LiquidationState, Message as LiquidationMessage};
 use liquidation_ffi::{
     advance, bid, chain::Chain, check, claim, ids::parse_id, liquidate, move_tokens, prepare,
-    read_holdings, Asset, Bid, Cursor, LiquidationResult, PrivateAccount as WalletAccount,
-    PrivateState, WithPrivate, SURE_AFTER,
+    read_holdings, read_own_auctions, Asset, Bid, Cursor, LiquidationResult,
+    PrivateAccount as WalletAccount, PrivateState, WithPrivate, SURE_AFTER,
 };
 use liquidation_harness::{
-    auction, auction_id, configure, deploy_liquidation, house, keeper_id, liquidation_id,
-    liquidation_key, now, quote, world_at_the_ratio_with, COLLATERAL, DEBT, MAXIMUM_PRICE_AGE,
-    QUOTE, SIX_DAYS,
+    auction, auction_id, configure, deploy_liquidation, house, keeper_id, liquidate_at,
+    liquidation_id, liquidation_key, now, quote, world_at_the_ratio_with, COLLATERAL, DEBT,
+    MAXIMUM_PRICE_AGE, QUOTE, SIX_DAYS,
 };
 use program_revert::{INSUFFICIENT_BALANCE, INVALID_INPUT};
 use serde_json::Value;
@@ -1198,6 +1198,103 @@ fn what_is_over_is_not_read_for_every_overview() {
     advance(&chain, &mut cursor, || true).expect("the scan runs");
     let third = read_overview(&chain, cursor).expect("the overview reads");
     assert_eq!(owners(&third), [saver.id().to_string()]);
+}
+
+fn own_auctions(chain: &dyn Chain, cursor: Option<&Cursor>, position: AccountId) -> Value {
+    read_own_auctions(chain, liquidation_id(), cursor, &BTreeSet::from([position]))
+        .expect("they read")
+}
+
+/// The owner sees a liquidation at once, and what became of it for good.
+#[test]
+fn the_owners_auction_is_found_without_the_blocks() {
+    let (mut world, user, lender, bidder) = open_auction();
+    let id = auction_id(liquidation_id(), user.id(), 0);
+    let named = [Actor::new(id, liquidation_id())];
+    let open = own_auctions(&shown(&world), None, user.id());
+    assert_eq!(open["coverage"], "not_scanned");
+    assert_eq!(open["auctions"][0]["status"], "open");
+    assert_eq!(open["auctions"][0]["auctionId"], id.to_string());
+    assert_eq!(
+        overview(&world, &[&named])["auctions"][0],
+        open["auctions"][0]
+    );
+    let others = own_auctions(&shown(&world), None, lender.id());
+    assert_eq!(others["auctions"], serde_json::json!([]));
+
+    let keys = [&bidder.stable, &user.owner];
+    let preview = preview_bid(&world, &offer(&user, &bidder, FUNDS));
+    send_plan(&mut world, &preview, &keys).expect("the bid settles");
+    let claimable = own_auctions(&shown(&world), None, user.id());
+    assert_eq!(claimable["auctions"][0]["status"], "claimable");
+    let left = claim(&shown(&world), liquidation_id(), id, user.collateral_id());
+    send_plan(&mut world, &left.expect("the preview reads"), &keys).expect("the owner claims");
+    let over = own_auctions(&shown(&world), None, user.id());
+    assert_eq!(over["auctions"][0]["status"], "finished");
+    assert_eq!(
+        over["auctions"][0]["collateralClaimed"],
+        claimable["auctions"][0]["collateralLeft"]
+    );
+    // A second claim is refused before anything is sent.
+    let again = claim(&shown(&world), liquidation_id(), id, user.collateral_id());
+    assert_eq!(
+        codes(&again.expect("the preview reads")),
+        ["nothing_to_claim"]
+    );
+}
+
+/// The liquidator picks the auction's number. One that nobody would try is in the blocks, and the
+/// list only says that it is complete when they were all read.
+#[test]
+fn an_auction_with_an_odd_number_is_found_in_the_blocks() {
+    let (mut world, user, _, bidder) = scene();
+    tick(&mut world.state, T0 + SIX_DAYS);
+    fresh_price(&mut world);
+    let feed = price_actor(&world);
+    liquidate_at(&mut world, liquidation_id(), feed, user.id(), 9_000).expect("it is liquidated");
+    let id = auction_id(liquidation_id(), user.id(), 9_000);
+    let named = [Actor::new(id, liquidation_id())];
+
+    let blind = own_auctions(&shown(&world), None, user.id());
+    assert_eq!(blind["coverage"], "not_scanned");
+    assert_eq!(blind["auctions"], serde_json::json!([]));
+    let cursor = scanned(&world, &[&named]);
+    let chain = Shown::new(&world, &[&named]);
+    let found = own_auctions(&chain, Some(&cursor), user.id());
+    assert_eq!(found["coverage"], "complete");
+    assert_eq!(found["auctions"][0]["nonce"], "9000");
+    // One more block that wasn't read, and a node that hasn't the last one yet.
+    let longer = Shown::new(&world, &[&named, &[]]);
+    let found = own_auctions(&longer, Some(&cursor), user.id());
+    assert_eq!(found["coverage"], "scanning");
+    let ahead = scanned(&world, &[&named, &[]]);
+    let found = own_auctions(&chain, Some(&ahead), user.id());
+    assert_eq!(found["coverage"], "node_behind");
+    // It can't be read: then it is not called complete.
+    let broken = Broken(Shown::new(&world, &[&named]), vec![id]);
+    let found = own_auctions(&broken, Some(&cursor), user.id());
+    assert_eq!(found["coverage"], "accounts_unread");
+    assert_eq!(found["unread"], 1);
+
+    // It is over, and so many others are since that its state isn't kept any more.
+    let keys = [&bidder.stable, &user.owner];
+    let bid = Bid {
+        auction: id,
+        ..offer(&user, &bidder, FUNDS)
+    };
+    let preview = preview_bid(&world, &bid);
+    send_plan(&mut world, &preview, &keys).expect("the bid settles");
+    let left = claim(&shown(&world), liquidation_id(), id, user.collateral_id());
+    send_plan(&mut world, &left.expect("the preview reads"), &keys).expect("the owner claims");
+    let mut kept = overview(&world, &[&named])["cursor"].clone();
+    assert_eq!(kept["finished"].as_object().map(|all| all.len()), Some(1));
+    for finished in [kept["finished"].clone(), serde_json::json!({})] {
+        kept["finished"] = finished;
+        let cursor = serde_json::from_value(kept.clone()).expect("a cursor");
+        let found = own_auctions(&Shown::new(&world, &[&named]), Some(&cursor), user.id());
+        assert_eq!(found["coverage"], "complete");
+        assert_eq!(found["auctions"][0]["status"], "finished");
+    }
 }
 
 /// A node that is behind has not seen the loan yet. That is no reason to forget it.

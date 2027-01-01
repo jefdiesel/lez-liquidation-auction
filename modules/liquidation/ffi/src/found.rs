@@ -277,6 +277,31 @@ impl Cursor {
         ids.into_iter().filter_map(|id| parse_id(id).ok()).collect()
     }
 
+    /// Every account known as an auction, or that could be one, but for the finished ones whose state
+    /// is here. The likely ones first.
+    pub(crate) fn auctions_to_read(&self) -> Vec<AccountId> {
+        let at = Kind::Auction.index();
+        self.auctions
+            .keys()
+            .chain(self.settled[at].keys())
+            .chain(self.unchecked[at].keys())
+            .chain(self.doubtful[at].keys())
+            .filter(|id| !self.finished.contains_key(*id))
+            .filter_map(|id| parse_id(id).ok())
+            .collect()
+    }
+
+    /// Whether so many were named that some are not known any more.
+    pub(crate) fn forgot_auctions(&self) -> bool {
+        let at = Kind::Auction.index();
+        self.settled[at].len() >= MAXIMUM_SETTLED || self.doubtful[at].len() >= MAXIMUM_DOUBTFUL
+    }
+
+    /// As [`Self::unsure`], of the ones named for an auction.
+    pub(crate) fn doubtful_auctions(&self) -> usize {
+        self.doubtful[Kind::Auction.index()].len()
+    }
+
     pub(crate) fn finished_auctions(&self) -> impl Iterator<Item = (AccountId, Auction)> + '_ {
         self.finished.iter().filter_map(|(id, state)| {
             match borsh::from_slice(&hex::decode(state).ok()?) {

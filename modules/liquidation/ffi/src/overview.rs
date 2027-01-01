@@ -252,7 +252,7 @@ pub fn overview(request: OverviewRequest) -> LiquidationResult {
 }
 
 /// One row of a list. A state the programs' own functions choke on costs that row and no other.
-fn row<T>(make: impl FnOnce() -> T) -> Option<T> {
+pub(crate) fn row<T>(make: impl FnOnce() -> T) -> Option<T> {
     catch_unwind(AssertUnwindSafe(make)).ok()
 }
 

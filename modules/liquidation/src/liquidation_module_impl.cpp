@@ -358,6 +358,16 @@ LogosMap LiquidationModuleImpl::overview() {
     });
 }
 
+LogosMap LiquidationModuleImpl::ownAuctions(const LogosMap& request) {
+    return guarded([&]() -> LogosMap {
+        if (!request.is_object() || !request.contains("positionIds")) throw Failure("bad_request");
+        json input = settings(true);
+        input["cursor"] = cursor();
+        input["positionIds"] = request.at("positionIds");
+        return publicOk(callFfi(liquidation_own_auctions, input));
+    });
+}
+
 LogosMap LiquidationModuleImpl::previewLiquidate(const LogosMap& request) {
     return preview(liquidation_preview_liquidate, Kind::Liquidate, request);
 }

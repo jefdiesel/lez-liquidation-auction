@@ -31,6 +31,10 @@ public:
     /// Read the listed positions, riskiest first, and the auctions, all at one block.
     LogosMap overview();
 
+    /// Read every auction of the given positions, the finished ones too, and whether the blocks
+    /// read so far show that there are no others.
+    LogosMap ownAuctions(const LogosMap& request);
+
     /// Preview a liquidation: what is seized, the reward, the debt and why it would be refused.
     LogosMap previewLiquidate(const LogosMap& request);
 

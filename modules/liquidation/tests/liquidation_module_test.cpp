@@ -334,6 +334,26 @@ LOGOS_TEST(the_scan_finds_the_loan_and_the_auction) {
     LOGOS_ASSERT(f.sequencer.blocks_served - served <= 1);
 }
 
+LOGOS_TEST(a_persons_own_auctions_are_found_before_the_blocks_are_read) {
+    Fixture f;
+    const auto own = [&](const json& ids) { return f.module.ownAuctions({{"positionIds", ids}}); };
+    const auto early = own({OWNER});
+    LOGOS_ASSERT_EQ(early.at("status"), json("ok"));
+    LOGOS_ASSERT_EQ(early.at("coverage"), json("not_scanned"));
+    LOGOS_ASSERT_EQ(f.module.sync(LogosMap::object()).at("upToDate"), json(true));
+    const auto sure = own({OWNER});
+    LOGOS_ASSERT_EQ(sure.at("coverage"), json("complete"));
+    LOGOS_ASSERT_EQ(sure.at("auctions").size(), std::size_t{1});
+    LOGOS_ASSERT_EQ(sure.at("auctions").at(0).at("auctionId"), json(fixture::AUCTION));
+    LOGOS_ASSERT_EQ(sure.at("auctions").at(0).at("status"), json("open"));
+    // Nobody else's.
+    LOGOS_ASSERT_EQ(own({fixture::PAYER}).at("auctions"), json::array());
+    LOGOS_ASSERT_EQ(own(json::array()).at("auctions"), json::array());
+    LOGOS_ASSERT_EQ(own({"nonsense"}).at("error"), json("invalid_account_id"));
+    LOGOS_ASSERT_EQ(own("nonsense").at("error"), json("bad_request"));
+    LOGOS_ASSERT_EQ(f.module.ownAuctions(LogosMap::object()).at("error"), json("bad_request"));
+}
+
 LOGOS_TEST(the_scan_continues_after_a_restart_and_survives_a_broken_file) {
     std::string pattern = (std::filesystem::temp_directory_path() / "liquidation-XXXXXX").string();
     LOGOS_ASSERT(mkdtemp(pattern.data()) != nullptr);

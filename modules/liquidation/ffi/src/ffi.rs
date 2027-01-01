@@ -9,7 +9,8 @@ use serde_json::{json, Value};
 
 use crate::{
     BidRequest, ClaimRequest, DeploymentRequest, HoldingsRequest, LiquidateRequest,
-    LiquidationResult, MoveRequest, OverviewRequest, PrepareRequest, ProgramRequest, SyncRequest,
+    LiquidationResult, MoveRequest, OverviewRequest, OwnAuctionsRequest, PrepareRequest,
+    ProgramRequest, SyncRequest,
 };
 
 /// `{"ok":true,"value":…}` or `{"ok":false,"error":"code"}`.
@@ -70,6 +71,16 @@ pub unsafe extern "C" fn liquidation_sync(request_json: *const c_char) -> *mut c
 pub unsafe extern "C" fn liquidation_overview(request_json: *const c_char) -> *mut c_char {
     // SAFETY: Forwarded from this function's caller contract.
     unsafe { call::<OverviewRequest>(request_json, crate::overview) }
+}
+
+#[unsafe(no_mangle)]
+/// Reads every auction of some positions, the finished ones too.
+///
+/// # Safety
+/// `request_json` must be null or point to a live NUL-terminated byte string.
+pub unsafe extern "C" fn liquidation_own_auctions(request_json: *const c_char) -> *mut c_char {
+    // SAFETY: Forwarded from this function's caller contract.
+    unsafe { call::<OwnAuctionsRequest>(request_json, crate::own_auctions) }
 }
 
 #[unsafe(no_mangle)]
