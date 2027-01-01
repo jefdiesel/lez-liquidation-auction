@@ -576,7 +576,7 @@ fn a_debt_auction_goes_as_its_previews_say() {
     // preview says so, and nothing but the fee would be lost.
     let asked = preview_bid(&world, &second);
     assert_eq!(asked["accepted"], true, "{asked}");
-    assert_eq!(codes(&asked["afterRival"]), ["below_minimum"]);
+    assert_eq!(codes(&asked["afterRival"]["refusals"]), ["below_minimum"]);
     assert_eq!(asked["afterRival"]["paid"], "0");
     second.minimum_collateral = Some(0);
     let waiting = preview_bid(&world, &second);
