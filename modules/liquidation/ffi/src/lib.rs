@@ -17,6 +17,7 @@ mod own;
 pub mod pins;
 mod plan;
 mod preview;
+mod price;
 mod private;
 mod reads;
 mod scan;
@@ -31,6 +32,7 @@ pub use preview::{
     bid, claim, liquidate, preview_bid, preview_claim, preview_liquidate, Bid, BidRequest,
     ClaimRequest, LiquidateRequest,
 };
+pub use price::{preview_price, update_price, PriceRequest, PriceStep};
 pub use private::{
     move_tokens, prepare, preview_move, preview_prepare, Asset, MoveRequest, PrepareRequest,
     PrivateAccount, PrivateState, WithPrivate,

@@ -29,6 +29,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
+use borsh::{BorshDeserialize, BorshSerialize};
 use clock_core::clock_account_id;
 use harness::*;
 use integration_tests::{
@@ -44,8 +45,8 @@ use lee_core::{
 use liquidation_core::{LiquidationState, Message as LiquidationMessage};
 use liquidation_ffi::{
     advance, bid, chain::Chain, check, claim, ids::parse_id, liquidate, move_tokens, prepare,
-    read_holdings, read_own_auctions, Asset, Bid, Cursor, LiquidationResult,
-    PrivateAccount as WalletAccount, PrivateState, WithPrivate, SURE_AFTER,
+    read_holdings, read_own_auctions, update_price, Asset, Bid, Cursor, LiquidationResult,
+    PriceStep, PrivateAccount as WalletAccount, PrivateState, WithPrivate, SURE_AFTER,
 };
 use liquidation_harness::{
     auction, auction_id, configure, deploy_liquidation, house, keeper_id, liquidate_at,
@@ -56,7 +57,7 @@ use program_revert::{INSUFFICIENT_BALANCE, INVALID_INPUT};
 use serde_json::Value;
 use stablecoin_core::StablecoinState;
 use token_core::{TokenHolding, TokenState};
-use twap_oracle_core::{OraclePrice, OracleState};
+use twap_oracle_core::{Message as OracleMessage, OraclePrice, OracleState};
 
 /// The world as the sequencer would show it, with one block for each entry of `declared`.
 struct Shown<'a> {
@@ -142,6 +143,15 @@ fn send_plan(
     preview: &Value,
     keys: &[&TestSigner],
 ) -> Result<Vec<TransactionEvent>, LeeError> {
+    send_plan_of::<LiquidationMessage>(world, preview, keys)
+}
+
+/// The same with a message of another program.
+fn send_plan_of<Message: BorshSerialize + BorshDeserialize>(
+    world: &mut World,
+    preview: &Value,
+    keys: &[&TestSigner],
+) -> Result<Vec<TransactionEvent>, LeeError> {
     let plan = &preview["plan"];
     let ids = |key: &str| -> Vec<AccountId> {
         plan[key]
@@ -173,7 +183,7 @@ fn send_plan(
         }
     }
     let bytes: Vec<u8> = serde_json::from_value(plan["message"].clone()).expect("a message");
-    let message: LiquidationMessage = borsh::from_slice(&bytes).expect("it decodes");
+    let message: Message = borsh::from_slice(&bytes).expect("it decodes");
     assert_eq!(plan["rootMention"], 0);
     send(world, actors[0], &actors[1..], &signers, &message)
 }
@@ -464,6 +474,110 @@ fn an_engine_without_this_house_takes_no_liquidation() {
     configure(&mut world, liquidation_id());
     let preview = preview_liquidate(&world, user.id(), keeper_id());
     assert_eq!(preview["accepted"], true, "{preview}");
+}
+
+fn preview_price(world: &World, step: PriceStep) -> Value {
+    update_price(&shown(world), liquidation_id(), step, WINDOW, Some(SOURCE)).expect("it reads")
+}
+
+fn send_price(world: &mut World, preview: &Value) -> Result<Vec<TransactionEvent>, LeeError> {
+    send_plan_of::<OracleMessage>(world, preview, &[])
+}
+
+/// The preview says `code`, and the oracle takes the same transaction and changes nothing.
+#[track_caller]
+fn assert_useless(world: &mut World, step: PriceStep, code: &str) {
+    let preview = preview_price(world, step);
+    assert_eq!(codes(&preview), [code]);
+    let before = preview_price(world, PriceStep::Record);
+    let price = oracle_price(world);
+    send_price(world, &preview).expect("the oracle takes it");
+    assert_eq!(preview_price(world, PriceStep::Record), before);
+    assert_eq!(oracle_price(world), price);
+}
+
+#[test]
+fn the_price_is_kept_going_by_anybody_through_the_oracle() {
+    let (mut world, user) = world_at_the_ratio_with(price_actor);
+    publish_price(&mut world, QUOTE);
+    let opened = oracle_price(&world);
+    assert_useless(&mut world, PriceStep::Record, "recorded_already");
+    assert_useless(&mut world, PriceStep::Publish, "too_few_records");
+
+    // The loan can be liquidated now, but for the price.
+    tick(&mut world.state, T0 + SIX_DAYS);
+    assert_liquidation_refused(&mut world, user.id(), "price_stale");
+    // After more than a window a lone record is replaced, and the average waits for another.
+    let preview = preview_price(&world, PriceStep::Record);
+    assert_eq!(preview["accepted"], true, "{preview}");
+    send_price(&mut world, &preview).expect("anybody records");
+    assert_useless(&mut world, PriceStep::Record, "recorded_already");
+    assert_useless(&mut world, PriceStep::Publish, "too_few_records");
+
+    // The interval of this window is a second.
+    let recorded = now(&world);
+    tick(&mut world.state, recorded + 999);
+    assert_useless(&mut world, PriceStep::Record, "recorded_already");
+    tick(&mut world.state, recorded + 1_000);
+    let preview = preview_price(&world, PriceStep::Record);
+    send_price(&mut world, &preview).expect("anybody records");
+    let preview = preview_price(&world, PriceStep::Publish);
+    assert_eq!(preview["records"], "2");
+    assert_eq!(preview["recordedAt"], (recorded + 1_000).to_string());
+    assert_eq!(preview["publishedAt"], opened.timestamp.to_string());
+
+    // Four intervals after the last record it is too late, to the millisecond.
+    let until: u64 = preview["publishableUntil"]
+        .as_str()
+        .and_then(|time| time.parse().ok())
+        .expect("a time");
+    assert_eq!(until, recorded + 5_000);
+    tick(&mut world.state, until + 1);
+    let late = preview_price(&world, PriceStep::Publish);
+    assert_eq!(codes(&late), ["record_first"]);
+    let message = late["refusals"][0]["message"].as_str().expect("text");
+    let result = send_price(&mut world, &late);
+    assert_refused(&result, INVALID_INPUT, message);
+
+    let preview = preview_price(&world, PriceStep::Record);
+    send_price(&mut world, &preview).expect("anybody records");
+    let preview = preview_price(&world, PriceStep::Publish);
+    assert_eq!(preview["accepted"], true, "{preview}");
+    send_price(&mut world, &preview).expect("anybody publishes");
+    let price = oracle_price(&world);
+    assert_eq!(price.timestamp, now(&world));
+    assert_eq!(price.price, opened.price);
+    assert_eq!(
+        preview_price(&world, PriceStep::Publish)["publishedAt"],
+        price.timestamp.to_string()
+    );
+    let preview = preview_liquidate(&world, user.id(), keeper_id());
+    assert_eq!(preview["accepted"], true, "{preview}");
+}
+
+#[test]
+fn another_window_or_source_is_not_taken_for_the_feeds() {
+    let (mut world, _) = world_at_the_ratio_with(price_actor);
+    let read = |world: &World, window, source| {
+        let step = PriceStep::Record;
+        update_price(&shown(world), liquidation_id(), step, window, source)
+            .map_err(|error| error.0)
+            .map(|_| ())
+    };
+    assert_eq!(
+        read(&world, WINDOW, Some(SOURCE)),
+        Err("price_unavailable"),
+        "nothing was ever published"
+    );
+    publish_price(&mut world, QUOTE);
+    assert_eq!(read(&world, WINDOW, Some(SOURCE)), Ok(()));
+    for (window, source) in [
+        (WINDOW + 1, Some(SOURCE)),
+        (WINDOW, None),
+        (WINDOW, Some(ORACLE)),
+    ] {
+        assert_eq!(read(&world, window, source), Err("price_window_differs"));
+    }
 }
 
 /// A scene with the user's position liquidated.

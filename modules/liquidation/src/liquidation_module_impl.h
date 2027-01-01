@@ -56,6 +56,13 @@ public:
     /// Claim the rest of an ended auction, signed by the owner of the liquidated position.
     LogosMap claimCollateral(const LogosMap& request);
 
+    /// Preview one step of keeping the price going, at the oracle the house names: `step` is
+    /// "record" for the live price, or "publish" for the average of the records.
+    LogosMap previewUpdatePrice(const LogosMap& request);
+
+    /// Record the live price, or publish the average. Anyone may; only the fee payer signs.
+    LogosMap updatePrice(const LogosMap& request);
+
     /// Catch up with the chain and read the wallet's private accounts: { id, native, stablecoins,
     /// collateral } each, null for a token it can't hold yet.
     LogosMap privateHoldings();
@@ -90,7 +97,7 @@ public:
 
 private:
     using Operation = char* (*)(const char*);
-    enum class Kind { Liquidate, Bid, Claim, Funds };
+    enum class Kind { Liquidate, Bid, Claim, Price, Funds };
     // A private transaction on its way through the wallet, which answers when it has sent it.
     struct Proof;
 
@@ -108,6 +115,8 @@ private:
     void checkPrivacy(Kind kind, const LogosMap& request, const std::string& payer,
                       const std::set<std::string>& owned);
     void syncPrivate();
+    // The request with the settings that say which feed it is.
+    LogosMap withFeed(const LogosMap& request);
     LogosMap preview(Operation operation, Kind kind, const LogosMap& request);
     LogosMap submit(Operation operation, Kind kind, const LogosMap& request);
     bool hasNothing(const std::string& private_id);

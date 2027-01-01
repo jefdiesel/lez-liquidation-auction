@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use crate::{
     BidRequest, ClaimRequest, DeploymentRequest, HoldingsRequest, LiquidateRequest,
     LiquidationResult, MoveRequest, OverviewRequest, OwnAuctionsRequest, PrepareRequest,
-    ProgramRequest, SyncRequest,
+    PriceRequest, ProgramRequest, SyncRequest,
 };
 
 /// `{"ok":true,"value":…}` or `{"ok":false,"error":"code"}`.
@@ -111,6 +111,16 @@ pub unsafe extern "C" fn liquidation_preview_bid(request_json: *const c_char) ->
 pub unsafe extern "C" fn liquidation_preview_claim(request_json: *const c_char) -> *mut c_char {
     // SAFETY: Forwarded from this function's caller contract.
     unsafe { call::<ClaimRequest>(request_json, crate::preview_claim) }
+}
+
+#[unsafe(no_mangle)]
+/// Previews a record of the price or its publication and builds its submission plan.
+///
+/// # Safety
+/// `request_json` must be null or point to a live NUL-terminated byte string.
+pub unsafe extern "C" fn liquidation_preview_price(request_json: *const c_char) -> *mut c_char {
+    // SAFETY: Forwarded from this function's caller contract.
+    unsafe { call::<PriceRequest>(request_json, crate::preview_price) }
 }
 
 #[unsafe(no_mangle)]
