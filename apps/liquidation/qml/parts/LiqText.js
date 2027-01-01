@@ -330,6 +330,8 @@ function explain(code, reason) {
         return qsTr("The program refused this when the wallet tried it out.")
             + (clean(reason) !== "" ? " " + qsTr("It said: %1").arg(clean(reason)) : "")
     case "dry_run_failed":
+        if (/FFI error 99$/.test(clean(reason)))
+            return qsTr("The wallet tried this out and it failed, so the app doesn't send it. For a private account the wallet doesn't say why. Most often the account has too few tokens, or too little for the fee, or the auction has just changed.")
         return qsTr("The wallet couldn't try this out, so the app doesn't send it.")
             + (clean(reason) !== "" ? " " + qsTr("It said: %1").arg(clean(reason)) : "")
     case "wallet_submission_failed":

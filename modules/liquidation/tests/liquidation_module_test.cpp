@@ -888,6 +888,12 @@ LOGOS_TEST(a_private_payer_without_money_is_told_so) {
     f.wallet().dry_run_reply = error("send_generic_private_transaction_with_accounts: wallet FFI error 99").dump();
     auto preview = f.module.previewBid(f.privateBid());
     LOGOS_ASSERT_EQ(preview.at("feeError"), json("dry_run_failed"));
+    // The module's own reason stands alone, without the number.
+    auto too_much = f.privateBid();
+    too_much["pay"] = "340282366920938463463374607431768211455";
+    preview = f.module.previewBid(too_much);
+    LOGOS_ASSERT_EQ(preview.at("feeError"), json(""));
+    LOGOS_ASSERT_EQ(preview.at("refusals").at(0).at("code"), json("insufficient_balance"));
     f.wallet().private_balance = "0";
     preview = f.module.previewBid(f.privateBid());
     LOGOS_ASSERT_EQ(preview.at("accepted"), json(false));
@@ -949,9 +955,11 @@ LOGOS_TEST(a_private_account_is_prepared_and_filled) {
     LogosMap prepare{{"accountId", fixture::BIDDER}, {"asset", "collateral"}, {"feePayerId", fixture::PAYER}};
     auto preview = f.module.previewPrepareHolding(prepare);
     LOGOS_ASSERT_EQ(preview.at("status"), json("ok"));
-    // It holds stablecoins already.
-    f.wallet().dry_run_reply = dryRun("already initialized").dump();
-    LOGOS_ASSERT_EQ(f.module.prepareHolding(prepare).at("refusals").at(0).at("code"), json("holding_exists"));
+    // It holds stablecoins already. The program doesn't mind when it is the same token.
+    LOGOS_ASSERT_EQ(preview.at("refusals").at(0).at("code"), json("holding_exists"));
+    const auto again = f.module.prepareHolding(prepare);
+    LOGOS_ASSERT_EQ(again.at("error"), json("refused"));
+    LOGOS_ASSERT_EQ(again.at("refusals").at(0).at("code"), json("holding_exists"));
     prepare["asset"] = "native";
     LOGOS_ASSERT_EQ(f.module.previewPrepareHolding(prepare).at("error"), json("bad_request"));
 
@@ -962,6 +970,16 @@ LOGOS_TEST(a_private_account_is_prepared_and_filled) {
     LOGOS_ASSERT(f.module.moveTokens(fill).contains("proofId"));
     LOGOS_ASSERT_EQ(f.sentKinds().at(CHANGE_HEX), std::string("public"));
     LOGOS_ASSERT_EQ(f.sentKinds().at(fixture::BIDDER_HEX), std::string("private_owned"));
+    f.answer(json{{"success", true}, {"tx_hash", TX}}.dump());
+    // The network's own token has no program code to read from the chain, or to run.
+    auto money = fill;
+    money["asset"] = "native";
+    money["fromId"] = fixture::PAYER;
+    const auto moved = f.module.moveTokens(money);
+    LOGOS_ASSERT_EQ(moved.value("error", std::string()), std::string());
+    LOGOS_ASSERT(moved.contains("proofId"));
+    LOGOS_ASSERT(f.wallet().program_sizes == std::vector<std::size_t>(1, 0));
+    LOGOS_ASSERT(f.wallet().program_kinds.at(0).find(std::string(64, '0')) != std::string::npos);
     f.answer(json{{"success", true}, {"tx_hash", TX}}.dump());
     // Between public accounts nothing is proven.
     auto open = fill;

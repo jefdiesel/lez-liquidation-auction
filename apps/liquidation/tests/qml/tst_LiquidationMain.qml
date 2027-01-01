@@ -510,6 +510,12 @@ Item {
             }
         }
 
+        function test_the_wallets_number_for_a_failed_private_run_is_put_in_words() {
+            const said = T.explain("dry_run_failed", "send_generic_private_transaction_with_accounts: wallet FFI error 99")
+            verify(said.indexOf("FFI") < 0 && said.indexOf("doesn't say why") > 0, said)
+            verify(T.explain("dry_run_failed", "no route").indexOf("no route") > 0)
+        }
+
         function test_any_of_several_private_accounts_can_be_chosen() {
             fake.privateAccounts = [{ id: "emptyAccount00001", native: "0", stablecoins: null, collateral: null },
                 { id: "hiddenAccount0001", native: "30", stablecoins: "7", collateral: null }, { id: "hiddenAccount0002", native: "30", stablecoins: "9", collateral: null }]

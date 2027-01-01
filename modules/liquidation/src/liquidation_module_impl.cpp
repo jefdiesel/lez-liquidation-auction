@@ -785,12 +785,12 @@ LogosMap LiquidationModuleImpl::sendPrivately(const LogosMap& plan, const std::s
         return json{{"kind", "disclosed"}, {"account_id", id}}.dump();
     };
     const auto& root_program = programs.at(root);
-    const auto root_code = programCode(root_program);
+    // The native token is part of the network and has no code to run.
+    const auto root_code = root_program == NATIVE_PROGRAM ? std::vector<std::uint8_t>() : programCode(root_program);
     std::vector<std::vector<std::uint8_t>> codes;
     std::vector<std::string> kinds;
     std::set<std::string> loaded{root_program, NATIVE_PROGRAM};
     for (const auto& id : programs) {
-        // The native token is part of the network and has no code to run.
         if (!loaded.insert(id).second) continue;
         codes.push_back(programCode(id));
         kinds.push_back(disclosed(id));
@@ -836,9 +836,13 @@ LogosMap LiquidationModuleImpl::sendPrivately(const LogosMap& plan, const std::s
 void LiquidationModuleImpl::addDryRun(LogosMap& preview, const LogosMap& plan, const std::string& payer,
                                       const std::set<std::string>& owned) {
     const bool private_payer = owned.count(payer) != 0;
+    preview["fee"] = nullptr;
+    preview["feeError"] = "";
+    // The programs allow these, but they only cost a proof and a fee.
+    for (const auto& refusal : preview.at("refusals"))
+        if (refusal.at("code") == "holding_exists" || refusal.at("code") == "nothing_moved") return;
     const json reply = sendPlan(plan, payer, true, "", owned);
     const json report = reply.value("dry_run", json());
-    preview["fee"] = nullptr;
     auto reason = jsonString(report, "revert_reason");
     const bool finished = reply.value("is_dry_run", false) && report.is_object();
     // An administrator may have replaced a program: the next run reads them again.
@@ -870,6 +874,13 @@ void LiquidationModuleImpl::addDryRun(LogosMap& preview, const LogosMap& plan, c
         preview["feeError"] = "dry_run_failed";
         // Its words, or else all of the answer: with neither nobody could look for the cause.
         const auto words = jsonString(reply, reply.contains("callError") ? "callError" : "error");
+        // The wallet's one number for any private run that fails. The module's own reason says more.
+        const std::string nameless = "wallet FFI error 99";
+        if (!preview.at("accepted").get<bool>() && words.size() >= nameless.size()
+            && words.compare(words.size() - nameless.size(), nameless.size(), nameless) == 0) {
+            preview["feeError"] = "";
+            return;
+        }
         preview["feeErrorMessage"] = words.empty() ? reply.dump().substr(0, 400) : words;
         return;
     }
