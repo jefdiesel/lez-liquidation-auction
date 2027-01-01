@@ -200,7 +200,12 @@ WalletAccountModel* LiquidationUiBackend::accountModel() const
 }
 
 QString LiquidationUiBackend::createAccountPublic() { return m_walletController->createAccount(true); }
-QString LiquidationUiBackend::createAccountPrivate() { return m_walletController->createAccount(false); }
+// Spelled as in the list of private accounts, where the app looks for it.
+QString LiquidationUiBackend::createAccountPrivate()
+{
+    const QString id = m_walletController->createAccount(false);
+    return id.size() == 64 ? m_logos->lez_core.account_id_to_base58(id) : id;
+}
 void LiquidationUiBackend::refreshAccounts() { m_walletController->refresh(); }
 void LiquidationUiBackend::refreshBalances() { m_walletController->refresh(); }
 bool LiquidationUiBackend::setFeePayer(QString accountId) { return m_walletController->setFeePayer(accountId); }

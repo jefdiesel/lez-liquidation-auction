@@ -879,6 +879,15 @@ private slots:
         QCOMPARE(chain.proofs, 2);
     }
 
+    // The page looks for the new one among the private accounts, which are in base58.
+    void aNewPrivateAccountIsNamedAsInTheList()
+    {
+        LogosModules modules;
+        App app(modules);
+        app.ready();
+        QCOMPARE(app.backend->createAccountPrivate(), QStringLiteral("spelled-aaaa"));
+    }
+
     void aPrivateAccountIsPreparedAndFilled()
     {
         walletHasPrivate = true;

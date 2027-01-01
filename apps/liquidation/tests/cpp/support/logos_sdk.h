@@ -329,7 +329,7 @@ struct FakeLiquidationModule {
 
 struct FakeLezCore {
     FakeChain* chain;
-    QString account_id_to_base58(const QString& id) { return id; }
+    QString account_id_to_base58(const QString& id) { return QStringLiteral("spelled-") + id.left(4); }
 };
 
 struct LogosModules {

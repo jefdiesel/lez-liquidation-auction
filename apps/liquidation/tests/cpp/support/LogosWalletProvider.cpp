@@ -55,10 +55,13 @@ WalletSnapshot LogosWalletProvider::snapshot(bool) { return opened(); }
 void LogosWalletProvider::snapshotAsync(bool, SnapshotCallback callback, ProgressCallback) { callback(opened()); }
 void LogosWalletProvider::currentBlockHeightAsync(HeightCallback callback) { callback(1); }
 void LogosWalletProvider::clearSnapshot() {}
-WalletAccountCreation LogosWalletProvider::createAccount(bool)
+WalletAccountCreation LogosWalletProvider::createAccount(bool isPublic)
 {
     WalletAccountCreation created;
     created.accountId = QStringLiteral("fresh%1").arg(++walletAccountsCreated);
+    // The real wallet gives the bytes of the id.
+    if (!isPublic)
+        created.accountId = QString(64, QLatin1Char('a'));
     created.publicAccount = { created.accountId, QStringLiteral("ok"), QString() };
     created.snapshot = opened();
     return created;
