@@ -21,7 +21,7 @@ A bid can be paid from a private account, and a claim can go to one. The card *B
 
 - **Bid.** Everyone sees the auction, the amount and the public accounts that get the collateral and the change. The private account isn't named. Whoever runs the network's node can still tell which one it is, because the wallet asks the node about it.
 - **Claim.** The owner still signs in public, and the private account that receives is named with the amount. Only what it does later is hidden.
-- **Time.** The wallet makes a proof on this computer, which takes minutes. The page says so before the click, and *Nothing is sent yet* while it runs. If Basecamp is closed before the proof is done, nothing is sent. If only the app's tab is closed, the wallet goes on and sends it. Either way the app finds its note when it opens again, and sends nothing else until it knows, or until you stop waiting.
+- **Time.** The wallet makes a proof on this computer, which takes minutes and a lot of memory: three to four and a half minutes and up to 9.4 GB on a Mac with 16 GB. The page says so before the click, and *Nothing is sent yet* while it runs. If Basecamp is closed before the proof is done, nothing is sent. If only the app's tab is closed, the wallet goes on and sends it. Either way the app finds its note when it opens again, and sends nothing else until it knows, or until you stop waiting. Once fifteen minutes and ten blocks have gone by and none of the accounts sent anything, it says that the first one wasn't carried out.
 - **Meanwhile the auction goes on.** The price only falls, so the bid buys at least what was agreed to. Somebody else can be first: then it buys what is left, or nothing, and the fee is gone.
 - **The fee** isn't capped after the proof has started: the wallet proves again with a higher one if the network's price rose. The page says so.
 
@@ -57,8 +57,9 @@ The module keeps its own file, `liquidation-scan.json`, in the data folder that 
 
 ## What a release needs
 
-- **A `lez_core` that signs private transactions.** The published `lez_core` 0.8.1 (commit `55c5bda9`) doesn't: every private bid, claim and preparation fails before it is sent, with `Fee payer … does not sign this transaction` in the log. Commit `c4a403de`, which this repository pins, does. Both call themselves 0.8.1, so Basecamp can't tell them apart and the app can't ask for the right one. The published module has to be replaced first, or the app's page has to say that private bids need the newer build. `testnet-auction.mjs <app> private-look <loan>` shows which one is installed, without sending anything.
-- **A wallet that asks for fewer blocks at once.** With 100 blocks in one request (`seq_block_poll_max_amount`) the public testnet answers `Response is too big` as soon as they are over 10 MB. Then the wallet doesn't open (`read_failed`), and trying again doesn't help. The module reads on in small steps after a refusal; the shared wallet, which opens it, must do the same before the app is released. Until then, 5 in the wallet's `wallet_config.json` works.
+**A `lez_core` that signs private transactions.** The published `lez_core` 0.8.1 (commit `55c5bda9`) doesn't: every private bid, claim and preparation fails before it is sent, with `Fee payer … does not sign this transaction` in the log. Commit `c4a403de`, which this repository pins, does. Both call themselves 0.8.1, so Basecamp can't tell them apart and the app can't ask for the right one. The published module has to be replaced first, or the app's page has to say that private bids need the newer build. `testnet-auction.mjs <app> private-look <loan>` shows which one is installed, without sending anything.
+
+The node's limit on a reply needs nothing more. With 100 blocks in one request (`seq_block_poll_max_amount`) the public testnet answers `Response is too big` as soon as they are over 10 MB. The shared wallet and the module then read on 7 blocks at a time, which always fit, and a wallet made here asks for 7 from the start. An app with the older shared wallet still can't open such a wallet; 5 in the wallet's `wallet_config.json` helps there.
 
 ## Build and test
 

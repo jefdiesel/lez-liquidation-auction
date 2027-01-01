@@ -102,6 +102,8 @@ private:
     // Why `payer` may not pay for a click that is under way, or empty.
     QString payerProblem(const QString& payer) const;
     QString chosenPayerProblem() const;
+    // What the wallet last read for a public account; empty if it has no such account or no answer.
+    QString publicBalance(const QString& id) const;
     bool isOpen() const;
     QVariantMap submit(const QString& kind, QVariantMap& context);
     // Waits while the wallet makes a proof and sends it, and gives what the module would have

@@ -4,6 +4,7 @@ import QtQuick.Layouts
 import Logos.Theme
 import Logos.Controls
 import Logos.Layouts
+import Logos.Wallet
 
 import "LiqText.js" as T
 
@@ -189,6 +190,15 @@ LiqCard {
                 ? qsTr("Putting tokens in is public: everyone can see which public account sent how much, and to which private account. What the private account does with them isn't. Bidding the same amount right after makes it easy to guess, so do this early.")
                 : qsTr("Taking tokens out doesn't name the private account. Everyone can see how much arrived, and where."))
                 + " " + T.proofTime()
+        }
+
+        FeeReserveNotice {
+            objectName: "liqPrivateReserve"
+            Layout.fillWidth: true
+            visible: root.prepared && root.move.asset === "native" && root.move.into && shown
+            held: previewer.preview ? T.clean(previewer.preview.payerBalance) : ""
+            moves: amount.amount
+            fee: previewer.fee ? T.clean(previewer.fee.expected) : ""
         }
 
         readonly property string key: !root.visible || !root.open || root.account === null ? ""

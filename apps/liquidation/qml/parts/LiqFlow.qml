@@ -38,6 +38,8 @@ LiquidationProgress {
     titleOf: T.actionTitle
     stepTitleOf: T.stepTitle
     explain: function(error, reason) {
+        if (error === "restored" && flow.untouched === true)
+            return T.explain("untouched")
         // The reading goes on, but this step has ended.
         const text = error === "account_read_failed" ? T.explain("check_unanswered", reason) : T.explain(error, reason)
         return error === "transaction_reverted" ? text + " " + afterRevert() : text

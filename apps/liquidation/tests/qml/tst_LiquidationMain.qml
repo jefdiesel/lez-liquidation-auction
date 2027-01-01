@@ -730,6 +730,41 @@ Item {
             }
         }
 
+        function test_after_a_restart_the_app_says_when_nothing_was_sent() {
+            bidPage()
+            const left = { kind: "bid", ownerId: "openLotAccount0001", state: "unknown", error: "restored", canStopWaiting: true, blocks: "9", untouched: false, steps: [{ name: "bid", status: "unknown" }] }
+            fake.flow = left
+            wait(20)
+            verify(shown("liqFlowError").message.indexOf("It may have been sent.") > 0)
+            fake.flow = Object.assign({}, left, { blocks: "10", untouched: true })
+            wait(20)
+            const said = shown("liqFlowError").message
+            verify(said.indexOf("It wasn't carried out.") === 0 && said.indexOf("same accounts") > 0 && said.indexOf("only one of the two") > 0, said)
+            press("liqFlowStop")
+            tryVerify(function() { return !shown("liqFlow") })
+        }
+
+        function test_moving_network_tokens_says_when_the_payer_runs_short() {
+            fake.privateAccounts = [{ id: "hiddenAccount0001", native: "30", stablecoins: "0", collateral: null }]
+            fake.respond = function(request) { return Object.assign({ payerBalance: "40000000" }, request.test ? { fee: { expected: "1400000", held: "2000000", maximum: "4000000" } } : {}) }
+            bidPage()
+            press("liqPrivateOpen")
+            shown("liqPrivateMove").currentIndex = 1
+            shown("liqPrivateMove").activated(1)
+            // 40,000,000 less 1,400,000 for the fee and the 16,000,008 that have to stay.
+            for (const entry of [["22599992", false], ["22599993", true]]) {
+                shown("liqPrivateAmount").text = entry[0]
+                tryVerify(function() { return shown("liqPrivateSendButton").enabled })
+                compare(shown("liqPrivateReserve") !== null, entry[1])
+            }
+            // It informs, and doesn't forbid. Stablecoins don't count.
+            shown("liqPrivateMove").currentIndex = 0
+            shown("liqPrivateMove").activated(0)
+            shown("liqPrivateAmount").text = "20"
+            tryVerify(function() { return shown("liqPrivateSendButton").enabled })
+            verify(!shown("liqPrivateReserve"))
+        }
+
         function test_a_reverted_bid_says_who_was_first() {
             open()
             fake.flow = { kind: "bid", ownerId: "doneLotAccount0001", state: "failed", error: "transaction_reverted", steps: [{ name: "bid", status: "failed" }] }

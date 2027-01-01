@@ -746,6 +746,17 @@ QString LiquidationUiBackend::chosenPayerProblem() const
     return {};
 }
 
+QString LiquidationUiBackend::publicBalance(const QString& id) const
+{
+    const WalletAccountModel* accounts = accountModel();
+    for (int row = 0; row < accounts->rowCount(); ++row) {
+        const QModelIndex account = accounts->index(row);
+        if (accounts->data(account, WalletAccountModel::AddressRole).toString().compare(id, Qt::CaseInsensitive) == 0)
+            return accounts->data(account, WalletAccountModel::BalanceRole).toString();
+    }
+    return {};
+}
+
 bool LiquidationUiBackend::isBalanceUnread() const
 {
     // The wallet keeps a failed read as an empty balance; an account without any has "0".
@@ -791,6 +802,8 @@ QVariantMap LiquidationUiBackend::previewAction(QVariantMap request)
     if (!blocker.isEmpty())
         result[QStringLiteral("feeError")] = blocker;
     result[QStringLiteral("feePayerId")] = payer;
+    if (action == MOVE && hidden.isEmpty())
+        result[QStringLiteral("payerBalance")] = publicBalance(payer);
     return result;
 }
 

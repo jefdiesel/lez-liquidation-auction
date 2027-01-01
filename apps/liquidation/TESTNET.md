@@ -68,7 +68,7 @@ What a person sees and presses there:
 2. From three minutes after the first press there is a button *Stop waiting*. Pressing it closes that card.
 3. Now the bid form says *An earlier transaction here can still go through*. The amount is entered again, and *Make the proof and bid* works.
 
-The app doesn't say by itself that the first bid never left. Before step 2 a person has to compare the auction and their balances. The script did that on the chain: both were unchanged after three more blocks.
+In this run the app didn't say by itself that the first bid never left, so before step 2 a person had to compare the auction and their balances. The script did that on the chain: both were unchanged after three more blocks. Since then the card itself says *It wasn't carried out* once fifteen minutes and ten blocks have gone by and none of the bid's accounts has sent anything. The app's own tests cover that. It hasn't been run on the testnet.
 
 **The run was done in three parts**, because the script stopped twice. Nothing was sent twice, and no transaction reverted.
 

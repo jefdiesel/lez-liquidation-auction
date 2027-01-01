@@ -841,6 +841,11 @@ private slots:
         QTRY_VERIFY(next.backend->privateRead());
         QCOMPARE(text(next.press(next.privateBid(60, 55)), "error"), QStringLiteral("operation_unresolved"));
         QTRY_VERIFY(next.backend->flow().value(QStringLiteral("canStopWaiting")).toBool());
+        // Nothing of it was sent, and after enough blocks the app says so by itself.
+        QVERIFY(!next.backend->flow().value(QStringLiteral("untouched")).toBool());
+        chain.block += 20;
+        next.backend->findChild<OperationFlow*>()->limitMilliseconds = 300;
+        QTRY_VERIFY(next.backend->flow().value(QStringLiteral("untouched")).toBool());
         next.backend->stopWaiting();
         QTRY_COMPARE(int(next.backend->earlierTransactions().size()), 1);
         chain.proofLeft = 0;
@@ -905,6 +910,7 @@ private slots:
         const QVariantMap move { { QStringLiteral("action"), QStringLiteral("move") }, { QStringLiteral("fromId"), QStringLiteral("purse") },
                                  { QStringLiteral("toId"), QStringLiteral("secret") }, { QStringLiteral("asset"), QStringLiteral("stablecoins") },
                                  { QStringLiteral("amount"), QStringLiteral("300") } };
+        QCOMPARE(text(app.backend->previewAction(move), "payerBalance"), QStringLiteral("99999999999"));
         QCOMPARE(text(app.press(move), "status"), QStringLiteral("ok"));
         QTRY_COMPARE(app.state(), QStringLiteral("done"));
         QCOMPARE(text(chain.accepted.last().request, "feePayerId"), QStringLiteral("payer"));
