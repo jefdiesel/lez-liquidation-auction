@@ -810,6 +810,26 @@ LOGOS_TEST(a_private_bid_runs_with_the_state_on_the_network_or_not_at_all) {
     LOGOS_ASSERT_EQ(f.wallet().submissions.size(), std::size_t{1});
 }
 
+// 100 blocks with proofs in them are more than the network gives in one answer.
+LOGOS_TEST(a_node_that_refuses_many_blocks_at_once_is_read_in_small_steps) {
+    PrivateFixture f;
+    auto& wallet = f.wallet();
+    wallet.on_chain = wallet.private_accounts;
+    wallet.private_accounts[fixture::BIDDER_HEX]["actor_states"] = json::array();
+    wallet.height = 100;
+    wallet.most_blocks = 7;
+    LOGOS_ASSERT_EQ(f.module.previewBid(f.privateBid()).at("accepted"), json(true));
+    LOGOS_ASSERT_EQ(wallet.synced, 100);
+    // One refusal, then 15 steps.
+    LOGOS_ASSERT_EQ(wallet.syncs, 16);
+    // Not even that few: said, and not tried for ever.
+    wallet.synced = wallet.syncs = 0;
+    wallet.most_blocks = 3;
+    LOGOS_ASSERT_EQ(f.module.placeBid(f.privateBid()).at("error"), json("private_sync_failed"));
+    LOGOS_ASSERT_EQ(wallet.syncs, 2);
+    LOGOS_ASSERT(wallet.submissions.empty());
+}
+
 LOGOS_TEST(what_a_private_account_cannot_do_is_refused_before_a_proof) {
     PrivateFixture f;
     const auto bid = [&](const char* key, const json& value) {

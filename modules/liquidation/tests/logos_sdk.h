@@ -72,7 +72,11 @@ struct TestLezCore {
 
     // Private accounts, as get_account_private returns them, and what was proven for them.
     std::map<std::string, nlohmann::json> private_accounts;
+    std::int64_t height = 7;
     std::int64_t synced = 0;
+    // The node refuses an answer with more blocks than this. 0: it never does.
+    std::int64_t most_blocks = 0;
+    int syncs = 0;
     // What the network made of them since the wallet last read its blocks.
     std::map<std::string, nlohmann::json> on_chain;
     // What a private run answers while one of the accounts holds nothing, as the wallet knows it.
@@ -86,10 +90,13 @@ struct TestLezCore {
         const auto found = private_accounts.find(id);
         return found == private_accounts.end() ? "" : found->second.dump();
     }
-    std::int64_t get_current_block_height(logos::CallError*) { return 7; }
+    std::int64_t get_current_block_height(logos::CallError*) { return height; }
+    std::int64_t get_last_synced_block(logos::CallError*) { return synced; }
     std::int64_t sync_to_block(std::int64_t block, logos::CallError*, int) {
-        if (away) return 1;
+        ++syncs;
+        if (away || (most_blocks > 0 && block - synced > most_blocks)) return 1;
         synced = block;
+        if (synced < height) return 0;
         for (const auto& [id, state] : on_chain) private_accounts[id] = state;
         on_chain.clear();
         return 0;

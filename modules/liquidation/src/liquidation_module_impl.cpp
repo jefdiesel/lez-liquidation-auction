@@ -39,6 +39,8 @@ constexpr char SEQUENCER_ENV[] = "LIQUIDATION_SEQUENCER_RPC_URL";
 constexpr int PROOF_TIMEOUT_MILLISECONDS = 14400000;
 // A wallet that was closed for long has many blocks to read.
 constexpr int SYNC_TIMEOUT_MILLISECONDS = 1200000;
+// A block has at most 1 MiB and travels as base64, so this many always fit in an answer.
+constexpr std::int64_t BLOCKS_PER_REQUEST = 7;
 // A first run loads the programs.
 constexpr int DRY_RUN_TIMEOUT_MILLISECONDS = 300000;
 // The wallet reads every program and account from the network before it tries or sends a public
@@ -449,8 +451,20 @@ void LiquidationModuleImpl::syncPrivate() {
     logos::CallError call_error;
     const auto height = modules().lez_core.get_current_block_height(&call_error);
     if (!call_error.ok() || height <= 0) throw Failure("private_sync_failed");
-    if (modules().lez_core.sync_to_block(height, &call_error, SYNC_TIMEOUT_MILLISECONDS) != 0 || !call_error.ok())
-        throw Failure("private_sync_failed");
+    const auto sync = [&](std::int64_t block) {
+        return modules().lez_core.sync_to_block(block, &call_error, SYNC_TIMEOUT_MILLISECONDS) == 0 && call_error.ok();
+    };
+    if (sync(height)) return;
+    // The node refuses an answer above 10 MiB, which the wallet's 100 blocks at once can be. It
+    // never asks for more than it is told to read, so small steps get it through.
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(SYNC_TIMEOUT_MILLISECONDS);
+    if (!call_error.ok()) throw Failure("private_sync_failed");
+    auto block = modules().lez_core.get_last_synced_block(&call_error);
+    if (!call_error.ok()) throw Failure("private_sync_failed");
+    while (block < height) {
+        block = std::min<std::int64_t>(height, block + BLOCKS_PER_REQUEST);
+        if (std::chrono::steady_clock::now() > until || !sync(block)) throw Failure("private_sync_failed");
+    }
 }
 
 LogosMap LiquidationModuleImpl::privateHoldings() {
