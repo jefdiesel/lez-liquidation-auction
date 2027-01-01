@@ -67,6 +67,14 @@ proven() {
   pass "$description: $transaction (proof $((SECONDS - started)) s)"
   eventually "it is settled" applied receipt "$transaction"
 }
+# sent_openly <description> <request>: a transfer between public accounts, which needs no proof.
+sent_openly() {
+  local out transaction
+  out="$(module_call moveTokens "$2")" || out="{}"
+  transaction="$(jq -r '.result.transactionId // empty' <<<"$out")"
+  if [ -z "$transaction" ]; then echo "$out" >"$log"; fail "$1"; return; fi
+  eventually "$1" applied receipt "$transaction"
+}
 receipt() {
   module_call transactionStatus "json:{\"transactionId\":\"$1\"}" | jq -r .result.transactionStatus
 }
@@ -152,7 +160,10 @@ echo "# The owner claims to a private account"
 proven "vera can hold collateral" prepareHolding "$(request --arg a "$vera" --arg p "$payer" \
   '{accountId: $a, asset: "collateral", feePayerId: $p}')"
 rest="$lot"
-cli_run "dan claims to vera" 0 claim "$auction" --to "$vera" --payer "$payer" --yes --wait "$wait_secs"
+# He pays himself: the account that signs the claim is also the one the fee comes from.
+sent_openly "dan gets money for the fee" "$(request --arg b "$dan_id" --arg p "$payer" \
+  '{fromId: $p, toId: $b, asset: "native", amount: "100000000", feePayerId: $p}')"
+cli_run "dan claims to vera" 0 claim "$auction" --to "$vera" --payer "$dan_id" --yes --wait "$wait_secs"
 eventually "vera holds all of the rest" "$rest" held "$vera" collateral
 read_auction
 check "nothing is left" "lot == 0 && claimed == rest"

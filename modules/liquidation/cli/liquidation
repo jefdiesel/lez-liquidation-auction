@@ -5,7 +5,8 @@ It needs a running logoscore with lez_core (its wallet open) and liquidation_mod
 talks to it with logosctl. Amounts are whole numbers in the token's smallest unit.
 
 Exit codes: 0 it worked, 1 it was refused or failed and nothing was sent, or the network reverted
-it, 2 wrong usage, 3 it was sent and nobody knows yet what came of it.
+it, 2 wrong usage, 3 it was sent and nobody knows yet what came of it, 4 an earlier one was still
+noted: its outcome is shown, and this one was not sent.
 """
 
 import argparse
@@ -18,7 +19,7 @@ import time
 import uuid
 
 MODULE = "liquidation_module"
-DONE, FAILED, USAGE, UNKNOWN = 0, 1, 2, 3
+DONE, FAILED, USAGE, UNKNOWN, NOT_THIS_ONE = 0, 1, 2, 3, 4
 # A preview reads the network and runs the programs. A private one syncs the wallet first.
 CALL_SECONDS = 1500
 PROOF_SECONDS = 4 * 3600 + 600
@@ -27,6 +28,7 @@ BLOCKS_BEHIND = 3
 RATIO_ONE = 1_000_000_000
 
 EXPLAIN = {
+    "account_not_in_wallet": "The open wallet doesn't have that account.",
     "auction_over": "The auction is over.",
     "auction_running": "The auction is still running. The owner can claim when it is over.",
     "below_minimum": "It would buy less collateral than your minimum.",
@@ -37,11 +39,13 @@ EXPLAIN = {
     "insufficient_balance": "The account has less than that.",
     "nothing_to_claim": "Nothing is left to claim.",
     "not_scanned_yet": "The blocks were not read yet. Run `list` first.",
+    "other_chain": "The accounts are further back than when it was sent: this is another network.",
     "position_healthy": "This loan is not at risk.",
     "preview_changed": "The numbers changed since the preview.",
     "price_stale": "The price of the collateral is too old.",
     "private_payer_missing": "A private bid pays its own fee, or the payer would be named beside it.",
     "wallet_busy": "The wallet is making a proof. Try again when it is done.",
+    "wallet_unavailable": "The wallet isn't open, or has no accounts.",
 }
 
 
@@ -60,6 +64,7 @@ class NoAnswer(Exception):
 
 class Module:
     def __init__(self, logosctl, session):
+        self.session = os.path.realpath(session) if session else ""
         self.command = [logosctl] + (["--config-dir", session] if session else [])
 
     def call(self, method, request=None, seconds=CALL_SECONDS):
@@ -290,7 +295,13 @@ def look_at_nonces(module, notes, note):
     """Whether an account that signed has moved on since the module took the transaction, and the
     block that says so. It signs with the nonces of that moment, which another app can have moved
     after the note was written. So the first ones read afterwards count."""
-    now = module.read("accountNonces", {"accountIds": list(note["nonces"])})
+    request = {"accountIds": list(note["nonces"])}
+    if note.get("private"):
+        # Another wallet would take them for public ones, and ask the network about them.
+        request["privateIds"] = note["private"]
+    now = module.read("accountNonces", request)
+    if any(int(nonce) < int(note["nonces"][account]) for account, nonce in now["nonces"].items()):
+        raise Failure("other_chain")
     moved = {account: nonce for account, nonce in now["nonces"].items()
              if int(nonce) > int(note["nonces"][account])}
     if moved and not note.get("after"):
@@ -336,10 +347,16 @@ def settle_note(module, notes, seconds):
         note = notes.read()
         if note is None:
             return DONE
+        if note.get("session", module.session) != module.session:
+            print(f"The last one ({note['kind']}) was sent with --session {note['session'] or 'left out'}."
+                  " Ask there what came of it. Nothing else is sent until then.", file=sys.stderr)
+            return UNKNOWN
         try:
             known, status = outcome(module, notes, note)
         except Failure as failure:
             known, status = None, {"reason": failure.code}
+            if time.monotonic() >= deadline:
+                explain(failure)
         if known == "applied":
             notes.clear(note)
             say(f"Done: {note['transactionId']}. Fee paid: {status.get('feePaid') or '?'}.")
@@ -411,10 +428,13 @@ def wait_for_proof(module, notes, note, proof):
 def send(module, action, options):
     notes = Note(options.state)
     if notes.read() is not None:
+        # Never on to a new one from here: it can be the same command again, which did its work.
         known = settle_note(module, notes, 0)
         if notes.read() is not None:
             return known
-        say("That was the last one. Now this one.")
+        print("That was the last one. This one was not sent. Run it again if you still want it.",
+              file=sys.stderr)
+        return NOT_THIS_ONE
     if action.kind == "bid" and options.yes and "minimumCollateral" not in action.request:
         return usage("--yes needs --minimum: nobody else looks at the least you accept")
     preview = preview_of(module, action)
@@ -438,8 +458,9 @@ def send(module, action, options):
         action.request.setdefault("minimumCollateral", preview["suggestedMinimum"])
     agreed = {key: preview[key] for key in action.agreed_keys} | {"maximumFee": most}
     request = dict(action.request, agreed=agreed)
-    nonces = module.read("accountNonces", {"accountIds": action.signers(preview)})["nonces"]
-    note = {"id": uuid.uuid4().hex, "kind": action.kind, "nonces": nonces, "poll": options.poll}
+    signers = module.read("accountNonces", {"accountIds": action.signers(preview)})
+    note = {"id": uuid.uuid4().hex, "kind": action.kind, "nonces": signers["nonces"],
+            "private": signers.get("privateIds", []), "session": module.session, "poll": options.poll}
     if not notes.claim(note):
         return usage("Another run of this tool is sending. Wait for it, or ask with `status`.")
     try:

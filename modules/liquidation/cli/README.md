@@ -35,7 +35,7 @@ A bid from a private account pays its own fee and needs a public account for its
 
 ## Nothing is sent twice
 
-Before it sends, the tool writes a note, and it sends nothing else until the network has settled that transaction. A lost answer, Ctrl-C or a crash leaves the note behind: `status` finds out what came of it. `--forget` drops the note; do that only if you know that it can't go through any more. The note is in `~/.local/state/liquidation-cli` (`--state`), with the transaction id and the accounts that signed, a private one included. No key or password is in it. Use one folder for a wallet: two folders don't know of each other.
+Before it sends, the tool writes a note, and it sends nothing else until the network has settled that transaction. A lost answer, Ctrl-C or a crash leaves the note behind: `status` finds out what came of it. `--forget` drops the note; do that only if you know that it can't go through any more. Running the same command again is safe: while a note is there, the tool shows what came of the last one and sends nothing in the same run. The note is in `~/.local/state/liquidation-cli` (`--state`), with the transaction id and the accounts that signed, a private one included. No key or password is in it. Use one folder for a wallet: two folders don't know of each other. A note is only settled with the `--session` it was sent with.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -43,3 +43,4 @@ Before it sends, the tool writes a note, and it sends nothing else until the net
 | 1 | Refused, or failed, or reverted. After a revert only the fee is gone. |
 | 2 | Wrong usage, or another run is sending. |
 | 3 | Nobody knows for sure what came of it. `status` asks again. Look with `list` before you send it again. |
+| 4 | This one was not sent: an earlier one was still noted, and its outcome is shown. Run it again if you still want it. |

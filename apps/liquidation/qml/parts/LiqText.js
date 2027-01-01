@@ -345,9 +345,11 @@ function explain(code, reason) {
     case "transaction_reverted":
         return qsTr("It was in a block, but the program refused it by then. Nothing else happened: no tokens moved, and only the network fee is gone.")
     case "submission_unknown":
-        return qsTr("The wallet didn't say whether the transaction was sent. It may still go through. The app keeps checking, and sends nothing else until it knows.")
+        return qsTr("The wallet didn't say whether the transaction was sent. It may still go through, or the network may have refused it. The app keeps checking, and sends nothing else until it knows.")
     case "inclusion_timeout":
         return qsTr("No confirmation yet. The network doesn't answer, or it hasn't taken the transaction for unusually long. It was sent and may still go through. The app keeps checking, and sends nothing else until it knows.")
+    case "still_working":
+        return qsTr("This computer is still making the proof for this, from before the app was closed. Nothing is sent before the proof is done. The app waits for it, and sends nothing else until then.")
     case "restored":
         return qsTr("The app was closed before it had a result for this. It may have been sent. It is checking what became of it, and sends nothing else until it knows.")
     case "receipt_unavailable":

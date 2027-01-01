@@ -655,6 +655,10 @@ LogosMap LiquidationModuleImpl::accountNonces(const LogosMap& request) {
         std::map<std::string, std::string> counted;
         if (!asked.empty()) {
             const auto owned = privateIds();
+            // What another wallet, or this one earlier, said is private.
+            for (const auto& id : request.value("privateIds", json::array()))
+                if (!id.is_string() || owned.count(normalizeAccountId(id.get<std::string>())) == 0)
+                    throw Failure("account_not_in_wallet");
             json open = json::array();
             for (const auto& id : input["ids"]) {
                 if (owned.count(id.get<std::string>()) != 0) counted[id.get<std::string>()] = "";
@@ -669,11 +673,15 @@ LogosMap LiquidationModuleImpl::accountNonces(const LogosMap& request) {
         }
         const json read = callFfi(liquidation_nonces, input);
         json nonces = json::object();
+        json hidden = json::array();
         for (const auto& [name, hex] : asked) {
             const auto count = counted.find(hex);
+            if (count != counted.end()) hidden.push_back(name);
             nonces[name] = count == counted.end() ? read.at("nonces").at(hex) : json(count->second);
         }
-        return publicOk({{"nonces", std::move(nonces)}, {"block", read.at("block")}});
+        return publicOk({{"nonces", std::move(nonces)},
+                         {"privateIds", std::move(hidden)},
+                         {"block", read.at("block")}});
     });
 }
 
@@ -708,7 +716,7 @@ LogosMap LiquidationModuleImpl::tokenHoldings(const LogosMap& request) {
     return guarded([&]() -> LogosMap {
         const auto ids = request.is_object() ? request.find("accountIds") : request.end();
         if (!request.is_object() || ids == request.end() || !ids->is_array()) throw Failure("bad_request");
-        const auto owned = privateIds();
+        const auto owned = ids->empty() ? std::set<std::string>() : privateIds();
         json input = settings(true);
         input["ids"] = *ids;
         input["privateAccounts"] = json::array();
@@ -765,11 +773,15 @@ LogosMap LiquidationModuleImpl::sendPrivately(const LogosMap& plan, const std::s
     const auto root = plan.at("rootMention").get<std::uint64_t>();
     const bool private_payer = owned.count(payer) != 0;
     if (!private_payer) {
-        // A public payer signs too. It may take no other part.
-        bool signs = false;
+        // A public payer signs too. The wallet finds what it holds only when it is named under the
+        // native token, whatever else it is named under: an owner can pay for the own claim.
+        bool named = false;
         for (std::size_t i = 0; i < accounts.size(); ++i)
-            if (accounts[i] == payer) signs = grants[i] = true;
-        if (!signs) {
+            if (accounts[i] == payer) {
+                grants[i] = true;
+                named = named || programs[i] == NATIVE_PROGRAM;
+            }
+        if (!named) {
             accounts.push_back(payer);
             programs.push_back(NATIVE_PROGRAM);
             grants.push_back(true);
@@ -904,7 +916,13 @@ void LiquidationModuleImpl::addDryRun(LogosMap& preview, const LogosMap& plan, c
     }
     if (reason.empty()) {
         try {
-            if (payerIsShort(payer, held, !private_payer)) {
+            // A proof takes minutes, in which the price can rise to all that is signed for. The
+            // wallet's own run doesn't say that the payer is short.
+            const auto accounts = plan.at("accountIds").get<std::vector<std::string>>();
+            const bool proven = std::any_of(accounts.begin(), accounts.end(),
+                                            [&](const auto& id) { return owned.count(id) != 0; });
+            const auto needed = proven && !private_payer ? jsonString(preview["fee"], "maximum") : held;
+            if (payerIsShort(payer, needed, !private_payer)) {
                 preview["accepted"] = false;
                 preview["refusals"] = payerShort();
                 return;
@@ -980,11 +998,13 @@ std::vector<std::string> LiquidationModuleImpl::walletAccounts(bool are_public) 
 }
 
 // The sequencer is never asked about one of these, so none may be missing. The wallet's list is
-// also empty while it isn't open. So whatever was private once stays so, also after a restart.
+// also empty while it isn't open: then nobody can say, and nothing is asked. Whatever was private
+// once stays so, also after a restart.
 std::set<std::string> LiquidationModuleImpl::privateIds() {
     std::vector<std::string> held;
     try {
         held = walletAccounts(false);
+        if (held.empty() && walletAccounts(true).empty()) throw Failure("wallet_unavailable");
     } catch (const Failure& failure) {
         if (std::string(failure.what()) != "wallet_busy") throw;
     }

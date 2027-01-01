@@ -160,7 +160,9 @@ void LiquidationUiBackend::onContextReady()
         [this](const QString& kind, QVariantMap& context) { return submit(kind, context); },
         [this](const QString& id) {
             return m_logos->liquidation_module.transactionStatus({ { QStringLiteral("transactionId"), id } });
-        } });
+        },
+        {},
+        [this](const QVariantMap& context) { return resumeProof(text(context, "proofId")); } });
     m_flow->setParent(this);
     connect(m_flow.get(), &OperationFlow::changed, this, &LiquidationUiBackend::showFlow);
     connect(m_flow.get(), &OperationFlow::settled, this,
@@ -787,7 +789,7 @@ QVariantMap LiquidationUiBackend::previewAction(QVariantMap request)
     return result;
 }
 
-QVariantMap LiquidationUiBackend::submit(const QString& kind, const QVariantMap& context)
+QVariantMap LiquidationUiBackend::submit(const QString& kind, QVariantMap& context)
 {
     const QVariantMap request = context.value(QStringLiteral("request")).toMap();
     // The nonces were read since the click was checked. The module asks for the balance itself.
@@ -813,9 +815,42 @@ QVariantMap LiquidationUiBackend::submit(const QString& kind, const QVariantMap&
         return errorResult(QStringLiteral("not_sent:") + error);
     if (text(result, "error") == QStringLiteral("dry_run_failed"))
         return errorResult(QStringLiteral("dry_run_failed"), text(result, "feeErrorMessage"));
-    if (const QString proof = text(result, "proofId"); !proof.isEmpty())
+    if (const QString proof = text(result, "proofId"); !proof.isEmpty()) {
+        // The module goes on with it when this app is closed, and knows it by this name.
+        context[QStringLiteral("proofId")] = proof;
+        m_flow->remember(QStringLiteral("proofId"), proof);
         return waitForProof(proof);
+    }
     return result;
+}
+
+// What a proof that ended says to the flow: the transaction, why nothing was sent, or nothing.
+QVariantMap LiquidationUiBackend::proofOutcome(const QVariantMap& status)
+{
+    const QString failure = text(status, "error");
+    if (failure == QStringLiteral("would_revert"))
+        return errorResult(QStringLiteral("not_sent:refused_after_proof"));
+    if (failure == QStringLiteral("fee_payer_short"))
+        return errorResult(QStringLiteral("not_sent:fee_payer_short"));
+    // The module was started again meanwhile, or never answered: it may have been sent.
+    if (failure == QStringLiteral("proof_not_found") || failure == QStringLiteral("submission_unknown"))
+        return {};
+    return status;
+}
+
+QVariantMap LiquidationUiBackend::resumeProof(const QString& id)
+{
+    if (id.isEmpty())
+        return {};
+    logos::CallError error;
+    const QVariantMap status = m_logos->liquidation_module.proofStatus(
+        { { QStringLiteral("proofId"), id } }, &error, Timeout(READ_TIMEOUT_MILLISECONDS));
+    const QString state = text(status, "state");
+    if (error.ok() && state == QStringLiteral("proving"))
+        return { { QStringLiteral("state"), QStringLiteral("working") } };
+    // Only the proof's own end says anything. Any other error is about the question.
+    return error.ok() && (state == QStringLiteral("sent") || state == QStringLiteral("failed"))
+        ? proofOutcome(status) : QVariantMap();
 }
 
 QVariantMap LiquidationUiBackend::waitForProof(const QString& id)
@@ -851,15 +886,8 @@ QVariantMap LiquidationUiBackend::waitForProof(const QString& id)
     m_proving = false;
     m_provingSeconds = 0;
     syncWalletState();
-    const QString failure = text(status, "error");
-    if (failure == QStringLiteral("would_revert"))
-        return errorResult(QStringLiteral("not_sent:refused_after_proof"));
-    if (failure == QStringLiteral("fee_payer_short"))
-        return errorResult(QStringLiteral("not_sent:fee_payer_short"));
-    // The module was started again meanwhile, or never answered: it may have been sent.
-    if (status.isEmpty() || failure == QStringLiteral("proof_not_found"))
-        return errorResult(QStringLiteral("submission_unknown"));
-    return status;
+    const QVariantMap outcome = proofOutcome(status);
+    return outcome.isEmpty() ? errorResult(QStringLiteral("submission_unknown"), text(status, "reason")) : outcome;
 }
 
 QVariantMap LiquidationUiBackend::startAction(QVariantMap request)

@@ -849,6 +849,36 @@ private slots:
         QCOMPARE(chain.accepted.size(), 1);
     }
 
+    // Only the app was closed: the module went on with the proof, and sends it.
+    void aProofThatGoesOnWithoutTheAppIsFoundAgain()
+    {
+        walletHasPrivate = true;
+        LogosModules modules;
+        FakeChain& chain = modules.chain;
+        chain.hiddenStablecoins = 500;
+        for (const bool fails : { false, true }) {
+            {
+                App app(modules);
+                app.ready();
+                QTRY_VERIFY(app.backend->privateRead());
+                chain.proofLeft = 1000000;
+                QCOMPARE(text(app.press(app.privateBid(60, 55)), "status"), QStringLiteral("ok"));
+                QTimer::singleShot(80, qApp, [&] { app.backend.reset(); });
+                QTRY_VERIFY(!app.backend);
+            }
+            App next(modules);
+            QTRY_COMPARE(next.error(), QStringLiteral("still_working"));
+            QVERIFY(!next.backend->flow().value(QStringLiteral("canStopWaiting")).toBool());
+            if (fails)
+                chain.proofFails = QStringLiteral("would_revert");
+            chain.proofLeft = 0;
+            QTRY_COMPARE(next.state(), fails ? QStringLiteral("failed") : QStringLiteral("done"));
+            QCOMPARE(next.error(), fails ? QStringLiteral("not_sent:refused_after_proof") : QString());
+            QCOMPARE(chain.accepted.size(), 1);
+        }
+        QCOMPARE(chain.proofs, 2);
+    }
+
     void aPrivateAccountIsPreparedAndFilled()
     {
         walletHasPrivate = true;

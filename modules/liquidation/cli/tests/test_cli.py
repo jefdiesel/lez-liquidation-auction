@@ -9,7 +9,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = os.path.join(HERE, "..", "liquidation")
-DONE, FAILED, USAGE, UNKNOWN = 0, 1, 2, 3
+DONE, FAILED, USAGE, UNKNOWN, NOT_THIS_ONE = 0, 1, 2, 3, 4
 
 
 def ok(**fields):
@@ -159,6 +159,40 @@ class Cli(unittest.TestCase):
         self.answers({"accountNonces": [nonces(payer="2", purse="2")]})
         self.assertIn("can't go through any more, or it did", self.run_tool("status", code=UNKNOWN))
         self.assertIsNone(self.note())
+
+    def test_the_same_command_again_does_not_send_a_second_one(self):
+        sent = {"previewBid": [BID], "placeBid": [ok(transactionId="aa")]}
+        late = {"accountNonces": [nonces(payer="1", purse="2")], "transactionStatus": [PENDING]}
+        again = ("--yes", "--minimum", "1")
+        self.answers({**sent, **late})
+        self.bid(*again, code=UNKNOWN)
+        # It was included meanwhile. Whoever waited for it runs the same command.
+        self.answers({**sent, "transactionStatus": [APPLIED]})
+        shown = self.bid(*again, code=NOT_THIS_ONE)
+        self.assertIn("Done: aa", shown)
+        self.assertIn("This one was not sent", shown)
+        self.assertEqual(self.calls("placeBid", "previewBid"), [])
+        # The same when its answer was lost.
+        self.answers({**sent, **late, "placeBid": ["silence"]})
+        self.bid(*again, code=UNKNOWN)
+        self.answers({**sent, "accountNonces": [nonces(payer="2", purse="3")]})
+        self.bid(*again, code=NOT_THIS_ONE)
+        self.assertEqual(self.calls("placeBid"), [])
+        self.assertIsNone(self.note())
+
+    def test_a_note_belongs_to_its_session_and_names_its_private_accounts(self):
+        self.answers({"previewBid": [BID], "placeBid": ["silence"],
+                      "accountNonces": [ok(nonces={"payer": "1", "purse": "2"}, block=5,
+                                           privateIds=["purse"])]})
+        self.bid("--change-to", "purse", "--yes", "--minimum", "1", code=UNKNOWN)
+        self.assertEqual(self.calls("accountNonces")[-1][1],
+                         {"accountIds": ["payer", "purse"], "privateIds": ["purse"]})
+        self.answers({"accountNonces": [nonces(payer="2", purse="2")]})
+        self.assertIn("Ask there", self.run_tool("--session", "/another", "status", code=UNKNOWN))
+        self.assertEqual(self.calls(), [])
+        self.answers({"accountNonces": [nonces(payer="0", purse="2")]})
+        self.assertIn("another network", self.run_tool("status", code=UNKNOWN))
+        self.assertIsNotNone(self.note())
 
     def test_a_note_that_cannot_be_read_stops_the_next_one(self):
         os.makedirs(self.state)

@@ -103,10 +103,13 @@ private:
     QString payerProblem(const QString& payer) const;
     QString chosenPayerProblem() const;
     bool isOpen() const;
-    QVariantMap submit(const QString& kind, const QVariantMap& context);
+    QVariantMap submit(const QString& kind, QVariantMap& context);
     // Waits while the wallet makes a proof and sends it, and gives what the module would have
     // answered to a public transaction. The app goes on meanwhile.
     QVariantMap waitForProof(const QString& id);
+    static QVariantMap proofOutcome(const QVariantMap& status);
+    // The same about a proof that an earlier run of the app started.
+    QVariantMap resumeProof(const QString& id);
 
     // modules(), shared with the wallet provider. Set in onContextReady().
     LogosModules* m_logos = nullptr;

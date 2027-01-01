@@ -637,7 +637,7 @@ LOGOS_TEST(nothing_is_sent_for_an_account_the_wallet_does_not_hold) {
     // Anyone may liquidate: only the payer signs.
     LOGOS_ASSERT_EQ(f.module.liquidate(f.liquidation()).at("transactionId"), json(TX));
     f.wallet().inventory = json::array();
-    LOGOS_ASSERT_EQ(f.module.liquidate(f.liquidation()).at("error"), json("account_not_in_wallet"));
+    LOGOS_ASSERT_EQ(f.module.liquidate(f.liquidation()).at("error"), json("wallet_unavailable"));
     auto request = f.liquidation();
     request.erase("feePayerId");
     LOGOS_ASSERT_EQ(f.module.liquidate(request).at("error"), json("invalid_fee_payer"));
@@ -871,6 +871,28 @@ LOGOS_TEST(a_closed_wallet_does_not_make_a_private_account_a_public_one) {
     std::filesystem::remove_all(folder);
 }
 
+LOGOS_TEST(a_closed_wallet_says_nothing_about_an_account_never_seen) {
+    PrivateFixture f;
+    std::string folder = (std::filesystem::temp_directory_path() / "liquidation-XXXXXX").string();
+    LOGOS_ASSERT(mkdtemp(folder.data()) != nullptr);
+    f.module._logosCoreSetContext_("", "test", folder);
+    const auto inventory = std::exchange(f.wallet().inventory, json::array());
+    LOGOS_ASSERT_EQ(f.module.previewBid(f.privateBid()).at("error"), json("wallet_unavailable"));
+    LOGOS_ASSERT_EQ(f.module.accountNonces({{"accountIds", {fixture::BIDDER}}}).at("error"), json("wallet_unavailable"));
+    LOGOS_ASSERT_EQ(f.module.tokenHoldings({{"accountIds", {fixture::BIDDER}}}).at("error"), json("wallet_unavailable"));
+    LOGOS_ASSERT_EQ(f.module.tokenHoldings({{"accountIds", json::array()}}).at("status"), json("ok"));
+    // Another wallet doesn't know it either, but whoever asks says that it is private.
+    f.wallet().inventory = json::array({{{"account_id", fixture::PAYER_HEX}, {"is_public", true}}});
+    const LogosMap told{{"accountIds", {fixture::BIDDER}}, {"privateIds", {fixture::BIDDER}}};
+    LOGOS_ASSERT_EQ(f.module.accountNonces(told).at("error"), json("account_not_in_wallet"));
+    LOGOS_ASSERT(f.sequencer.asked.count(fixture::BIDDER) == 0);
+    f.wallet().inventory = inventory;
+    const auto read = f.module.accountNonces({{"accountIds", {fixture::PAYER, fixture::BIDDER}}});
+    LOGOS_ASSERT(read.at("privateIds") == json::array({fixture::BIDDER}));
+    LOGOS_ASSERT_EQ(f.module.accountNonces(told).at("status"), json("ok"));
+    std::filesystem::remove_all(folder);
+}
+
 LOGOS_TEST(a_request_that_comes_in_while_the_wallet_answers_does_not_hang) {
     Fixture f;
     bool nested = false;
@@ -902,6 +924,7 @@ LOGOS_TEST(a_private_payer_without_money_is_told_so) {
 
 LOGOS_TEST(a_claim_to_a_private_account_is_public_but_for_the_account) {
     PrivateFixture f;
+    f.wallet().balance = "4000000";
     f.makePrivate(fixture::REWARD, fixture::REWARD_HEX);
     f.wallet().dry_run_reply = dryRun(nullptr).dump();
     const LogosMap request{{"auctionId", fixture::AUCTION}, {"toId", fixture::REWARD}, {"feePayerId", fixture::PAYER}};
@@ -909,6 +932,11 @@ LOGOS_TEST(a_claim_to_a_private_account_is_public_but_for_the_account) {
     LOGOS_ASSERT_EQ(owner, json(OWNER));
     LOGOS_ASSERT_EQ(f.module.claimCollateral(request).at("error"), json("account_not_in_wallet"));
     f.wallet().inventory.push_back({{"account_id", OWNER_HEX}, {"is_public", true}});
+    // Enough for the fee now, but not for what it can become while this is proven.
+    f.wallet().balance = "3999999";
+    LOGOS_ASSERT_EQ(f.module.claimCollateral(request).at("refusals").at(0).at("code"), json("fee_payer_short"));
+    LOGOS_ASSERT(f.wallet().submissions.empty());
+    f.wallet().balance = "4000000";
     const auto claimed = f.module.claimCollateral(request);
     LOGOS_ASSERT_EQ(claimed.at("status"), json("ok"));
     LOGOS_ASSERT(claimed.contains("proofId"));
@@ -923,6 +951,22 @@ LOGOS_TEST(a_claim_to_a_private_account_is_public_but_for_the_account) {
     LOGOS_ASSERT(f.sequencer.asked.count(fixture::REWARD) == 0);
     auto paid_privately = request;
     paid_privately["feePayerId"] = fixture::BIDDER;
+    f.answer("");
+    // An owner who pays is named twice: for the claim, and for the money that pays the fee.
+    auto paid_by_owner = request;
+    paid_by_owner["feePayerId"] = OWNER_HEX;
+    LOGOS_ASSERT(f.module.claimCollateral(paid_by_owner).contains("proofId"));
+    const auto& sent = f.wallet().submissions.back();
+    LOGOS_ASSERT_EQ(sent.programs.back(), std::string(64, '0'));
+    LOGOS_ASSERT_EQ(json::parse(sent.accounts.back()).at("account_id"), json(OWNER_HEX));
+    std::size_t named = 0;
+    for (const auto& account : sent.accounts) {
+        const auto described = json::parse(account);
+        if (described.at("account_id") != OWNER_HEX) continue;
+        ++named;
+        LOGOS_ASSERT_EQ(described.at("kind"), json("public"));
+    }
+    LOGOS_ASSERT_EQ(named, std::size_t{2});
     f.answer("");
     LOGOS_ASSERT_EQ(f.module.previewClaim(paid_privately).at("error"), json("private_payer_not_possible"));
 }
@@ -942,6 +986,7 @@ LOGOS_TEST(a_send_answered_too_late_may_have_gone_out) {
 
 LOGOS_TEST(a_private_account_is_prepared_and_filled) {
     PrivateFixture f;
+    f.wallet().balance = "4000000";
     const auto held = f.module.privateHoldings();
     LOGOS_ASSERT_EQ(held.at("status"), json("ok"));
     LOGOS_ASSERT_EQ(held.at("accounts").size(), std::size_t{1});
