@@ -9,6 +9,14 @@
 //   testnet-auction.mjs <app> private-in|private-out <loan> <amount> [native]
 //   testnet-auction.mjs <app> private-bid <loan> <amount>
 //   testnet-auction.mjs <app> private-claim <loan>
+//   testnet-auction.mjs <app> private-bid-left <loan> <amount>    presses, and ends while it is proven
+//   testnet-auction.mjs <app> private-bid-again <loan> <amount>   once the app was killed there and started again
+//
+// AUCTION_PAYER is the one of the accounts that pays the fee, `pay` if left out. AUCTION_EXPECT is
+// what must be so before anything is pressed: {"nonces": {name: n}, "tokens": {name: n}, "native": {name: n},
+// "nativeAtLeast": {name: n}, "mostFee": n, "covered": n}, the last one the debt the auction's bids
+// have paid. Otherwise nothing is sent. What the fee payer has must be what the last step left it.
+// The pictures don't name a private account.
 //
 // <app> is <name>:<inspector port>:<width>x<height> of a Basecamp with that wallet and the
 // variables basecamp.env of local-chain.sh has. AUCTION_ACCOUNTS is a JSON file with the accounts
@@ -20,7 +28,7 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { App, ensure, equal, network, sleep } from "./app.mjs";
+import { App, ensure, equal, group, network, sleep } from "./app.mjs";
 
 const [spec, action, loan, amount] = process.argv.slice(2);
 const output = resolve(process.env.AUCTION_OUTPUT);
@@ -43,15 +51,85 @@ async function patiently(call) {
 }
 const balances = async () => Object.fromEntries(await Promise.all(Object.entries(app.who).filter(([name]) => name !== "pay")
   .map(async ([name, id]) => [name, await patiently(() => chain.balance(id))])));
+// A picture names no private account: what does is not painted meanwhile.
+const picture = app.shot.bind(app);
+const NAMED = (ids, opacity) => `(function () {
+  var ids = ${JSON.stringify(ids)}, found = 0;
+  function walk(it) {
+    if (typeof it.text === "string" && ids.some(function (id) { return it.text.indexOf(id) >= 0 })) { it.opacity = ${opacity}; ++found; }
+    for (var i = 0; i < it.children.length; i++) walk(it.children[i]);
+  }
+  walk(this);
+  return found;
+}).call(this)`;
+app.shot = async (name) => {
+  const ids = (await app.state("backend ? backend.privateAccounts : []").catch(() => null) ?? []).map((one) => one.id.slice(0, 6));
+  if (ids.length === 0) return picture(name);
+  const root = await app.shown("liquidationApp");
+  await app.evaluate(root, NAMED(ids, 0));
+  await sleep(150);
+  try { await picture(name); } finally { await app.evaluate(root, NAMED(ids, 1)); }
+};
 const shot = (name) => app.look(`${app.name}-${action}-${name}`);
 
 // Everything private is proven on this machine first. `paid` is how many transactions the public fee
 // payer sends: none for what a private account pays for itself.
 const PROOF = 4 * 3600 * 1000;
 const hidden = () => app.state("backend.privateAccounts");
+const payer = process.env.AUCTION_PAYER || "pay";
+const native = async (id) => {
+  const state = (await chain.rpc("getAccount", id)).data.actor_states?.["1".repeat(32)];
+  return state ? Buffer.from(state).readBigUInt64LE(0) : 0n;
+};
+const expected = JSON.parse(process.env.AUCTION_EXPECT || "{}");
+const lastFile = join(output, "last.json");
+const last = existsSync(lastFile) ? JSON.parse(readFileSync(lastFile, "utf8")) : {};
+// The auction as the network has it: borsh, as programs/liquidation/core has it.
+async function auctionNow() {
+  const id = (await app.state("root.auctions")).find((one) => one.positionId === loan).auctionId;
+  const states = Object.values((await patiently(() => chain.rpc("getAccount", id))).data.actor_states ?? {}).map((one) => Buffer.from(one));
+  const data = states.find((one) => one.length === 290);
+  ensure(data, "the network has no auction there");
+  const number = (at) => data.readBigUInt64LE(at) | (data.readBigUInt64LE(at + 8) << 64n);
+  const [seized, , sold, claimed, debt, covered, shortfall] = [0, 1, 2, 3, 4, 5, 6].map((n) => String(number(177 + 16 * n)));
+  return { seized, sold, claimed, debt, covered, shortfall };
+}
+async function asExpected(button) {
+  if (expected.covered !== undefined) {
+    const auction = await auctionNow();
+    equal(auction.covered, String(expected.covered), "what the auction's bids have paid, on the network");
+    ensure(BigInt(auction.sold) < BigInt(auction.seized), "the auction is over");
+    if (action.startsWith("private-bid")) ensure(BigInt(auction.debt) - BigInt(auction.covered) >= BigInt(amount), "less is left than the bid");
+  }
+  if (last[app.name]?.[payer] !== undefined)
+    equal(String(await patiently(() => native(app.who[payer]))), last[app.name][payer], `what ${payer} has for fees, against the last step`);
+  for (const [what, read] of [["nonces", chain.nonce], ["tokens", chain.balance], ["native", native]])
+    for (const [name, value] of Object.entries(expected[what] || {}))
+      equal(String(await patiently(() => read(app.who[name]))), String(value), `${what} of ${name} before it`);
+  for (const [name, value] of Object.entries(expected.nativeAtLeast || {})) {
+    const has = await patiently(() => native(app.who[name]));
+    ensure(has >= BigInt(value), `${name} has ${has} for the fees, and needs ${value}`);
+  }
+  const most = BigInt(await app.get(button.replace("Button", "FeeMaximum"), "full"));
+  console.log(`${action}: the highest fee shown is ${most}`);
+  if (expected.mostFee !== undefined) ensure(most <= BigInt(expected.mostFee), `the highest fee is ${most}`);
+}
+async function paidBy(name) {
+  const id = app.who[name];
+  const hex = (() => {
+    let number = 0n;
+    for (const letter of id) number = number * 58n + BigInt("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".indexOf(letter));
+    return number.toString(16).padStart(64, "0");
+  })();
+  const chosen = async () => (await app.state("backend.feePayerId")).toLowerCase() === hex;
+  if (await chosen()) return;
+  await app.evaluate(await app.shown("liquidationApp"), `(function () { runtime.watch(backend.setFeePayer("${hex}"), function () {}, function () {}); return true; }).call(this)`);
+  await app.until("the fee payer", chosen, 60000);
+}
 async function send(button, { proof = false, paid = 1 } = {}) {
-  const look = async () => ({ nonce: await patiently(() => chain.nonce(app.who.pay)), ...(await balances()),
-    ...(proof ? { private: await hidden() } : {}) });
+  const look = async () => ({ nonce: await patiently(() => chain.nonce(app.who[payer])), ...(await balances()),
+    ...(proof ? { private: await hidden() } : {}), fees: await patiently(() => native(app.who[payer])) });
+  await asExpected(button);
   const before = await look();
   await shot("1-before");
   const began = Date.now();
@@ -76,7 +154,8 @@ async function send(button, { proof = false, paid = 1 } = {}) {
   const after = await look();
   record.push({ action, app: app.name, loan, amount, state: flow.state, error: flow.error, seconds: Math.round((Date.now() - began) / 1000), handedOver,
     id: step.transactionId, ...sent, before, after, time: new Date().toISOString() });
-  writeFileSync(file, JSON.stringify(record, (_, value) => (typeof value === "bigint" ? String(value) : value), 1));
+  writeFileSync(file, plain(record));
+  writeFileSync(lastFile, plain({ ...last, [app.name]: { ...last[app.name], [payer]: after.fees } }));
   console.log(`${action}: ${flow.state} ${flow.error} ${step.transactionId} block ${sent.block}`);
   equal(flow.state, "done", action);
   equal(sent.receipt?.success, true, "the network's receipt");
@@ -93,11 +172,23 @@ async function openPrivate() {
   if ((await app.find("liqPrivateOpen")) !== null) await app.click("liqPrivateOpen");
 }
 const pick = async (name, index) => app.evaluate(await app.reveal(name), `(function () { this.currentIndex = ${index}; this.activated(${index}); return true; }).call(this)`);
-async function pickPrivate(name) {
-  const index = await app.get(name, 'Array.from(model).findIndex(function (row) { return row.indexOf("Private") === 0 })');
-  ensure(index >= 0, "no private account to choose");
+// The private account with the most of the token, or that can hold it at all.
+async function pickPrivate(name, token) {
+  const able = (await hidden()).filter((one) => (one[token] ?? "") !== "").sort((a, b) => (BigInt(b[token]) > BigInt(a[token]) ? 1 : -1));
+  ensure(able.length > 0, "no private account to choose");
+  const wanted = `Private ${able[0].id.slice(0, 6)}`;
+  const index = await app.get(name, `Array.from(model).findIndex(function (row) { return row.indexOf("${wanted}") === 0 })`);
+  ensure(index >= 0, "the private account isn't offered");
   await pick(name, index);
-  await app.holds(name, 'displayText.indexOf("Private") === 0');
+  await app.holds(name, `displayText.indexOf("${wanted}") === 0`);
+}
+// The last step may have left a private account in it.
+async function pickPublic(name) {
+  if ((await app.find(name)) === null) return;
+  const index = await app.get(name, 'Array.from(model).findIndex(function (row) { return row.indexOf("Private") !== 0 })');
+  ensure(index >= 0, "no public account to choose");
+  await pick(name, index);
+  await app.holds(name, 'displayText.indexOf("Private") !== 0');
 }
 async function move(into) {
   await openPrivate();
@@ -108,6 +199,15 @@ async function move(into) {
   await send("liqPrivateSendButton", { proof: true, paid: into ? 1 : 0 });
   await shot("3-done");
 }
+
+async function fillPrivateBid() {
+  await openAuction();
+  await app.until("the private accounts to be read", () => app.state("backend.privateRead === true"), 400000, 1000);
+  await pickPrivate("liqPayFrom", "stablecoins");
+  await app.type("liqPay", group(amount));
+  await app.holds("liqBidButton", "enabled", 700000);
+}
+const plain = (value) => JSON.stringify(value, (_, one) => (typeof one === "bigint" ? String(one) : one), 1);
 
 const steps = {
   async ready() {
@@ -126,6 +226,7 @@ const steps = {
   },
   async bid() {
     await openAuction();
+    await pickPublic("liqPayFrom");
     const offered = amount === "rest" ? amount : BigInt(amount);
     const { least } = await app.prepareBid(offered);
     const { before, after } = await send("liqBidButton");
@@ -138,6 +239,7 @@ const steps = {
   },
   async claim() {
     await openAuction();
+    await pickPublic("liqClaimTo");
     await app.holds("liqClaimButton", "enabled", 300000);
     const claim = BigInt(await app.get("liqClaimAmount", "full"));
     const { before, after } = await send("liqClaimButton");
@@ -147,9 +249,13 @@ const steps = {
   },
   async "private-account"() {
     await openPrivate();
-    if ((await app.find("liqPrivateAccount")) === null) {
+    // One that holds tokens already has nothing to prepare: another one then.
+    if ((await app.find("liqPrivatePrepare")) === null) {
+      const had = (await hidden()).map((one) => one.id);
       await app.click("liqPrivateCreate");
-      await app.shown("liqPrivateAccount", 120000);
+      const fresh = await app.until("the new account", async () => (await hidden()).find((one) => !had.includes(one.id)), 120000);
+      await app.holds("liqPrivateAccount", `full === "${fresh.id}"`);
+      await app.shown("liqPrivatePrepare", 60000);
     }
     await app.holds("liqPrivateSendButton", "enabled", 700000);
     await send("liqPrivateSendButton", { proof: true });
@@ -157,11 +263,64 @@ const steps = {
   },
   async "private-in"() { await move(true); },
   async "private-out"() { await move(false); },
-  async "private-bid"() {
+  async "private-bid-left"() {
+    await fillPrivateBid();
+    await asExpected("liqBidButton");
+    const left = { block: await patiently(chain.height), auction: await auctionNow(), nonce: await patiently(() => chain.nonce(app.who[payer])),
+      ...(await balances()), private: await hidden() };
+    await shot("1-before");
+    await app.click("liqBidButton");
+    await app.until("the proof to begin", async () => (await app.flow()).provingSeconds !== undefined, 400000, 100);
+    // Either after a while, or when a file is there (a network that doesn't answer writes it).
+    if (process.env.AUCTION_LEAVE_WHEN) await app.until("the moment to leave", () => existsSync(process.env.AUCTION_LEAVE_WHEN), 400000, 50);
+    else await sleep(Number(process.env.AUCTION_LEAVE_AFTER_MS ?? 20000));
+    const flow = await app.flow();
+    ensure(flow.provingSeconds !== undefined, "the proof was done before the app could be left");
+    writeFileSync(join(output, "left.json"), plain(left));
+    console.log(`left while proving, after ${flow.provingSeconds} s, at block ${left.block}`);
+  },
+  async "private-bid-again"() {
+    const left = JSON.parse(readFileSync(join(output, "left.json"), "utf8"));
+    await app.until("three more blocks", async () => (await chain.height()) >= left.block + 3, PATIENCE, 5000);
+    const now = async () => ({ block: left.block, auction: await auctionNow(), nonce: await patiently(() => chain.nonce(app.who[payer])), ...(await balances()), private: await hidden() });
+    const same = async (when) => equal(plain(await now()), plain(left), `what the accounts and the auction have ${when}`);
     await openAuction();
-    await pickPrivate("liqPayFrom");
-    await app.type("liqPay", group(amount));
-    await app.holds("liqBidButton", "enabled", 700000);
+    await app.until("the private accounts to be read", () => app.state("backend.privateRead === true"), 400000, 1000);
+    const flow = await app.flow();
+    equal(`${flow.state} ${flow.error}`, "unknown restored", "what the app says after the start");
+    equal(await app.get("liqBidButton", "enabled"), false, "a second bid beside it can be pressed");
+    await shot("1-found-again");
+    const sent = (await auctionNow()).covered !== left.auction.covered;
+    const held = (all) => all.private.reduce((sum, one) => sum + BigInt(one.stablecoins || 0), 0n);
+    if (!sent) await same("after the start");
+    else {
+      // It went out before the app was ended. It must be this one and nobody else's, and then
+      // there is no second.
+      await app.until("the private account's new state", async () => held(await now()) !== held(left), 300000, 2000);
+      const found = await now();
+      equal(BigInt(found.auction.covered) - BigInt(left.auction.covered), BigInt(amount), "what was bid meanwhile");
+      equal(held(left) - held(found), BigInt(amount), "what the private account paid meanwhile");
+      equal(BigInt(found.own) - BigInt(left.own), BigInt(found.auction.sold) - BigInt(left.auction.sold), "collateral received for it");
+      equal(found.nonce, left.nonce, "the public account's nonce");
+    }
+    await app.click("liqFlowStop", 600000);
+    await app.gone("liqFlow");
+    await app.shown("liqEarlierNotice");
+    await shot("2-stopped-waiting");
+    if (sent) {
+      const says = await app.get("liqEarlierNotice", "message");
+      ensure(/may have gone through already|was carried out/.test(says), says);
+      console.log("TAKEN UP: it was sent before the app was ended. No second bid.");
+      return;
+    }
+    await same("before the second try");
+    await steps["private-bid"]();
+    await app.until("the earlier one to be over", () => app.state('backend.earlierTransactions.length === 1 && backend.earlierTransactions[0].settled !== ""'), 300000, 2000);
+    await app.click("liqEarlierSeen");
+    await app.gone("liqEarlierNotice");
+  },
+  async "private-bid"() {
+    await fillPrivateBid();
     const least = BigInt(await app.get("liqMinimum", 'text.replace(/,/g, "")'));
     const { before, after } = await send("liqBidButton", { proof: true, paid: 0 });
     const got = after.own - before.own;
@@ -171,7 +330,8 @@ const steps = {
   },
   async "private-claim"() {
     await openAuction();
-    await pickPrivate("liqClaimTo");
+    await app.until("the private accounts to be read", () => app.state("backend.privateRead === true"), 400000, 1000);
+    await pickPrivate("liqClaimTo", "collateral");
     await app.holds("liqClaimButton", "enabled", 700000);
     const claim = BigInt(await app.get("liqClaimAmount", "full"));
     const { before, after } = await send("liqClaimButton", { proof: true });
@@ -186,6 +346,7 @@ try {
   await app.unlock();
   await app.until("the app to have read everything", () => app.caughtUp().then(() => true), 3 * PATIENCE, 1000);
   if ((await app.find("liqFlowDismiss")) !== null) await app.dismiss();
+  await paidBy(payer);
   await steps[action]();
   if (app.notes.length > 0) throw new Error(`it went through, but looks wrong: ${app.notes.join("; ")}`);
   console.log(`PASS ${app.name} ${action}`);
