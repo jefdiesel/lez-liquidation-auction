@@ -18,14 +18,14 @@ use lee_core::{
     program::{ReceiveInput, Response, SyncMessage},
 };
 use liquidation_core::{
-    AuctionStep, AuctionTerms, Bid, Internal, LiquidationState, SurplusAuction, SystemTerms,
     auction::{BidRefusal, Offer},
     compute_proceeds_pda, compute_proceeds_pda_seed, compute_surplus_auction_pda,
     compute_surplus_auction_pda_seed,
     event::{LiquidationEvent as _, SurplusAuctionClosed, SurplusAuctionOpened, SurplusSold},
     surplus_auction::fill_surplus_bid,
+    AuctionStep, AuctionTerms, Bid, Internal, LiquidationState, SurplusAuction, SystemTerms,
 };
-use program_revert::{INVALID_INPUT, UnwrapOrRevert as _, require, revert};
+use program_revert::{require, revert, UnwrapOrRevert as _, INVALID_INPUT};
 
 use crate::{house_actor, ledger_actor, own_actor, program_id};
 
@@ -153,7 +153,8 @@ pub(crate) fn close(_input: &ReceiveInput, auction: SurplusAuction) -> Response 
 /// # Failures
 /// - `"this auction is not waiting for the clock"`.
 /// - Of a bid, the [`BidRefusal`]s, as [`reason`] words them.
-/// - Of a close, `"the price has not been at its floor for a whole step"`.
+/// - Of a close, `"this auction still has time"`: the price has not been at the floor for a whole
+///   step.
 pub(crate) fn on_clock(input: &ReceiveInput, mut auction: SurplusAuction) -> Response {
     let Reply::Timestamp(now) = Reply::from_message(&input.message) else {
         panic!("an auction reads only the clock's timestamp");
@@ -240,7 +241,7 @@ fn closed(input: &ReceiveInput, mut auction: SurplusAuction, now: u64) -> Respon
     require!(
         INVALID_INPUT,
         auction.price.is_exhausted(age(&auction, now)),
-        "the price has not been at its floor for a whole step"
+        "this auction still has time"
     );
     auction.returned = auction.remaining();
     let event = SurplusAuctionClosed {
@@ -283,7 +284,7 @@ fn tell_ledger(input: &ReceiveInput, response: Response, id: u64) -> Response {
 
 /// # Failures
 /// - `"this auction is over"`.
-/// - `"another step is waiting for the clock"`.
+/// - `"this auction is waiting for the clock"`.
 fn park_if_open(auction: SurplusAuction, step: AuctionStep) -> Response {
     require!(
         INVALID_INPUT,
@@ -293,7 +294,7 @@ fn park_if_open(auction: SurplusAuction, step: AuctionStep) -> Response {
     require!(
         INVALID_INPUT,
         auction.pending.is_none(),
-        "another step is waiting for the clock"
+        "this auction is waiting for the clock"
     );
     park(auction, step)
 }
@@ -323,14 +324,14 @@ const fn reason(refusal: BidRefusal) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
 
     use liquidation_core::{auction::ONE, event::LiquidationEvent as _};
 
     use super::{
-        AuctionStep, Reply, SurplusAuction, SurplusAuctionClosed, SurplusAuctionOpened,
-        SurplusSold, compute_proceeds_pda, compute_proceeds_pda_seed, compute_surplus_auction_pda,
-        compute_surplus_auction_pda_seed,
+        compute_proceeds_pda, compute_proceeds_pda_seed, compute_surplus_auction_pda,
+        compute_surplus_auction_pda_seed, AuctionStep, Reply, SurplusAuction, SurplusAuctionClosed,
+        SurplusAuctionOpened, SurplusSold,
     };
     use crate::test_utils::*;
 
@@ -472,15 +473,9 @@ mod tests {
         SyncMessage::new(ledger_actor(), &Internal::SurplusAuctionEnded { id: ID })
     }
 
-    /// Runs `call`, which has to fail with exactly `reason`.
     #[track_caller]
-    fn assert_refused(call: impl FnOnce() -> Response, reason: &str) {
-        let panic = catch_unwind(AssertUnwindSafe(call)).expect_err("it has to be refused");
-        let message = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied());
-        assert_eq!(message, Some(reason));
+    fn assert_refused(call: impl Fn() -> Response, reason: &str) {
+        assert_eq!(refusal(call), reason);
     }
 
     #[test]
@@ -579,7 +574,7 @@ mod tests {
                 || {
                     send(
                         Some(ledger_actor()),
-                        Some(state),
+                        Some(state.clone()),
                         &Internal::OpenSurplusAuction(on_sale()),
                     )
                 },
@@ -739,10 +734,7 @@ mod tests {
             ..waiting(AuctionStep::Close)
         };
         for now in [0, OPENED_AT, OPENED_AT + 3_000, EXHAUSTED_AT - 1] {
-            assert_refused(
-                || clock(state.clone(), now),
-                "the price has not been at its floor for a whole step",
-            );
+            assert_refused(|| clock(state.clone(), now), "this auction still has time");
         }
         for now in [EXHAUSTED_AT, u64::MAX] {
             let response = clock(state.clone(), now);
@@ -772,7 +764,7 @@ mod tests {
             assert_refused(|| bid(state.clone(), BID), "this auction is over");
             assert_refused(|| close(state.clone()), "this auction is over");
             assert_refused(
-                || clock(state, EXHAUSTED_AT),
+                || clock(state.clone(), EXHAUSTED_AT),
                 "this auction is not waiting for the clock",
             );
         }
@@ -781,7 +773,7 @@ mod tests {
     #[test]
     fn one_step_waits_at_a_time() {
         for step in [AuctionStep::Open, AuctionStep::Bid(BID), AuctionStep::Close] {
-            let reason = "another step is waiting for the clock";
+            let reason = "this auction is waiting for the clock";
             assert_refused(|| bid(waiting(step), BID), reason);
             assert_refused(|| close(waiting(step)), reason);
         }

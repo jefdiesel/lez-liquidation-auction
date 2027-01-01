@@ -9,9 +9,9 @@ use lee_core::account::AccountId;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AuctionStep,
-    auction::{BidRefusal, Fill, ONE, Offer},
+    auction::{BidRefusal, Fill, Offer, ONE},
     price::PriceSchedule,
+    AuctionStep,
 };
 
 /// One lot of stablecoin on sale, at a price in protocol tokens that falls. It ends when the lot is
