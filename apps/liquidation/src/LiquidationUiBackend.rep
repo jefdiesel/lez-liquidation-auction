@@ -45,7 +45,8 @@ class LiquidationUiBackend
     SLOT(bool setFeePayer(QString accountId))
 
     // liquidation_module.overview(), empty until the first read: block, chainTime, coverage,
-    // totalDebt, unlistedDebt, deployment, loans and auctions, from one block where that works.
+    // totalDebt, unlistedDebt, deployment, loans, auctions of collateral and system, the ledger
+    // with the surplus and the debt auction, from one block where that works.
     PROP(QVariantMap overview READONLY)
     // Why the last read failed, or empty. The overview is then the last good one.
     PROP(QString overviewError READONLY)
@@ -59,7 +60,8 @@ class LiquidationUiBackend
     // The wallet's public token holdings, largest first: { id, balance }.
     PROP(QVariantList collateralHoldings READONLY)
     PROP(QVariantList stablecoinHoldings READONLY)
-    // The wallet's private accounts: { id, native, stablecoins, collateral }, null for a token an
+    PROP(QVariantList protocolTokenHoldings READONLY)
+    // The wallet's private accounts: { id, native, stablecoins, collateral, protocolTokens }, null for a token an
     // account can't hold yet. Read when privateRead says so, and why not otherwise.
     PROP(QVariantList privateAccounts READONLY)
     PROP(bool privateRead READONLY)
@@ -86,27 +88,32 @@ class LiquidationUiBackend
     // Reading went on for a while without getting past that transaction.
     PROP(bool behindExpired READONLY)
     // The running or last action: { kind, ownerId, auctionId, state, steps, error, reason,
-    // canStopWaiting, … }. kind is liquidate, bid, claim, prepare or move; ownerId the loan, the
-    // auction or the private account. While a proof is made, provingSeconds says for how long.
+    // canStopWaiting, … }. kind is liquidate, bid, claim, prepare, move, settle, start or close;
+    // ownerId the loan, the auction, the private account, "ledger" to settle, or the kind of the
+    // auction to start. auctionKind is collateral, surplus or debt where there is an auction.
+    // While a proof is made, provingSeconds says for how long.
     PROP(QVariantMap flow READONLY)
     // How the balances of the last settled action's accounts changed since it was started, by
     // that action or anything else:
-    // { ownerId, stablecoins, collateral }, signed amounts. Empty while that isn't known.
+    // { ownerId, auctionKind, stablecoins, collateral, protocolTokens }, signed amounts. Empty
+    // while that isn't known.
     PROP(QVariantMap outcome READONLY)
 
     SLOT(void refresh())
     // request: { action, positionId, rewardToId } to liquidate, { action, auctionId, bidderId,
     // pay, minimumCollateral, collateralToId, rivalPay } to bid, { action, auctionId, toId } to
     // claim, { action, accountId, asset } to prepare a holding of an asset, { action, fromId, toId,
-    // asset, amount } to move some of it. A bid from a private account also has changeToId, and
+    // asset, amount } to move some of it, { action } to settle, { action, kind } to start a
+    // surplus or debt auction, { action, auctionId } to close one. A bid at one of these names its
+    // fields like any other: collateral is what it buys, whatever that is. A bid from a private account also has changeToId, and
     // pays its own fee. The module's preview. With `test` the wallet also tries the transaction out, which
     // gives the fee.
     SLOT(QVariantMap previewAction(QVariantMap request))
     // Sends it, after another preview; progress is in `flow`. `shown` is the preview the user
     // agreed to, with its `fee`, and `earlier` how many earlier transactions were shown. No more
     // than the maximum in `fee` is ever paid, but for a private bid: see the module. A bid is bound by its minimum. A liquidation or a
-    // claim that would now give less is not sent, and the error is preview_changed with the new
-    // one as `preview`.
+    // claim that would now give less is not sent, nor is a start or a close of another auction than
+    // the one shown, and the error is preview_changed with the new one as `preview`.
     SLOT(QVariantMap startAction(QVariantMap request))
     SLOT(void dismissFlow())
     SLOT(void stopWaiting())

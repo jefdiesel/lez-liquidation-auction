@@ -7,7 +7,7 @@ import Logos.Layouts
 
 import "LiqText.js" as T
 
-// A bid: how much to pay, the least to get for it, and what it does if someone else is first.
+// A bid at an auction of any kind: how much to pay, the least to get for it, and what it does if someone else is first.
 LiqCard {
     id: root
 
@@ -18,6 +18,7 @@ LiqCard {
     signal started()
     signal explained(Item notice)
 
+    readonly property var words: T.sale(auction ? auction.kind : "")
     readonly property string auctionId: auction ? T.clean(auction.auctionId) : ""
     readonly property string rest: auction && auction.costOfRest ? T.clean(auction.costOfRest.pay) : ""
     readonly property string block: backend ? T.clean(backend.overview.block) : ""
@@ -32,9 +33,9 @@ LiqCard {
             ? qsTr("Your token accounts couldn't be read, so the app doesn't know what you can use. It keeps trying.")
         : backend.holdingsRead !== true ? qsTr("Reading your token accounts.")
         : backend.holdingsUnread > 0 && (payFrom.accountId === "" || sendTo.accountId === "") ? T.unreadHoldings(backend.holdingsUnread)
-        : payFrom.accountId === "" ? qsTr("This wallet has no account that holds this stablecoin, so there is nothing to bid with.")
-        : sendTo.accountId === "" ? qsTr("This wallet has no account that holds the collateral token, so there is nowhere to send what you buy. Create one with the Token app, then come back.")
-        : payFrom.hidden && changeTo.accountId === "" ? qsTr("What a private bid has left goes to a public account that holds this stablecoin, and this wallet has none. Create one with the Token app, then come back.")
+        : payFrom.accountId === "" ? words.noPayer
+        : sendTo.accountId === "" ? words.noReceiver
+        : payFrom.hidden && changeTo.accountId === "" ? words.noChange
         : ""
 
     objectName: "liqBidPanel"
@@ -49,16 +50,17 @@ LiqCard {
     }
 
     LogosText {
+        objectName: "liqBidIntro"
         Layout.fillWidth: true
         wrapMode: Text.WordWrap
         color: Theme.palette.textSecondary
-        text: qsTr("Pay stablecoins and get collateral at the discount, in one transaction. You can buy a part. What the auction doesn't need comes back.")
+        text: root.words.intro
     }
     LiqAmountField {
         id: pay
         visible: root.missing === ""
         fieldName: "liqPay"
-        label: qsTr("Stablecoins to pay")
+        label: root.words.pay
         // More than the rest is taken back as change, so all of it stays enough if it lands late.
         maximum: root.rest === "" ? "" : T.smaller(root.rest, payFrom.balance)
         maximumText: T.isLarger(root.rest, payFrom.balance) ? qsTr("All you have") : qsTr("All of the rest")
@@ -72,22 +74,22 @@ LiqCard {
         visible: root.missing === ""
         fieldName: "liqPayFrom"
         label: qsTr("Pay from")
-        holdings: root.backend ? T.withPrivate(root.backend.stablecoinHoldings, root.backend.privateAccounts, "stablecoins") : []
+        holdings: root.backend ? T.withPrivate(T.holdings(root.backend, root.words.pays), root.backend.privateAccounts, root.words.pays) : []
         unread: root.backend ? root.backend.holdingsUnread : 0
     }
     LiqAccountPicker {
         id: sendTo
         visible: root.missing === ""
         fieldName: "liqSendTo"
-        label: qsTr("Send the collateral to")
-        holdings: root.backend ? root.backend.collateralHoldings : []
+        label: root.words.sendTo
+        holdings: T.holdings(root.backend, root.words.gets)
     }
     LiqAccountPicker {
         id: changeTo
         visible: root.missing === "" && payFrom.hidden
         fieldName: "liqChangeTo"
         label: qsTr("Send the change to")
-        holdings: root.backend ? root.backend.stablecoinHoldings : []
+        holdings: T.holdings(root.backend, root.words.pays)
     }
     ColumnLayout {
         Layout.fillWidth: true
@@ -98,13 +100,13 @@ LiqCard {
             objectName: "liqPrivatePublic"
             Layout.fillWidth: true
             wrapMode: Text.WordWrap
-            text: qsTr("Everyone can see this auction, how much was bid, and the public accounts that get the collateral and the change. Your private account isn't named. Whoever knows that one of those public accounts is yours knows that you bid. The network's node can also find out which private account it is, because the wallet asks it about that account.")
+            text: root.words.seen + " " + qsTr("Your private account isn't named. Whoever knows that one of those public accounts is yours knows that you bid. The network's node can also find out which private account it is, because the wallet asks it about that account.")
         }
         LogosText {
             objectName: "liqPrivateTime"
             Layout.fillWidth: true
             wrapMode: Text.WordWrap
-            text: T.proofTime() + " " + qsTr("The auction goes on meanwhile. The price only falls, so your stablecoins buy as much or more. But others can bid first: then you get what is left, and the rest comes back. If nothing is left, your stablecoins stay where they are, and the network fee is gone.")
+            text: T.proofTime() + " " + root.words.meanwhile
         }
     }
 
@@ -190,7 +192,7 @@ LiqCard {
         id: minimum
         visible: root.asks
         fieldName: "liqMinimum"
-        label: qsTr("At least this much collateral")
+        label: root.words.minimum
         hint: qsTr("For the whole amount you pay. If the auction takes only a part of it, the same share of this counts. Below it the bid does nothing.")
             + (T.isZero(amount) && amount !== "" ? " " + qsTr("At 0 you accept any price.") : "")
         maximum: root.minimumIsMine && suggester.preview ? T.clean(suggester.preview.suggestedMinimum) : ""
@@ -211,7 +213,7 @@ LiqCard {
         LiqAmountField {
             id: rival
             fieldName: "liqRival"
-            label: qsTr("If someone bids first, for this many stablecoins")
+            label: root.words.rival
             hint: qsTr("Optional. Try an amount to see what your bid would still do. It isn't sent.")
         }
         LogosText {
@@ -224,7 +226,7 @@ LiqCard {
                 if (!then)
                     return ""
                 return T.breakable(then.accepted === true
-                    ? qsTr("Then you get %1 collateral, pay %2 and %3 come back.").arg(T.amount(then.collateral)).arg(T.amount(then.paid)).arg(T.amount(then.change))
+                    ? root.words.then.arg(T.amount(then.collateral)).arg(T.amount(then.paid)).arg(T.amount(then.change))
                     : qsTr("Then your bid is refused: %1 You lose the network fee and nothing else.").arg(T.objection(then)))
             }
         }
@@ -246,7 +248,7 @@ LiqCard {
         previewer: previewer.request !== null ? previewer : suggester
         subjectId: root.auctionId
         missing: !root.visible ? "" : root.missing !== "" ? root.missing
-            : root.minimumIsMine && minimum.amount === "" ? qsTr("Enter the least collateral you accept, or press Suggest.") : ""
+            : root.minimumIsMine && minimum.amount === "" ? qsTr("Enter the least you accept, or press Suggest.") : ""
         follow: true
         text: payFrom.hidden ? qsTr("Make the proof and bid") : qsTr("Bid")
         onStarted: {

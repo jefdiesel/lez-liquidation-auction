@@ -61,6 +61,11 @@ Item {
                 text: qsTr("Auctions")
                 Accessible.name: qsTr("Open %1").arg(text)
             }
+            LogosTabButton {
+                objectName: "liqLedgerTab"
+                text: qsTr("Surplus and debt")
+                Accessible.name: qsTr("Open %1").arg(text)
+            }
         }
     }
 }

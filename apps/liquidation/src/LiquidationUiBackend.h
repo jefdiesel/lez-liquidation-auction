@@ -74,6 +74,8 @@ private:
     // twice at once: a module's answer lets other calls in.
     void read();
     bool readOverview();
+    // The wallet's public holdings of "stablecoins", "collateral" or "protocolTokens".
+    QVariantList holdingsOf(const QString& token) const;
     // False when the holdings are as before.
     bool readHoldings();
     // The same for the private accounts, which only the wallet can read.

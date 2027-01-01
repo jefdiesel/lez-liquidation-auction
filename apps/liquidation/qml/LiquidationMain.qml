@@ -22,16 +22,28 @@ Item {
     // The loan or auction that is open, or empty for the list.
     property string positionId: ""
     property string auctionId: ""
+    // Which of the ledger's auctions is open, "surplus" or "debt", or empty for the ledger.
+    property string systemKind: ""
     property double now: Date.now()
     readonly property var overview: backend ? backend.overview : ({})
     readonly property var auctions: Array.from(overview.auctions || [])
     readonly property var loans: Array.from(overview.loans || [])
+    // The ledger of bad debt with its two auctions; null until it was read.
+    readonly property var system: overview.system || null
     readonly property var flow: backend ? backend.flow : ({})
 
     function auctionOf(id) {
         for (const auction of root.auctions)
             if (auction.auctionId === id) return auction
+        for (const kind of ["surplus", "debt"]) {
+            const auction = root.systemAuction(kind)
+            if (auction !== null && auction.auctionId === id) return auction
+        }
         return null
+    }
+    // The latest one of its kind, or null.
+    function systemAuction(kind) {
+        return root.system ? (kind === "debt" ? root.system.debtAuction : root.system.surplusAuction) || null : null
     }
     function loanOf(id) {
         for (const loan of root.loans)
@@ -54,6 +66,11 @@ Item {
         root.leave()
         root.auctionId = id
         bar.currentIndex = 1
+    }
+    function showSystem(kind) {
+        root.leave()
+        root.systemKind = kind
+        bar.currentIndex = 2
     }
 
     Timer {
@@ -124,7 +141,7 @@ Item {
         // Here as well as beside every button that sends: the first thing seen after a start.
         LiqEarlier {
             Layout.fillWidth: true
-            shown: bar.currentIndex === 0 ? root.positionId === "" : root.auctionId === ""
+            shown: bar.currentIndex === 0 ? root.positionId === "" : bar.currentIndex === 1 ? root.auctionId === "" : root.systemKind === ""
             backend: root.backend
         }
 
@@ -170,6 +187,32 @@ Item {
             auction: root.auctionOf(root.auctionId)
             now: root.now
             onBack: root.showAuction("")
+            onExplained: function(notice) { page.show(notice) }
+            onStarted: page.contentY = 0
+        }
+        LiqLedgerPage {
+            Layout.fillWidth: true
+            visible: bar.currentIndex === 2 && root.systemKind === ""
+            windowClass: page.windowClass
+            backend: root.backend
+            runtime: root.runtime
+            system: root.system
+            now: root.now
+            onSelected: function(kind) { root.showSystem(kind) }
+            onExplained: function(notice) { page.show(notice) }
+            onStarted: page.contentY = 0
+        }
+        LiqSystemPage {
+            Layout.fillWidth: true
+            visible: bar.currentIndex === 2 && root.systemKind !== ""
+            windowClass: page.windowClass
+            backend: root.backend
+            runtime: root.runtime
+            kind: root.systemKind
+            system: root.system
+            auction: root.systemAuction(root.systemKind)
+            now: root.now
+            onBack: root.showSystem("")
             onExplained: function(notice) { page.show(notice) }
             onStarted: page.contentY = 0
         }

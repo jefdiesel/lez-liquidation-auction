@@ -36,6 +36,7 @@ Item {
         property var ownAccounts: []
         property var collateralHoldings: []
         property var stablecoinHoldings: []
+        property var protocolTokenHoldings: []
         property bool holdingsRead: true
         property string holdingsError: ""
         property var privateAccounts: []
@@ -73,11 +74,27 @@ Item {
                 openingPrice: "800000000000000000000000000", price: "776000000000000000000000000",
                 costOfRest: status === "open" ? { pay: "700000", collateral: "902061" } : null }
         }
+        function schedule(first, last) { return { initialPrice: first, stepRatio: "900000000000000000000000000", stepMilliseconds: "600000", limit: last } }
+        // Two thirds left, at 2.5 protocol tokens for a stablecoin; the next step is ten minutes off.
+        function systemAuction(kind, status) {
+            const common = { kind: kind, auctionId: kind + "LotAccount01", number: "0", status: status, openedAt: "1000", left: status === "open" ? "200000" : "0",
+                price: "2500000000000000000000000000", nextPrice: kind === "debt" ? "2750000000000000000000000000" : "2250000000000000000000000000",
+                nextPriceAt: String(Date.now() + 600000), closableFrom: String(Date.now() + 7200000), closable: false,
+                returned: status === "closed" ? "200000" : "0", costOfRest: status !== "open" ? null : kind === "debt" ? { pay: "200000", collateral: "500000" } : { pay: "500000", collateral: "200000" } }
+            return Object.assign(common, kind === "debt"
+                ? { schedule: schedule("1000000000000000000000000000", "9000000000000000000000000000"), debtToCover: "300000", debtCovered: "100000", protocolTokensMinted: "150000" }
+                : { schedule: schedule("5000000000000000000000000000", "1000000000000000000000000000"), lot: "300000", sold: "100000", protocolTokensBurned: "350000" })
+        }
+        function ledger(more) {
+            return Object.assign({ available: true, auctionsAvailable: true, reason: null, badDebt: "0", debtOnAuction: "0", surplus: "700000", surplusMinted: "1", surplusOnAuction: "0",
+                surplusAuction: null, debtAuction: null, settleRefusals: [{ code: "no_bad_debt" }], startSurplusRefusals: [], startDebtRefusals: [{ code: "bad_debt_too_small" }] }, more || {})
+        }
         function view(block) {
             return { block: block, chainTime: String(Date.now()), coverage: "complete", totalDebt: "2000000", unlistedDebt: "0",
                 loans: [loan("riskyOwnerAccount1", "990000000", true), loan("steadyOwnerAccount2", "1400000000", false)],
                 auctions: [auction("doneLotAccount0001", "finished", "someoneElse000001"), auction("openLotAccount0001", "open", "someoneElse000002"),
                     auction("restLotAccount0001", "claimable", "mineOwner00000001")],
+                system: ledger(),
                 deployment: { liquidationRatio: "1500000000000000000000000000", maximumPriceAgeMilliseconds: "21600000",
                     price: { timestamp: String(Date.now() - 60000) }, blockers: [] } }
         }
@@ -88,6 +105,7 @@ Item {
             const base = { status: "ok", error: "", accepted: true, refusals: [], auctionId: request.auctionId || "newLot", reward: "150000",
                 collateralSeized: "3000000", collateralForSale: "2850000", debtToCover: "1000000", startingPrice: "1250000000000000000000000000",
                 paid: request.pay, collateral: "128000", change: "0", suggestedMinimum: "127872",
+                kind: request.kind || (String(request.auctionId).indexOf("surplus") === 0 ? "surplus" : String(request.auctionId).indexOf("debt") === 0 ? "debt" : "collateral"),
                 afterRival: request.rivalPay ? { accepted: true, refusals: [], paid: "60000", collateral: "77000", change: "40000" } : null }
             if (request.test) base.fee = { expected: "1400000", held: "2000000", maximum: "4000000" }
             return Object.assign(base, answer)
@@ -130,6 +148,7 @@ Item {
             fake.ownAccounts = ["mineOwner00000001"]
             fake.collateralHoldings = [{ id: "chestAccount000001", balance: "50" }]
             fake.stablecoinHoldings = [{ id: "purseAccount000001", balance: "500000" }, { id: "purseAccount000002", balance: "10" }]
+            fake.protocolTokenHoldings = [{ id: "votesAccount000001", balance: "900000" }]
             fake.holdingsRead = true
             fake.holdingsError = ""
             fake.holdingsUnread = 0
@@ -203,6 +222,13 @@ Item {
                 if (auction.collateralLeft !== "0") auction.collateralLeft = "123456789012345678901233"
             }
             for (const loan of view.loans) loan.collateral = "123456789012345678901234"
+            const huge = "340282366920938463463374607431768211455"
+            const surplus = Object.assign(fake.systemAuction("surplus", "open"), { left: huge, lot: huge, protocolTokensBurned: huge, returned: huge, closable: true, costOfRest: { pay: huge, collateral: huge } })
+            const debt = Object.assign(fake.systemAuction("debt", "open"), { left: huge, debtToCover: huge, protocolTokensMinted: huge, returned: huge, closable: true, costOfRest: { pay: huge, collateral: huge } })
+            view.system = fake.ledger({ badDebt: huge, debtOnAuction: huge, surplus: huge, surplusOnAuction: huge, surplusAuction: surplus, debtAuction: debt })
+            fake.protocolTokenHoldings = [{ id: "votesAccount000001", balance: huge }]
+            fake.respond = function(request) { return request.action === "bid" ? {} : { settled: huge, badDebtAfter: huge, lot: huge, price: huge, schedule: fake.schedule(huge, huge),
+                protocolTokensAtMost: huge, returned: huge, laterRefusals: [{ code: "bad_debt_too_small" }] } }
             // Every notice about time and accounts at once.
             view.unread = 12
             view.unchecked = 4600
@@ -220,7 +246,12 @@ Item {
                 function() { shown("liqPrivateOpen").clicked() },
                 function() { fake.privateAccounts = [{ id: "hiddenAccount0001", native: "7", stablecoins: "123456789012345678901234", collateral: null }]; shown("liqPrivateAmount").text = "5" },
                 function() { shown("liqPayFrom").activated(1) },
-                function() { app.showAuction("restLotAccount0001") }, function() { fake.collateralHoldings = [] }]
+                function() { app.showAuction("restLotAccount0001") }, function() { fake.collateralHoldings = [] },
+                function() { app.showSystem("") }, function() { app.showSystem("surplus") }, function() { shown("liqPay").text = "123456789012345678901234"; wait(700) },
+                function() { fake.privateAccounts = [{ id: "hiddenAccount0001", native: "7", stablecoins: null, collateral: null, protocolTokens: huge }]; shown("liqPrivateOpen").clicked() },
+                function() { shown("liqPayFrom").activated(1) }, function() { app.showSystem("debt") },
+                function() { fake.overview = Object.assign({}, view, { system: fake.ledger({ badDebt: huge, surplus: huge }) }) },
+                function() { app.showSystem("") }, function() { fake.overview = Object.assign({}, view, { system: { available: false, reason: "no_ledger" } }) }]
             for (let i = 0; i < visit.length; ++i) {
                 visit[i]()
                 wait(60)
@@ -235,6 +266,199 @@ Item {
                 verify(shown("liqPriceOver") && shown("liqAccountsUnread") && shown("liqNoBlocks"))
                 verify(shown("liqScanError") && shown("liqNodeBehind") && shown("liqUnchecked") && shown("liqSeveralBlocks") && !shown("liqScanNotice"))
             }
+        }
+
+        function systemPage(kind, more, width) {
+            fake.overview = Object.assign(fake.view(100), { system: fake.ledger(more) })
+            open(width)
+            app.showSystem(kind)
+            wait(30)
+        }
+        function shownText(item) {
+            let text = ""
+            const read = function(one) {
+                if (!one.visible) return
+                if (typeof one.text === "string") text += one.text.replace(/\u200b/g, "") + "\n"
+                for (const child of one.children) read(child)
+            }
+            read(item)
+            return text
+        }
+
+        function test_the_ledger_says_what_is_owed_earned_and_open() {
+            fake.overview = Object.assign(fake.view(100), { system: fake.ledger({ surplusAuction: fake.systemAuction("surplus", "open"), surplusOnAuction: "200000" }) })
+            open()
+            app.showSystem("")
+            wait(30)
+            compare(shown("liqBadDebt").full, "0")
+            compare(shown("liqSurplus").full, "700000")
+            compare(shown("liqSurplusOnAuction").full, "200000")
+            verify(shown("liqNothingToSettle") && !shown("liqSettleButton"))
+            compare(find("liqSystemStatus", true).map(function(badge) { return badge.text }).join(), "Open,None open")
+            compare(find("liqSystemOpen", true).map(function(button) { return button.text }).join(), "Bid,Look closer")
+            // Nothing was asked of the wallet only by looking.
+            compare(fake.asked.length, 0)
+            find("liqSystemOpen", true)[0].clicked()
+            compare(app.systemKind, "surplus")
+            verify(shown("liqBidPanel"))
+        }
+
+        function test_what_is_sold_paid_burned_and_minted_is_said_data() {
+            const rows = []
+            for (const width of [390, 1280]) {
+                rows.push({ tag: "surplus " + width, width: width, kind: "surplus", pay: "Protocol tokens to pay", least: "At least this many stablecoins", becomes: "are burned: nobody gets them",
+                    from: "votesAccount000001", to: "purseAccount000001", price: "You pay in the next block, protocol tokens per stablecoin", next: "gets cheaper: 2.25", rest: "500000", moved: "Protocol tokens burned so far" })
+                rows.push({ tag: "debt " + width, width: width, kind: "debt", pay: "Stablecoins to pay", least: "At least this many protocol tokens", becomes: "newly minted for them",
+                    from: "purseAccount000001", to: "votesAccount000001", price: "You get in the next block, protocol tokens per stablecoin", next: "gives more: 2.75", rest: "200000", moved: "Protocol tokens minted so far" })
+            }
+            return rows
+        }
+        function test_what_is_sold_paid_burned_and_minted_is_said(data) {
+            const more = {}
+            more[data.kind + "Auction"] = fake.systemAuction(data.kind, "open")
+            systemPage(data.kind, more, data.width)
+            verify(shown("liqSystemAbout").text.indexOf(data.becomes) > 0, shown("liqSystemAbout").text)
+            compare(shown("liqSystemPrice").label, data.price)
+            compare(shown("liqSystemPrice").value, "2.5")
+            verify(shown("liqNextPrice").text.indexOf("In about 10 minutes") === 0 && shown("liqNextPrice").text.indexOf(data.next) > 0, shown("liqNextPrice").text)
+            verify(shown("liqSystemEnd").text.indexOf("in about 2 hours") > 0, shown("liqSystemEnd").text)
+            compare(shown("liqSystemRest").full, data.rest)
+            compare(shown("liqTokensMoved").label, data.moved)
+            verify(!shown("liqClosePanel") && !shown("liqStartPanel"))
+            shown("liqPay").text = "100000"
+            tryVerify(function() { return shown("liqBidButton").enabled })
+            const words = shownText(shown("liqBidPanel"))
+            verify(words.indexOf(data.pay) >= 0 && words.indexOf(data.least) >= 0 && words.toLowerCase().indexOf("collateral") < 0, words)
+            press("liqBidButton")
+            compare(fake.started.action, "bid")
+            compare(fake.started.auctionId, data.kind + "LotAccount01")
+            compare(fake.started.bidderId, data.from)
+            compare(fake.started.collateralToId, data.to)
+            compare(fake.started.minimumCollateral, "127872")
+        }
+
+        function test_the_last_price_and_the_end_are_said() {
+            systemPage("surplus", { surplusAuction: Object.assign(fake.systemAuction("surplus", "open"), { nextPrice: null, nextPriceAt: null }) })
+            compare(shown("liqNextPrice").text, "That is the lowest price of this auction.")
+            verify(!shown("liqPriceLimit") && !shown("liqCloseButton"))
+            compare(fake.asked.length, 0)
+            fake.overview = Object.assign(fake.view(101), { system: fake.ledger({ surplusAuction: Object.assign(fake.systemAuction("surplus", "open"), { nextPrice: null, nextPriceAt: null, closable: true }) }) })
+            fake.respond = function() { return { returned: "200000" } }
+            tryVerify(function() { return shown("liqCloseButton") !== null && shown("liqCloseButton").enabled })
+            verify(shown("liqBidPanel"))
+            compare(shown("liqGoesBack").full, "200000")
+            press("liqCloseButton")
+            compare(fake.started.action, "close")
+            compare(fake.started.auctionId, "surplusLotAccount01")
+            fake.overview = Object.assign(fake.view(102), { system: fake.ledger({ surplusAuction: fake.systemAuction("surplus", "closed") }) })
+            wait(30)
+            verify(shown("liqSystemCard").title.indexOf("Closed before") > 0)
+            compare(shown("liqReturned").full, "200000")
+            verify(!shown("liqBidPanel") && !shown("liqCloseButton") && shown("liqStartPanel"))
+        }
+
+        function test_an_auction_is_started_by_its_kind_data() { return [{ tag: "surplus" }, { tag: "debt" }] }
+        function test_an_auction_is_started_by_its_kind(data) {
+            fake.respond = function() { return { lot: "300000", price: "5000000000000000000000000000", schedule: fake.schedule("5", "1"), protocolTokensAtMost: "2700000", laterRefusals: data.tag === "debt" ? [{ code: "bad_debt_too_small" }] : [] } }
+            systemPage(data.tag, {})
+            tryVerify(function() { return shown("liqStartButton").enabled })
+            compare(shown("liqStartLot").full, "300000")
+            compare(shown("liqMintsAtMost") !== null, data.tag === "debt")
+            compare(shown("liqStartLater") !== null, data.tag === "debt")
+            press("liqStartButton")
+            compare(fake.started.action, "start")
+            compare(fake.started.kind, data.tag)
+            fake.flow = { kind: "start", auctionKind: data.tag, ownerId: data.tag, state: "failed", error: "transaction_reverted", steps: [{ name: "start", status: "failed" }] }
+            wait(20)
+            verify(shown("liqFlow").title.indexOf("Start a " + data.tag + " auction") === 0)
+            verify(shown("liqFlowError").message.indexOf("someone else started one first") > 0)
+        }
+
+        function test_why_an_auction_cannot_start_is_said() {
+            fake.respond = function(request) { return { kind: request.kind, accepted: false, refusals: [{ code: request.kind === "debt" ? "bad_debt_too_small" : "bad_debt_first" }] } }
+            systemPage("surplus", { badDebt: "5" })
+            tryVerify(function() { return shown("liqStartRefusal") !== null })
+            verify(shown("liqStartRefusal").message.indexOf("still bad debt") > 0)
+            app.showSystem("debt")
+            tryVerify(function() { return shown("liqStartRefusal") !== null && shown("liqStartRefusal").message.indexOf("enough bad debt for an auction") > 0 })
+            verify(!shown("liqStartButton").enabled)
+        }
+
+        function test_bad_debt_is_settled() {
+            fake.respond = function() { return { settled: "5", badDebtAfter: "0" } }
+            systemPage("", { badDebt: "5" })
+            tryVerify(function() { return shown("liqSettleButton") !== null && shown("liqSettleButton").enabled })
+            compare(shown("liqSettled").full, "5")
+            press("liqSettleButton")
+            compare(fake.started.action, "settle")
+            fake.flow = { kind: "settle", ownerId: "ledger", state: "running", steps: [{ name: "settle", status: "submitting" }] }
+            wait(20)
+            verify(!shown("liqSettleButton").enabled)
+            compare(shown("liqFlow").title, "Settle bad debt")
+        }
+
+        function test_a_stablecoin_without_these_auctions_says_so_data() { return [{ tag: "phone", width: 390 }, { tag: "desktop", width: 1280 }] }
+        function test_a_stablecoin_without_these_auctions_says_so(data) {
+            fake.overview = Object.assign(fake.view(100), { system: { available: false, auctionsAvailable: false, reason: "no_ledger" } })
+            open(data.width)
+            app.showSystem("")
+            compare(shown("liqNoLedger").title, "This stablecoin has no surplus or debt auctions")
+            verify(shown("liqNoLedger").message.indexOf("work as before") > 0)
+            verify(!shown("liqLedger") && !shown("liqSettlePanel") && !shown("liqSystemRow"))
+            app.showSystem("debt")
+            verify(shown("liqSystemMissing") && !shown("liqStartPanel") && !shown("liqBidPanel"))
+            // Everything else is there.
+            app.showAuction("openLotAccount0001")
+            verify(shown("liqBidPanel"))
+            compare(fake.asked.length, 0)
+        }
+
+        function test_without_a_protocol_token_only_settling_is_offered() {
+            fake.respond = function() { return { settled: "5", badDebtAfter: "0" } }
+            systemPage("", { auctionsAvailable: false, reason: "no_protocol_token", badDebt: "5" })
+            verify(shown("liqNoProtocolToken") && !shown("liqSystemRow"))
+            tryVerify(function() { return shown("liqSettleButton").enabled })
+        }
+
+        function test_before_a_read_no_ledger_is_denied() {
+            fake.overview = {}
+            open()
+            app.showSystem("")
+            compare(shown("liqNoLedger").title, "Reading the network")
+            app.showSystem("debt")
+            compare(shown("liqSystemMissing").title, "Reading this auction")
+        }
+
+        function test_an_account_with_protocol_tokens_is_not_an_empty_one() {
+            fake.privateAccounts = [{ id: "hiddenAccount0001", native: "9", stablecoins: null, collateral: null, protocolTokens: "8" }]
+            bidPage()
+            press("liqPrivateOpen")
+            compare(shown("liqPrivateAccount"), null)
+            fake.overview = Object.assign(fake.view(101), { system: fake.ledger({ surplusAuction: fake.systemAuction("surplus", "open") }) })
+            app.showSystem("surplus")
+            press("liqPrivateOpen")
+            compare(shown("liqPrivateTokens").full, "8")
+            compare(shown("liqPrivateTokens").label, "Protocol tokens in it")
+            shown("liqPayFrom").activated(1)
+            wait(20)
+            verify(shown("liqPrivatePublic").text.indexOf("that get the stablecoins and the change") > 0)
+            shown("liqPay").text = "7"
+            tryVerify(function() { return shown("liqBidButton").enabled })
+            press("liqBidButton")
+            compare(fake.started.bidderId, "hiddenAccount0001")
+            compare(fake.started.changeToId, "votesAccount000001")
+            compare(fake.started.collateralToId, "purseAccount000001")
+        }
+
+        function test_what_a_bid_came_to_names_the_right_tokens() {
+            open()
+            fake.flow = { kind: "bid", auctionKind: "surplus", ownerId: "surplusLotAccount01", state: "done", steps: [{ name: "bid", status: "done" }] }
+            fake.outcome = { ownerId: "surplusLotAccount01", auctionKind: "surplus", protocolTokens: "-40", stablecoins: "+16" }
+            wait(20)
+            compare(shown("liqOutcomePaid").label, "Protocol tokens in the account you paid from")
+            compare(shown("liqOutcomePaid").value, "−40")
+            compare(shown("liqOutcomeGot").label, "Stablecoins in the account you chose")
+            compare(shown("liqOutcomeGot").value, "+16")
         }
 
         function test_the_riskiest_loan_comes_first_and_the_filter_finds_one() {

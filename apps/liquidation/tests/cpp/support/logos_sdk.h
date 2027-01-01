@@ -9,7 +9,7 @@
 
 // Test doubles for the generated module clients: one loan and one auction on a chain small
 // enough to read, on which a test decides when transactions land and what the wallet answers.
-// One stablecoin buys one unit of collateral.
+// One stablecoin buys one unit of collateral, and is worth two protocol tokens.
 
 namespace logos {
 struct CallError {
@@ -39,6 +39,14 @@ struct FakeChain {
     int liquidations = 0;
     int stablecoins = 1000;
     int collateral = 50;
+    // The ledger, and what is left in its two auctions, `surplus<n>` and `debt<n>`, n from 1.
+    int protocolTokens = 500;
+    int badDebt = 0;
+    int surplus = 0;
+    int surplusLeft = 0;
+    int debtLeft = 0;
+    int surplusAuctions = 0;
+    int debtAuctions = 0;
     QMap<QString, int> nonces;
     QList<Sent> pending;
     QMap<QString, QString> receipts;
@@ -101,8 +109,82 @@ struct FakeChain {
     static QString of(const QVariantMap& request, const char* key) { return request.value(QLatin1String(key)).toString(); }
 
     int filled(int pay) const { return qMin(pay, qMin(lotDebt, lotCollateral)); }
+    // Surplus, debt or collateral, by the name of the auction.
+    static QString saleOf(const QVariantMap& request)
+    {
+        const QString id = of(request, "auctionId");
+        return id.startsWith(QStringLiteral("surplus")) ? QStringLiteral("surplus")
+            : id.startsWith(QStringLiteral("debt"))     ? QStringLiteral("debt") : QStringLiteral("collateral");
+    }
+    QVariantMap previewSystem(const QString& kind, const QVariantMap& request) const
+    {
+        QString refusal;
+        QVariantMap result;
+        const QString sale = kind == QStringLiteral("start") ? of(request, "kind") : saleOf(request);
+        const bool isDebt = sale == QStringLiteral("debt");
+        const int left = isDebt ? debtLeft : surplusLeft;
+        const QString id = sale + QString::number((isDebt ? debtAuctions : surplusAuctions) + (kind == QStringLiteral("start") ? 1 : 0));
+        if (kind == QStringLiteral("settle")) {
+            if (badDebt == 0) refusal = QStringLiteral("no_bad_debt");
+            return answer({ { QStringLiteral("settled"), QString::number(qMin(badDebt, surplus)) } }, refusal);
+        }
+        if (kind == QStringLiteral("start")) {
+            if (left > 0) refusal = QStringLiteral("auction_open");
+            else if (isDebt && badDebt < 50) refusal = QStringLiteral("bad_debt_too_small");
+            else if (!isDebt && badDebt > 0) refusal = QStringLiteral("bad_debt_first");
+            else if (!isDebt && surplus < 50) refusal = QStringLiteral("surplus_too_small");
+            result[QStringLiteral("lot")] = QStringLiteral("50");
+        } else if (left == 0 || id != of(request, "auctionId")) {
+            refusal = QStringLiteral("auction_over");
+        } else if (kind == QStringLiteral("close")) {
+            result[QStringLiteral("returned")] = QString::number(left);
+        } else {
+            const int pay = of(request, "pay").toInt();
+            const int paid = isDebt ? qMin(pay, left) : qMin(pay, 2 * left), bought = isDebt ? 2 * paid : paid / 2;
+            if (qint64(bought) * pay < qint64(of(request, "minimumCollateral").toInt()) * paid) refusal = QStringLiteral("below_minimum");
+            result = { { QStringLiteral("paid"), QString::number(paid) }, { QStringLiteral("collateral"), QString::number(bought) } };
+        }
+        result[QStringLiteral("auctionId")] = id;
+        result[QStringLiteral("kind")] = sale;
+        return answer(result, refusal);
+    }
+    static QVariantMap answer(QVariantMap result, const QString& refusal)
+    {
+        result[QStringLiteral("accepted")] = refusal.isEmpty();
+        result[QStringLiteral("refusals")] = refusal.isEmpty() ? QVariantList()
+            : QVariantList { QVariantMap { { QStringLiteral("code"), refusal } } };
+        return ok(result);
+    }
+    static bool isSystem(const QString& kind, const QVariantMap& request)
+    {
+        return kind == QStringLiteral("settle") || kind == QStringLiteral("start") || kind == QStringLiteral("close")
+            || (kind == QStringLiteral("bid") && saleOf(request) != QStringLiteral("collateral"));
+    }
+    void applySystem(const Sent& sent, const QVariantMap& done)
+    {
+        const bool isDebt = of(done, "kind") == QStringLiteral("debt");
+        int& left = isDebt ? debtLeft : surplusLeft;
+        if (sent.kind == QStringLiteral("settle")) {
+            const int settled = qMin(badDebt, surplus);
+            badDebt -= settled;
+            surplus -= settled;
+        } else if (sent.kind == QStringLiteral("start")) {
+            left = 50;
+            (isDebt ? badDebt : surplus) -= 50;
+            ++(isDebt ? debtAuctions : surplusAuctions);
+        } else if (sent.kind == QStringLiteral("close")) {
+            (isDebt ? badDebt : surplus) += left;
+            left = 0;
+        } else {
+            const int paid = of(done, "paid").toInt(), bought = of(done, "collateral").toInt();
+            (isDebt ? stablecoins : protocolTokens) -= paid;
+            (isDebt ? protocolTokens : stablecoins) += bought;
+            left -= isDebt ? paid : bought;
+        }
+    }
     QVariantMap preview(const QString& kind, const QVariantMap& request) const
     {
+        if (isSystem(kind, request)) return previewSystem(kind, request);
         QString refusal;
         QVariantMap result;
         if (kind == QStringLiteral("liquidate")) {
@@ -116,7 +198,7 @@ struct FakeChain {
             if (lotDebt == 0) refusal = QStringLiteral("auction_over");
             else if (qint64(paid) * pay < qint64(minimum) * paid) refusal = QStringLiteral("below_minimum");
             result = { { QStringLiteral("paid"), QString::number(paid) }, { QStringLiteral("collateral"), QString::number(paid) },
-                       { QStringLiteral("auctionId"), QStringLiteral("lot") } };
+                       { QStringLiteral("auctionId"), QStringLiteral("lot") }, { QStringLiteral("kind"), QStringLiteral("collateral") } };
         } else {
             if (lotDebt != 0) refusal = QStringLiteral("auction_running");
             else if (lotCollateral == 0) refusal = QStringLiteral("nothing_to_claim");
@@ -127,21 +209,21 @@ struct FakeChain {
             result = { { QStringLiteral("collateral"), QString::number(lotDebt == 0 ? lotCollateral : 0) },
                        { QStringLiteral("auctionId"), QStringLiteral("lot") }, { QStringLiteral("ownerId"), QStringLiteral("me") } };
         }
-        result[QStringLiteral("accepted")] = refusal.isEmpty();
-        result[QStringLiteral("refusals")] = refusal.isEmpty() ? QVariantList()
-            : QVariantList { QVariantMap { { QStringLiteral("code"), refusal } } };
-        return ok(result);
+        return answer(result, refusal);
     }
     void apply(const Sent& sent)
     {
         ++block;
         for (auto signer = sent.signedAt.cbegin(); signer != sent.signedAt.cend(); ++signer)
             ++nonces[signer.key()];
-        const bool works = !revertNext && preview(sent.kind, sent.request).value(QStringLiteral("accepted")).toBool();
+        const QVariantMap done = preview(sent.kind, sent.request);
+        const bool works = !revertNext && done.value(QStringLiteral("accepted")).toBool();
         revertNext = false;
         receipts[sent.id] = works ? QStringLiteral("applied") : QStringLiteral("reverted");
         if (!works) return;
-        if (sent.kind == QStringLiteral("liquidate")) {
+        if (isSystem(sent.kind, sent.request)) {
+            applySystem(sent, done);
+        } else if (sent.kind == QStringLiteral("liquidate")) {
             collateral += loanCollateral / 20;
             loanDebt = loanCollateral = 0;
             ++liquidations;
@@ -288,6 +370,12 @@ struct FakeLiquidationModule {
     QVariantMap claimCollateral(const QVariantMap& r, Error e = nullptr, Timeout = Timeout()) { return chain->proveOrSend(QStringLiteral("claim"), r, e); }
     QVariantMap previewPrepareHolding(const QVariantMap& r, Error = nullptr, Timeout = Timeout()) { return preview("prepare", r); }
     QVariantMap previewMoveTokens(const QVariantMap& r, Error = nullptr, Timeout = Timeout()) { return preview("move", r); }
+    QVariantMap previewSettle(const QVariantMap& r, Error = nullptr, Timeout = Timeout()) { return preview("settle", r); }
+    QVariantMap previewStartAuction(const QVariantMap& r, Error = nullptr, Timeout = Timeout()) { return preview("start", r); }
+    QVariantMap previewCloseAuction(const QVariantMap& r, Error = nullptr, Timeout = Timeout()) { return preview("close", r); }
+    QVariantMap settle(const QVariantMap& r, Error e = nullptr, Timeout = Timeout()) { return chain->send(QStringLiteral("settle"), r, e); }
+    QVariantMap startAuction(const QVariantMap& r, Error e = nullptr, Timeout = Timeout()) { return chain->send(QStringLiteral("start"), r, e); }
+    QVariantMap closeAuction(const QVariantMap& r, Error e = nullptr, Timeout = Timeout()) { return chain->send(QStringLiteral("close"), r, e); }
     QVariantMap prepareHolding(const QVariantMap& r, Error e = nullptr, Timeout = Timeout()) { return chain->proveOrSend(QStringLiteral("prepare"), r, e); }
     QVariantMap moveTokens(const QVariantMap& r, Error e = nullptr, Timeout = Timeout()) { return chain->proveOrSend(QStringLiteral("move"), r, e); }
     QVariantMap proofStatus(const QVariantMap& r, Error e = nullptr, Timeout = Timeout()) { return chain->proofStatus(FakeChain::of(r, "proofId"), e); }
@@ -297,7 +385,7 @@ struct FakeLiquidationModule {
         return FakeChain::ok({ { QStringLiteral("block"), chain->block }, { QStringLiteral("accounts"), QVariantList { QVariantMap {
             { QStringLiteral("id"), QStringLiteral("secret") }, { QStringLiteral("native"), QStringLiteral("5000") },
             { QStringLiteral("stablecoins"), chain->hiddenReady ? QVariant(QString::number(chain->hiddenStablecoins)) : QVariant() },
-            { QStringLiteral("collateral"), QVariant() } } } } });
+            { QStringLiteral("collateral"), QVariant() }, { QStringLiteral("protocolTokens"), QVariant() } } } } });
     }
     QVariantMap transactionStatus(const QVariantMap& request)
     {
@@ -314,6 +402,7 @@ struct FakeLiquidationModule {
         };
         return FakeChain::ok({ { QStringLiteral("stablecoins"), holding("purse", chain->stablecoins) },
                                { QStringLiteral("collateral"), holding("chest", chain->collateral) },
+                               { QStringLiteral("protocolTokens"), holding("votes", chain->protocolTokens) },
                                { QStringLiteral("unreadAccounts"), chain->unread }, { QStringLiteral("block"), chain->block } });
     }
     QVariantMap accountNonces(const QVariantMap& request, Error = nullptr, Timeout = Timeout())

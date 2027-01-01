@@ -174,27 +174,122 @@ function auctionStatus(auction) {
     case "open": return qsTr("Open")
     case "claimable": return qsTr("Ended, collateral left to claim")
     case "finished": return qsTr("Finished")
+    // Of surplus and of debt.
+    case "sold": return qsTr("Sold out")
+    case "covered": return qsTr("All of the debt is covered")
+    case "closed": return qsTr("Closed before all of it was taken")
     default: return ""
     }
 }
 
+// ---- the three kinds of auction ----------------------------------------------------------------
+
+// What a bid at an auction of this kind pays and gets, and the words of the bid panel. The names
+// of the tokens are those of the backend's lists.
+function sale(kind) {
+    switch (clean(kind)) {
+    case "surplus": return {
+        pays: "protocolTokens", gets: "stablecoins",
+        intro: qsTr("Pay protocol tokens and get stablecoins, in one transaction. The protocol tokens are burned: nobody gets them. You can buy a part. What the auction doesn't need comes back."),
+        pay: qsTr("Protocol tokens to pay"),
+        sendTo: qsTr("Send the stablecoins to"),
+        minimum: qsTr("At least this many stablecoins"),
+        rival: qsTr("If someone bids first, for this many protocol tokens"),
+        then: qsTr("Then you get %1 stablecoins, pay %2 and %3 come back."),
+        noPayer: qsTr("This wallet has no account that holds this stablecoin's protocol token, so there is nothing to bid with."),
+        noReceiver: qsTr("This wallet has no account that holds this stablecoin, so there is nowhere to send what you buy. Create one with the Token app, then come back."),
+        noChange: qsTr("What a private bid has left goes to a public account that holds the protocol token, and this wallet has none. Create one with the Token app, then come back."),
+        meanwhile: qsTr("The auction goes on meanwhile. The price only falls, so your protocol tokens buy as much or more. But others can bid first: then you get what is left, and the rest comes back. If nothing is left, your protocol tokens stay where they are, and the network fee is gone."),
+        seen: qsTr("Everyone can see this auction, how much was bid, and the public accounts that get the stablecoins and the change.")
+    }
+    case "debt": return {
+        pays: "stablecoins", gets: "protocolTokens",
+        intro: qsTr("Pay stablecoins and get new protocol tokens, in one transaction. The stablecoins are burned to cover the debt, and the protocol tokens are minted for you. You can take a part. What the auction doesn't need comes back."),
+        pay: qsTr("Stablecoins to pay"),
+        sendTo: qsTr("Send the protocol tokens to"),
+        minimum: qsTr("At least this many protocol tokens"),
+        rival: qsTr("If someone bids first, for this many stablecoins"),
+        then: qsTr("Then you get %1 protocol tokens, pay %2 and %3 come back."),
+        noPayer: qsTr("This wallet has no account that holds this stablecoin, so there is nothing to bid with."),
+        noReceiver: qsTr("This wallet has no account that holds the protocol token, so there is nowhere to send what you buy. Create one with the Token app, then come back."),
+        noChange: qsTr("What a private bid has left goes to a public account that holds this stablecoin, and this wallet has none. Create one with the Token app, then come back."),
+        meanwhile: qsTr("The auction goes on meanwhile. It only gives more for a stablecoin with time, so yours buy as much or more. But others can bid first: then you get what is left, and the rest comes back. If nothing is left, your stablecoins stay where they are, and the network fee is gone."),
+        seen: qsTr("Everyone can see this auction, how much was bid, and the public accounts that get the protocol tokens and the change.")
+    }
+    default: return {
+        pays: "stablecoins", gets: "collateral",
+        intro: qsTr("Pay stablecoins and get collateral at the discount, in one transaction. You can buy a part. What the auction doesn't need comes back."),
+        pay: qsTr("Stablecoins to pay"),
+        sendTo: qsTr("Send the collateral to"),
+        minimum: qsTr("At least this much collateral"),
+        rival: qsTr("If someone bids first, for this many stablecoins"),
+        then: qsTr("Then you get %1 collateral, pay %2 and %3 come back."),
+        noPayer: qsTr("This wallet has no account that holds this stablecoin, so there is nothing to bid with."),
+        noReceiver: qsTr("This wallet has no account that holds the collateral token, so there is nowhere to send what you buy. Create one with the Token app, then come back."),
+        noChange: qsTr("What a private bid has left goes to a public account that holds this stablecoin, and this wallet has none. Create one with the Token app, then come back."),
+        meanwhile: qsTr("The auction goes on meanwhile. The price only falls, so your stablecoins buy as much or more. But others can bid first: then you get what is left, and the rest comes back. If nothing is left, your stablecoins stay where they are, and the network fee is gone."),
+        seen: qsTr("Everyone can see this auction, how much was bid, and the public accounts that get the collateral and the change.")
+    }
+    }
+}
+
+// The wallet's public accounts for a token of sale().
+function holdings(backend, token) {
+    if (!backend)
+        return []
+    return Array.from((token === "stablecoins" ? backend.stablecoinHoldings
+        : token === "protocolTokens" ? backend.protocolTokenHoldings : backend.collateralHoldings) || [])
+}
+
+// When the next step of a surplus or debt auction counts, and what it changes. Only blocks count
+// the time, and a block prices a bid at the time of the one before it.
+function nextStep(auction, now) {
+    if (clean(auction.nextPrice) === "")
+        return auction.kind === "debt" ? qsTr("That is the most this auction gives.") : qsTr("That is the lowest price of this auction.")
+    var next = price(fraction(auction.nextPrice)), left = Number(auction.nextPriceAt) - now
+    return auction.kind === "debt"
+        ? (left > 0 ? qsTr("In about %1 it gives more: %2.").arg(duration(left)).arg(next) : qsTr("One of the next blocks gives more: %1.").arg(next))
+        : (left > 0 ? qsTr("In about %1 it gets cheaper: %2.").arg(duration(left)).arg(next) : qsTr("It gets cheaper with one of the next blocks: %1.").arg(next))
+}
+
+// What it is for, and what becomes of the tokens.
+function systemAbout(kind) {
+    return clean(kind) === "debt"
+        ? qsTr("Covers bad debt. Bidders pay stablecoins, which are burned, and get protocol tokens that are newly minted for them. It starts with few tokens for a stablecoin and gives more with time.")
+        : qsTr("Sells surplus stablecoins. Bidders pay protocol tokens, which are burned: nobody gets them. It starts at a high price, which falls with time.")
+}
+
+// Which surplus or debt auction, as a heading.
+function systemTitle(kind) {
+    return clean(kind) === "debt" ? qsTr("Debt auction") : qsTr("Surplus auction")
+}
+
 // ---- actions and refusals ---------------------------------------------------------------------
 
-function actionTitle(kind) {
+// `about` is the kind of auction, where there is one.
+function actionTitle(kind, about) {
     switch (clean(kind)) {
     case "liquidate": return qsTr("Liquidate a loan")
     case "bid": return qsTr("Bid")
     case "claim": return qsTr("Claim collateral")
     case "prepare": return qsTr("Prepare a private account")
     case "move": return qsTr("Move tokens")
+    case "settle": return qsTr("Settle bad debt")
+    case "start": return clean(about) === "debt" ? qsTr("Start a debt auction") : clean(about) === "surplus" ? qsTr("Start a surplus auction") : qsTr("Start an auction")
+    case "close": return clean(about) === "debt" ? qsTr("Close the debt auction") : clean(about) === "surplus" ? qsTr("Close the surplus auction") : qsTr("Close an auction")
     default: return ""
     }
 }
 
-function stepTitle(name) {
+function stepTitle(name, about) {
     switch (clean(name)) {
     case "liquidate": return qsTr("Liquidate the loan and open its auction")
-    case "bid": return qsTr("Pay the stablecoins and take the collateral")
+    case "bid": return clean(about) === "surplus" ? qsTr("Burn the protocol tokens and take the stablecoins")
+        : clean(about) === "debt" ? qsTr("Burn the stablecoins and take the new protocol tokens")
+        : qsTr("Pay the stablecoins and take the collateral")
+    case "settle": return qsTr("Burn surplus against the bad debt")
+    case "start": return qsTr("Open the auction")
+    case "close": return qsTr("Put back what nobody took")
     case "claim": return qsTr("Send the collateral to your account")
     case "prepare": return qsTr("Make the private account able to hold the token")
     case "move": return qsTr("Send the tokens")
@@ -236,6 +331,39 @@ function proofTime() {
     return qsTr("Making the proof takes this computer several minutes, and a slow one much longer. It can use up to 10 GB of memory, so close what you don't need.")
 }
 
+// The same of what only the ledger and its two auctions refuse, or refuse for reasons of their own.
+function systemReason(code, about) {
+    var surplus = about === "surplus", debt = about === "debt"
+    switch (code) {
+    case "no_system_auctions":
+        return qsTr("This stablecoin was set up before surplus and debt auctions existed. It has none, and can't get them.")
+    case "no_protocol_token":
+        return qsTr("This stablecoin was set up without a protocol token, so it has no surplus and no debt auctions.")
+    case "no_bad_debt": return qsTr("There is no bad debt to settle.")
+    case "no_surplus": return qsTr("There is no surplus to settle it with.")
+    case "bad_debt_first": return qsTr("There is still bad debt. Surplus pays that first, and is sold only when none is left.")
+    case "auction_open": return qsTr("One of these auctions is open already. The next one can start when it is over.")
+    case "surplus_too_small": return qsTr("There isn't enough surplus yet. The protocol keeps a reserve and sells only what comes on top of it.")
+    case "bad_debt_too_small": return qsTr("There isn't enough bad debt for an auction. Surplus pays it off over time.")
+    case "auction_has_time": return qsTr("This auction still has time. It can be closed once its last price has stood for a while.")
+    }
+    if (!surplus && !debt)
+        return ""
+    switch (code) {
+    case "liquidation_not_configured": return qsTr("The stablecoin doesn't take orders from this program.")
+    case "protocol_frozen": return qsTr("The stablecoin is frozen, and no surplus auction can start until it is unfrozen. One that is open goes on.")
+    case "auction_over": return qsTr("This auction is over. There is nothing left to take.")
+    case "nothing_offered": return surplus ? qsTr("Enter how many protocol tokens to pay.") : qsTr("Enter how many stablecoins to pay.")
+    case "buys_nothing": return surplus ? qsTr("That is too little to buy even one unit of the stablecoin. Pay more.") : qsTr("That is too little to get even one unit of the protocol token. Pay more.")
+    case "below_minimum": return surplus ? qsTr("This would give fewer stablecoins than your \"at least\". Lower that, or wait: the price only falls.")
+        : qsTr("This would give fewer protocol tokens than your \"at least\". Lower that, or wait: the auction only gives more.")
+    case "invalid_bidder_holding": return surplus ? qsTr("You can't pay from that account. It must hold the protocol token.") : qsTr("You can't pay from that account. It must hold this stablecoin.")
+    case "invalid_collateral_holding": return surplus ? qsTr("The stablecoins can't go to that account. It must hold this stablecoin.") : qsTr("The protocol tokens can't go to that account. It must hold the protocol token.")
+    case "invalid_change_holding": return surplus ? qsTr("The change can't go to that account. It must hold the protocol token.") : qsTr("The change can't go to that account. It must hold this stablecoin.")
+    }
+    return ""
+}
+
 // The accounts to choose from, private ones that can hold the token last.
 function withPrivate(open, accounts, token) {
     var rows = Array.from(open || [])
@@ -246,11 +374,14 @@ function withPrivate(open, accounts, token) {
     return rows
 }
 
-// The rule behind a code, in words.
-function explain(code, reason) {
+// The rule behind a code, in words. `about` is the kind of auction, where there is one.
+function explain(code, reason, about) {
     var text = clean(code)
     if (text.indexOf("not_sent:") === 0)
-        return qsTr("Nothing was sent, and it cost nothing.") + " " + explain(text.slice(9), reason)
+        return qsTr("Nothing was sent, and it cost nothing.") + " " + explain(text.slice(9), reason, about)
+    var system = systemReason(text, clean(about))
+    if (system !== "")
+        return system
     switch (text) {
     case "": return ""
     // Every liquidation.
@@ -427,7 +558,7 @@ function objection(preview) {
     if (!preview || preview.accepted === true)
         return ""
     var first = (preview.refusals || [])[0]
-    return first ? explain(first.code, first.message) : explain("refused_by_program")
+    return first ? explain(first.code, first.message, preview.kind) : explain("refused_by_program")
 }
 
 // An account that wasn't read may hold what is asked for.
@@ -447,5 +578,5 @@ function refusal(result) {
     var reads = ["backend_error", "account_read_failed", "sequencer_unreachable", "sequencer_bad_reply",
         "response_too_big", "block_unavailable", "chain_moved_while_reading", "wallet_unavailable", "bad_request",
         "fee_payer_unread", "fee_payer_changed", "preview_changed", "fee_rose", "fee_payer_required", "fee_payer_short"]
-    return (reads.indexOf(code) >= 0 ? qsTr("Nothing was sent.") + " " : "") + explain(code, result.reason)
+    return (reads.indexOf(code) >= 0 ? qsTr("Nothing was sent.") + " " : "") + explain(code, result.reason, (result.preview || {}).kind)
 }

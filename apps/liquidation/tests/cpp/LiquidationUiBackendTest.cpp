@@ -62,6 +62,21 @@ struct App {
         return { { QStringLiteral("action"), QStringLiteral("claim") }, { QStringLiteral("auctionId"), QStringLiteral("lot") },
                  { QStringLiteral("toId"), QStringLiteral("chest") } };
     }
+    static QVariantMap systemBid(const char* auction, const char* from, const char* to, int pay, int minimum)
+    {
+        return { { QStringLiteral("action"), QStringLiteral("bid") }, { QStringLiteral("auctionId"), QLatin1String(auction) },
+                 { QStringLiteral("bidderId"), QLatin1String(from) }, { QStringLiteral("collateralToId"), QLatin1String(to) },
+                 { QStringLiteral("pay"), QString::number(pay) }, { QStringLiteral("minimumCollateral"), QString::number(minimum) } };
+    }
+    static QVariantMap settling() { return { { QStringLiteral("action"), QStringLiteral("settle") } }; }
+    static QVariantMap starting(const char* kind)
+    {
+        return { { QStringLiteral("action"), QStringLiteral("start") }, { QStringLiteral("kind"), QLatin1String(kind) } };
+    }
+    static QVariantMap closing(const char* auction)
+    {
+        return { { QStringLiteral("action"), QStringLiteral("close") }, { QStringLiteral("auctionId"), QLatin1String(auction) } };
+    }
     // What the page sends when the user presses the button under a preview.
     QVariantMap agreed(QVariantMap request)
     {
@@ -114,6 +129,109 @@ private slots:
         QTRY_COMPARE(text(app.backend->outcome(), "stablecoins"), QStringLiteral("-50"));
         QCOMPARE(text(app.backend->outcome(), "collateral"), QStringLiteral("+50"));
         QCOMPARE(app.backend->behindId(), QString());
+    }
+
+    void surplusIsPaidForWithProtocolTokens()
+    {
+        LogosModules modules;
+        modules.chain.surplusLeft = 50;
+        modules.chain.surplusAuctions = 1;
+        App app(modules);
+        app.ready();
+        QTRY_COMPARE(text(app.backend->protocolTokenHoldings().value(0).toMap(), "id"), QStringLiteral("votes"));
+        QCOMPARE(text(app.press(App::systemBid("surplus1", "votes", "purse", 40, 20)), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(app.state(), QStringLiteral("done"));
+        QCOMPARE(text(app.backend->flow(), "auctionKind"), QStringLiteral("surplus"));
+        QTRY_COMPARE(text(app.backend->outcome(), "protocolTokens"), QStringLiteral("-40"));
+        QCOMPARE(text(app.backend->outcome(), "stablecoins"), QStringLiteral("+20"));
+        QCOMPARE(text(app.backend->outcome(), "auctionKind"), QStringLiteral("surplus"));
+        QVERIFY(!app.backend->outcome().contains(QStringLiteral("collateral")));
+    }
+
+    void debtIsCoveredWithStablecoins()
+    {
+        LogosModules modules;
+        modules.chain.debtLeft = 50;
+        modules.chain.debtAuctions = 1;
+        App app(modules);
+        app.ready();
+        // More than is left: the rest comes back.
+        QCOMPARE(text(app.press(App::systemBid("debt1", "purse", "votes", 80, 160)), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(app.state(), QStringLiteral("done"));
+        QTRY_COMPARE(text(app.backend->outcome(), "stablecoins"), QStringLiteral("-50"));
+        QCOMPARE(text(app.backend->outcome(), "protocolTokens"), QStringLiteral("+100"));
+        QCOMPARE(modules.chain.debtLeft, 0);
+    }
+
+    void theLedgersStepsAreSentAsTheyWereShown_data()
+    {
+        QTest::addColumn<QVariantMap>("request");
+        QTest::addColumn<QString>("owner");
+        QTest::addColumn<QString>("auction");
+        QTest::newRow("settle") << App::settling() << "ledger" << "";
+        QTest::newRow("start a debt auction") << App::starting("debt") << "debt" << "debt1";
+        QTest::newRow("close a surplus auction") << App::closing("surplus3") << "surplus3" << "surplus3";
+    }
+    void theLedgersStepsAreSentAsTheyWereShown()
+    {
+        QFETCH(QVariantMap, request);
+        QFETCH(QString, owner);
+        QFETCH(QString, auction);
+        LogosModules modules;
+        modules.chain.badDebt = 90;
+        modules.chain.surplus = 30;
+        modules.chain.surplusAuctions = 3;
+        modules.chain.surplusLeft = 20;
+        App app(modules);
+        app.ready();
+        QCOMPARE(text(app.press(request), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(app.state(), QStringLiteral("done"));
+        QCOMPARE(modules.chain.accepted.size(), 1);
+        QCOMPARE(modules.chain.accepted.first().kind, text(request, "action"));
+        QCOMPARE(text(app.backend->flow(), "ownerId"), owner);
+        QCOMPARE(text(app.backend->flow(), "auctionId"), auction);
+        const QVariantMap sent = modules.chain.accepted.first().request;
+        QCOMPARE(text(sent, "feePayerId"), QStringLiteral("payer"));
+        const QVariantMap agreed = sent.value(QStringLiteral("agreed")).toMap();
+        QCOMPARE(text(agreed, "maximumFee"), QStringLiteral("900"));
+        QCOMPARE(text(agreed, "auctionId"), auction);
+        // The module refuses a field it doesn't know.
+        QVERIFY(!sent.contains(QStringLiteral("action")) && !sent.contains(QStringLiteral("shown")));
+        QVERIFY(!agreed.contains(QStringLiteral("reward")) && !agreed.contains(QStringLiteral("collateral")));
+        // No balance of the wallet's has anything to do with it.
+        QTest::qWait(100);
+        QVERIFY(!app.backend->outcome().contains(QStringLiteral("stablecoins")));
+    }
+
+    void anotherAuctionThanTheOneShownIsNotStartedOrClosed()
+    {
+        LogosModules modules;
+        modules.chain.badDebt = 200;
+        App app(modules);
+        app.ready();
+        // Somebody else starts one, and it is over before the click.
+        const QVariantMap request = app.agreed(App::starting("debt"));
+        modules.chain.debtAuctions = 1;
+        QCOMPARE(text(app.backend->startAction(request), "error"), QStringLiteral("preview_changed"));
+        modules.chain.debtLeft = 50;
+        const QVariantMap close = app.agreed(App::closing("debt1"));
+        modules.chain.debtAuctions = 2;
+        QCOMPARE(text(app.backend->startAction(close), "error"), QStringLiteral("preview_changed"));
+        QCOMPARE(modules.chain.accepted.size(), 0);
+    }
+
+    void anActionNobodyKnowsIsNotTakenForAnother()
+    {
+        LogosModules modules;
+        modules.chain.lotDebt = 0;
+        App app(modules);
+        app.ready();
+        QVariantMap request = App::claim();
+        request[QStringLiteral("action")] = QStringLiteral("seize");
+        QCOMPARE(text(app.backend->previewAction(request), "error"), QStringLiteral("bad_request"));
+        QCOMPARE(text(app.backend->startAction(request), "error"), QStringLiteral("bad_request"));
+        QCOMPARE(text(app.backend->previewAction({ { QStringLiteral("action"), QStringLiteral("start") } }), "error"), QStringLiteral("bad_request"));
+        QCOMPARE(modules.chain.accepted.size(), 0);
     }
 
     void aBidWithoutAMinimumIsNeverSent()

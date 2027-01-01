@@ -21,8 +21,15 @@ LiquidationProgress {
             return qsTr("The app is reading the network again to see why.")
         if (flow.kind === "bid")
             return !auction ? qsTr("Most likely someone else bid first.")
+                : auction.status === "closed" ? qsTr("Someone closed the auction first.")
                 : auction.status !== "open" ? qsTr("Someone else bid first, and the auction is over.")
                 : qsTr("Most likely someone else bid first, and what was left didn't meet your \"at least\". The auction is still open.")
+        if (flow.kind === "settle")
+            return qsTr("Most likely someone else settled it first.")
+        if (flow.kind === "start")
+            return qsTr("Most likely someone else started one first.")
+        if (flow.kind === "close")
+            return qsTr("Most likely someone took the rest or closed it first.")
         if (flow.kind === "liquidate")
             return loanGone ? qsTr("Someone else liquidated or repaid this loan first.")
                 : qsTr("Most likely the owner added collateral or repaid, or the price feed went out of date.")
@@ -35,13 +42,14 @@ LiquidationProgress {
     workText: T.clean(flow.provingSeconds) !== "" ? T.proving(flow.provingSeconds, flow.kind)
         : steps.some((step) => step.status === "submitting") ? T.sending() : ""
     readonly property var steps: Array.from(flow.steps || [])
-    titleOf: T.actionTitle
-    stepTitleOf: T.stepTitle
+    readonly property string about: T.clean(flow.auctionKind)
+    titleOf: function(kind) { return T.actionTitle(kind, about) }
+    stepTitleOf: function(name) { return T.stepTitle(name, about) }
     explain: function(error, reason) {
         if (error === "restored" && flow.untouched === true)
             return T.explain("untouched")
         // The reading goes on, but this step has ended.
-        const text = error === "account_read_failed" ? T.explain("check_unanswered", reason) : T.explain(error, reason)
+        const text = error === "account_read_failed" ? T.explain("check_unanswered", reason) : T.explain(error, reason, about)
         return error === "transaction_reverted" ? text + " " + afterRevert() : text
     }
     amountText: T.amount

@@ -1,6 +1,6 @@
 # Liquidations
 
-A Basecamp app for the collateral auctions of one stablecoin: find loans that are below the liquidation line, liquidate one for a reward, bid for the collateral, and claim what an ended auction didn't need. A first version, not audited, not for real funds.
+A Basecamp app for the auctions of one stablecoin. Find loans that are below the liquidation line, liquidate one for a reward, bid for the collateral, and claim what an ended auction didn't need. Buy surplus with protocol tokens, or cover bad debt for new ones. A first version, not audited, not for real funds.
 
 It uses [`liquidation_module`](../../modules/liquidation) for every read, amount and transaction, and the [shared wallet](../shared/wallet). It has no math of its own.
 
@@ -12,8 +12,24 @@ It uses [`liquidation_module`](../../modules/liquidation) for every read, amount
 | Liquidate | One loan, the reward, what goes to auction, and what a slow block could change. |
 | Auctions | Open auctions, then those with collateral to claim, then finished ones. |
 | Auction | What is left, and the discount and price the next block gives. A block prices bids at the time of the one before it, so these don't move between blocks. The app also estimates what comes after. Bid here, or claim if the loan was yours. |
+| Surplus and debt | The ledger: the bad debt, the surplus, and a button that settles one with the other. Then the two auctions that come of them, with what is left and the price. |
+| Surplus auction, debt auction | The one that is open: what is sold, what a bid pays, the price of the next block, when the next step comes and what it changes, and the limit. Bid here, and close it once its time is up. With none open, the page shows how the last one ended, and starts the next. |
 
-Not in it: debt and surplus auctions, a bot, and creating a public token account. The reward, the collateral and the claim need an account that already holds the collateral token; the Token app creates one.
+Not in it: older surplus and debt auctions than the latest of each, a bot, and creating a public token account. What a bid or a claim gives needs an account that already holds that token; the Token app creates one.
+
+## Surplus and debt
+
+| | A surplus auction | A debt auction |
+| --- | --- | --- |
+| You pay | protocol tokens, which are burned: nobody gets them | stablecoins, which are burned against the bad debt |
+| You get | stablecoins of the surplus | protocol tokens, newly minted for you |
+| With time | the price falls, step by step, to a floor | it gives more for a stablecoin, step by step, up to a cap |
+
+Both prices are shown as protocol tokens per stablecoin. A bid works as at an auction of collateral: with a least amount that waiting can't break, in parts, and from a private account too.
+
+Settling, starting and closing are open to everyone, give nothing, and cost the network fee. The app tries each of them out before it can be sent, and says why one isn't possible: there is bad debt to pay first, there isn't enough surplus, or another auction is open. It sends a start or a close only for the auction that was on the screen.
+
+A stablecoin that was set up before these auctions existed has none and can't get them. The page says so, and everything else works. One without a protocol token can only settle.
 
 ## Private accounts
 
@@ -30,7 +46,7 @@ What is public for each step is in the [module's README](../../modules/liquidati
 ## What it promises
 
 - Nothing is sent twice. Before it sends, the app writes a note with the signers' nonces, and it sends nothing else until that transaction is settled, also after a restart. Waiting is not a failure, however long a block takes. You can stop waiting for one. If it goes through later, the app says so and sends nothing until you have confirmed that you saw it.
-- A bid goes out with exactly the least collateral that was on the screen. The discount only grows, so a slow block can't break it. If someone bids first, the bid buys what is left at that rate or better, or does nothing and costs the network fee.
+- A bid goes out with exactly the least amount that was on the screen. Every auction's price only moves the bidder's way, so a slow block can't break it. If someone bids first, the bid buys what is left at that rate or better, or does nothing and costs the network fee.
 - The page shows the most the network fee can be, and the transaction is signed for no more than that. If the fee rose past it before the click, nothing is sent and the page shows the new one.
 - A liquidation is checked again at the click, and by the module right before the wallet sends it. It is sent only if it still opens the same auction for at least the same reward, and is paid by the fee payer that was shown. After that the borrower can still repay or add collateral, or someone else can liquidate the loan first. The program then refuses it, and the network fee is lost. The page says so above the button.
 - An answer that failed is never shown as an empty one: no "no loans", "no auctions" or "no account" without a read that worked.

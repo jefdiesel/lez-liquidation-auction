@@ -13,7 +13,10 @@ ColumnLayout {
     property var backend: null
     readonly property var outcome: backend && backend.outcome ? backend.outcome : ({})
     readonly property bool shown: backend !== null && backend.flow.state === "done" && outcome.ownerId === backend.flow.ownerId
-        && (outcome.stablecoins !== undefined || outcome.collateral !== undefined)
+        && (paid !== undefined || got !== undefined)
+    readonly property var words: T.sale(outcome.auctionKind)
+    readonly property var paid: outcome[words.pays]
+    readonly property var got: outcome[words.gets]
     readonly property bool behind: backend !== null && T.clean(backend.behindId) !== ""
 
     spacing: Theme.spacing.medium
@@ -36,17 +39,18 @@ ColumnLayout {
 
         LiqValue {
             objectName: "liqOutcomePaid"
-            visible: root.outcome.stablecoins !== undefined
-            label: qsTr("Stablecoins in the account you paid from")
-            value: T.signed(root.outcome.stablecoins)
-            full: T.clean(root.outcome.stablecoins)
+            visible: root.paid !== undefined
+            label: root.words.pays === "stablecoins" ? qsTr("Stablecoins in the account you paid from") : qsTr("Protocol tokens in the account you paid from")
+            value: T.signed(root.paid)
+            full: T.clean(root.paid)
         }
         LiqValue {
             objectName: "liqOutcomeGot"
-            visible: root.outcome.collateral !== undefined
-            label: qsTr("Collateral in the account you chose")
-            value: T.signed(root.outcome.collateral)
-            full: T.clean(root.outcome.collateral)
+            visible: root.got !== undefined
+            label: root.words.gets === "collateral" ? qsTr("Collateral in the account you chose")
+                : root.words.gets === "stablecoins" ? qsTr("Stablecoins in the account you chose") : qsTr("Protocol tokens in the account you chose")
+            value: T.signed(root.got)
+            full: T.clean(root.got)
         }
         LogosText {
             Layout.fillWidth: true

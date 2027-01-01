@@ -41,6 +41,12 @@ const QString LIQUIDATE = QStringLiteral("liquidate");
 const QString CLAIM = QStringLiteral("claim");
 const QString PREPARE = QStringLiteral("prepare");
 const QString MOVE = QStringLiteral("move");
+// The ledger's: burn surplus against bad debt, start one of its two auctions, close one.
+const QString SETTLE = QStringLiteral("settle");
+const QString START = QStringLiteral("start");
+const QString CLOSE = QStringLiteral("close");
+// What an action is about when that isn't an account of its own.
+const QString LEDGER = QStringLiteral("ledger");
 // How often in a row the module may not answer about a proof before nobody knows what became of it.
 constexpr int PROOF_TRIES = 30;
 
@@ -105,11 +111,23 @@ QString balanceIn(const QVariantList& holdings, const QString& id)
     return {};
 }
 
-// The loan, auction or account an action is about.
+// The loan, auction or account an action is about. An auction that is to be started is called by
+// its kind, "surplus" or "debt": there is one of each at a time.
 QString subjectOf(const QString& action, const QVariantMap& question)
 {
-    return text(question, action == LIQUIDATE ? "positionId" : action == PREPARE ? "accountId"
-        : action == MOVE ? "toId" : "auctionId");
+    return action == SETTLE ? LEDGER
+        : text(question, action == LIQUIDATE ? "positionId" : action == PREPARE ? "accountId"
+            : action == MOVE ? "toId" : action == START ? "kind" : "auctionId");
+}
+
+// The list of holdings a bid at this kind of auction pays with, or is paid to.
+QString tokenOf(const QString& kind, bool pays)
+{
+    if (kind == QStringLiteral("surplus"))
+        return pays ? QStringLiteral("protocolTokens") : QStringLiteral("stablecoins");
+    if (pays)
+        return QStringLiteral("stablecoins");
+    return kind == QStringLiteral("debt") ? QStringLiteral("protocolTokens") : QStringLiteral("collateral");
 }
 
 // What the module takes for each action. It refuses a request with anything else in it.
@@ -124,6 +142,9 @@ QVariantMap moduleRequest(const QVariantMap& request)
         { PREPARE, { QStringLiteral("accountId"), QStringLiteral("asset") } },
         { MOVE, { QStringLiteral("fromId"), QStringLiteral("toId"), QStringLiteral("asset"),
                   QStringLiteral("amount") } },
+        { SETTLE, {} },
+        { START, { QStringLiteral("kind") } },
+        { CLOSE, { QStringLiteral("auctionId") } },
     };
     QVariantMap taken;
     for (const QString& field : fields.value(text(request, "action")))
@@ -315,6 +336,7 @@ void LiquidationUiBackend::syncWalletState()
     // The loans and auctions are the network's, not the wallet's: only these go.
     setCollateralHoldings({});
     setStablecoinHoldings({});
+    setProtocolTokenHoldings({});
     setHoldingsRead(false);
     setHoldingsUnread(0);
     setHoldingsError({});
@@ -474,17 +496,24 @@ void LiquidationUiBackend::showOutcome()
     if (m_settledContext.isEmpty() || !m_awaited.isEmpty() || !holdingsError().isEmpty())
         return;
     const QVariantMap before = m_settledContext.value(QStringLiteral("balances")).toMap();
-    QVariantMap changes { { QStringLiteral("ownerId"), text(m_settledContext, "ownerId") } };
+    QVariantMap changes { { QStringLiteral("ownerId"), text(m_settledContext, "ownerId") },
+                          { QStringLiteral("auctionKind"), text(m_settledContext, "auctionKind") } };
     for (auto account = before.cbegin(); account != before.cend(); ++account) {
         const QVariantMap held = account.value().toMap();
-        const bool pays = text(held, "token") == QStringLiteral("stablecoins");
-        const QString change = difference(text(held, "balance"),
-            balanceIn(pays ? stablecoinHoldings() : collateralHoldings(), account.key()));
+        const QString token = text(held, "token");
+        const QString change = difference(text(held, "balance"), balanceIn(holdingsOf(token), account.key()));
         if (!change.isEmpty())
-            changes[pays ? QStringLiteral("stablecoins") : QStringLiteral("collateral")] = change;
+            changes[token] = change;
     }
     m_settledContext.clear();
     setOutcome(changes);
+}
+
+QVariantList LiquidationUiBackend::holdingsOf(const QString& token) const
+{
+    return token == QStringLiteral("stablecoins")  ? stablecoinHoldings()
+        : token == QStringLiteral("protocolTokens") ? protocolTokenHoldings()
+                                                    : collateralHoldings();
 }
 
 bool LiquidationUiBackend::readHoldings()
@@ -496,7 +525,7 @@ bool LiquidationUiBackend::readHoldings()
         if (accounts->data(account, WalletAccountModel::IsPublicRole).toBool())
             ids << accounts->data(account, WalletAccountModel::AddressRole).toString();
     }
-    // An account that is in none of the lists, `unreadAccounts` included, holds neither token.
+    // An account that is in none of the lists, `unreadAccounts` included, holds none of the tokens.
     const quint64 asked = m_refreshes;
     const QVariantMap held = m_logos->liquidation_module.tokenHoldings(
         { { QStringLiteral("accountIds"), ids } }, nullptr, Timeout(READ_TIMEOUT_MILLISECONDS));
@@ -512,6 +541,8 @@ bool LiquidationUiBackend::readHoldings()
         return false;
     setCollateralHoldings(held.value(QStringLiteral("collateral")).toList());
     setStablecoinHoldings(held.value(QStringLiteral("stablecoins")).toList());
+    // Nothing in it where the deployment has no such token.
+    setProtocolTokenHoldings(held.value(QStringLiteral("protocolTokens")).toList());
     setHoldingsUnread(int(held.value(QStringLiteral("unreadAccounts")).toList().size()));
     setHoldingsRead(true);
     setHoldingsError({});
@@ -611,6 +642,7 @@ void LiquidationUiBackend::showFlow()
         if (text(flow, "error") == QStringLiteral("not_recorded"))
             flow[QStringLiteral("reason")] = recordsFile();
         flow[QStringLiteral("auctionId")] = text(m_context, "auctionId");
+        flow[QStringLiteral("auctionKind")] = text(m_context, "auctionKind");
         flow[QStringLiteral("request")] = m_context.value(QStringLiteral("request"));
         if (m_proving)
             flow[QStringLiteral("provingSeconds")] = QString::number(m_provingSeconds);
@@ -776,7 +808,7 @@ QVariantMap LiquidationUiBackend::previewAction(QVariantMap request)
 {
     const QString action = text(request, "action");
     QVariantMap question = moduleRequest(request);
-    if (question.isEmpty())
+    if (subjectOf(action, question).isEmpty())
         return errorResult(QStringLiteral("bad_request"));
     const bool test = request.value(QStringLiteral("test")).toBool();
     // Whose fee the user agrees to. The wallet can name another one while the module answers.
@@ -796,7 +828,11 @@ QVariantMap LiquidationUiBackend::previewAction(QVariantMap request)
         : action == BID                      ? module.previewBid(question, nullptr, timeout)
         : action == PREPARE                  ? module.previewPrepareHolding(question, nullptr, timeout)
         : action == MOVE                     ? module.previewMoveTokens(question, nullptr, timeout)
-                                             : module.previewClaim(question, nullptr, timeout);
+        : action == SETTLE                   ? module.previewSettle(question, nullptr, timeout)
+        : action == START                    ? module.previewStartAuction(question, nullptr, timeout)
+        : action == CLOSE                    ? module.previewCloseAuction(question, nullptr, timeout)
+        : action == CLAIM                    ? module.previewClaim(question, nullptr, timeout)
+                                             : errorResult(QStringLiteral("bad_request"));
     if (!isOk(result))
         return errorResult(errorOf(result));
     if (!blocker.isEmpty())
@@ -820,7 +856,11 @@ QVariantMap LiquidationUiBackend::submit(const QString& kind, QVariantMap& conte
         : kind == BID                            ? module.placeBid(request, &error, timeout)
         : kind == PREPARE                        ? module.prepareHolding(request, &error, timeout)
         : kind == MOVE                           ? module.moveTokens(request, &error, timeout)
-                                                 : module.claimCollateral(request, &error, timeout);
+        : kind == SETTLE                         ? module.settle(request, &error, timeout)
+        : kind == START                          ? module.startAuction(request, &error, timeout)
+        : kind == CLOSE                          ? module.closeAuction(request, &error, timeout)
+        : kind == CLAIM                          ? module.claimCollateral(request, &error, timeout)
+                                                 : errorResult(QStringLiteral("not_sent:bad_request"));
     // The call can fail after the transaction was accepted, and nothing here can tell.
     if (!error.ok())
         return errorResult(QStringLiteral("submission_unknown"), QString::fromStdString(error.message));
@@ -950,8 +990,10 @@ QVariantMap LiquidationUiBackend::startAction(QVariantMap request)
     const QVariantMap shown = request.value(QStringLiteral("shown")).toMap();
     const char* gain = action == LIQUIDATE ? "reward" : "collateral";
     const bool gains = action == LIQUIDATE || action == CLAIM;
-    const bool worse = gains
-        && (isLess(text(preview, gain), text(shown, gain)) || text(preview, "auctionId") != text(shown, "auctionId"));
+    // Starting and closing give nobody anything, but it must be the auction that was shown.
+    const bool names = gains || action == START || action == CLOSE;
+    const bool worse = (names && text(preview, "auctionId") != text(shown, "auctionId"))
+        || (gains && isLess(text(preview, gain), text(shown, gain)));
     const QString payer = text(preview, "feePayerId");
     const QString maximumFee = text(shown.value(QStringLiteral("fee")).toMap(), "maximum");
     if (maximumFee.isEmpty() || worse || payer != text(shown, "feePayerId") || !preview.value(QStringLiteral("accepted")).toBool()) {
@@ -970,10 +1012,10 @@ QVariantMap LiquidationUiBackend::startAction(QVariantMap request)
     // The module compares once more, right before the wallet sends it, and has it signed for no
     // more than this fee.
     QVariantMap agreed { { QStringLiteral("maximumFee"), maximumFee } };
-    if (gains) {
+    if (names)
         agreed[QStringLiteral("auctionId")] = text(shown, "auctionId");
+    if (gains)
         agreed[QLatin1String(gain)] = text(shown, gain);
-    }
     submission[QStringLiteral("agreed")] = agreed;
     // Whoever signs: each of their nonces moves when it is included.
     QVariantList signers { payer };
@@ -983,20 +1025,23 @@ QVariantMap LiquidationUiBackend::startAction(QVariantMap request)
         !signer.isEmpty() && !signers.contains(signer))
         signers << signer;
     QVariantMap balances;
-    const auto note = [&](const QString& id, const char* token, const QVariantList& holdings) {
-        if (const QString balance = balanceIn(holdings, id); !balance.isEmpty())
-            balances[id] = QVariantMap { { QStringLiteral("token"), QLatin1String(token) },
+    const auto note = [&](const QString& id, const QString& token) {
+        if (const QString balance = balanceIn(holdingsOf(token), id); !balance.isEmpty())
+            balances[id] = QVariantMap { { QStringLiteral("token"), token },
                                          { QStringLiteral("balance"), balance } };
     };
-    note(text(question, "bidderId"), "stablecoins", stablecoinHoldings());
+    // Of a bid only: a start has a kind too, and moves nobody's tokens.
+    const QString sale = action == BID ? text(preview, "kind") : QString();
+    note(text(question, "bidderId"), tokenOf(sale, true));
     note(text(question, action == LIQUIDATE ? "rewardToId" : action == BID ? "collateralToId" : "toId"),
-         "collateral", collateralHoldings());
+         tokenOf(sale, false));
     // The reads above let other calls in.
     if (isOpen() || m_recordKey.isEmpty())
         return errorResult(QStringLiteral("operation_running"));
     m_context = { { QStringLiteral("request"), submission },
                   { QStringLiteral("ownerId"), subject },
                   { QStringLiteral("auctionId"), text(preview, "auctionId") },
+                  { QStringLiteral("auctionKind"), text(preview, "kind") },
                   { QStringLiteral("signerIds"), signers },
                   { QStringLiteral("balances"), balances },
                   { QStringLiteral("recordKey"), m_recordKey } };

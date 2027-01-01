@@ -15,7 +15,7 @@ LiqCard {
 
     property var backend: null
     property var runtime: null
-    // What it is to hold: "stablecoins" to bid with, or "collateral" to claim to.
+    // What it is to hold: "stablecoins" or "protocolTokens" to bid with, or "collateral" to claim to.
     property string token: "stablecoins"
 
     signal started()
@@ -27,19 +27,20 @@ LiqCard {
     // Those that hold the token already, then those that hold none: an account holds only one kind.
     readonly property var usable: accounts.filter(function(entry) { return T.clean(entry[token]) !== "" })
         .concat(accounts.filter(function(entry) {
-            return T.clean(entry.stablecoins) === "" && T.clean(entry.collateral) === "" && entry.otherToken !== true
+            return T.clean(entry.stablecoins) === "" && T.clean(entry.collateral) === "" && T.clean(entry.protocolTokens) === "" && entry.otherToken !== true
         }))
     property string chosen: ""
     readonly property var account: usable.filter(function(entry) { return entry.id === chosen })[0] || usable[0] || null
     readonly property string accountId: account ? account.id : ""
     readonly property bool prepared: account !== null && T.clean(account[token]) !== ""
-    readonly property bool bidding: token === "stablecoins"
-    readonly property var publicTokens: backend ? Array.from((bidding ? backend.stablecoinHoldings : backend.collateralHoldings) || []) : []
+    readonly property bool bidding: token !== "collateral"
+    readonly property bool protocol: token === "protocolTokens"
+    readonly property var publicTokens: T.holdings(backend, token)
     readonly property string payer: backend ? T.clean(backend.feePayerId) : ""
     readonly property var moves: [
-        { text: bidding ? qsTr("Put stablecoins in") : qsTr("Put collateral in"), asset: token, into: true },
+        { text: protocol ? qsTr("Put protocol tokens in") : bidding ? qsTr("Put stablecoins in") : qsTr("Put collateral in"), asset: token, into: true },
         { text: qsTr("Put network tokens in, for the fee"), asset: "native", into: true },
-        { text: bidding ? qsTr("Take stablecoins out") : qsTr("Take collateral out"), asset: token, into: false },
+        { text: protocol ? qsTr("Take protocol tokens out") : bidding ? qsTr("Take stablecoins out") : qsTr("Take collateral out"), asset: token, into: false },
         { text: qsTr("Take network tokens out"), asset: "native", into: false }
     ]
     readonly property var move: moves[Math.max(0, moveBox.currentIndex)]
@@ -58,7 +59,9 @@ LiqCard {
         Layout.fillWidth: true
         wrapMode: Text.WordWrap
         color: Theme.palette.textSecondary
-        text: root.bidding
+        text: root.protocol
+            ? qsTr("A bid from a private account doesn't name it. The account needs protocol tokens to bid with and network tokens for its own fee.")
+            : root.bidding
             ? qsTr("A bid from a private account doesn't name it. The account needs stablecoins to bid with and network tokens for its own fee.")
             : qsTr("You can send the collateral to a private account. The claim names you and that account. What the account does later isn't public.")
     }
@@ -128,7 +131,7 @@ LiqCard {
         LiqValue {
             objectName: "liqPrivateTokens"
             visible: root.prepared
-            label: root.bidding ? qsTr("Stablecoins in it") : qsTr("Collateral in it")
+            label: root.protocol ? qsTr("Protocol tokens in it") : root.bidding ? qsTr("Stablecoins in it") : qsTr("Collateral in it")
             value: root.prepared ? T.amount(root.account[root.token]) : ""
             full: root.prepared ? T.clean(root.account[root.token]) : ""
         }
@@ -144,7 +147,7 @@ LiqCard {
             Layout.fillWidth: true
             visible: root.account !== null && !root.prepared
             wrapMode: Text.WordWrap
-            text: (root.bidding ? qsTr("Step 2: make it able to hold this stablecoin.") : qsTr("Step 2: make it able to hold the collateral token."))
+            text: (root.protocol ? qsTr("Step 2: make it able to hold the protocol token.") : root.bidding ? qsTr("Step 2: make it able to hold this stablecoin.") : qsTr("Step 2: make it able to hold the collateral token."))
                 + " " + qsTr("Everyone can see which public account paid the fee and which token it is about, but not your private account.") + " " + T.proofTime()
         }
 
