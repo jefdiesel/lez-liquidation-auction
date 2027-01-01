@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QFile>
 #include <QHash>
 #include <QString>
 #include <QStringList>
@@ -8,8 +9,16 @@
 #include <QVariantList>
 
 #include <functional>
+#include <string>
 #include <utility>
 #include <vector>
+
+namespace logos {
+struct CallError {
+    std::string code;
+    bool ok() const { return code.empty(); }
+};
+}
 
 struct Timeout {
     explicit Timeout(int = 20000) { }
@@ -63,6 +72,8 @@ public:
     QString openedPassword;
     bool openedForceRpc = false;
     QString createdConfig;
+    // What was in it then.
+    QByteArray createdSettings;
     QString createdStorage;
     QString createdPassword;
     bool createdForceRpc = false;
@@ -103,6 +114,8 @@ public:
                        bool forceRpc)
     {
         createdConfig = config;
+        if (QFile file(config); file.open(QIODevice::ReadOnly))
+            createdSettings = file.readAll();
         createdStorage = storage;
         createdPassword = password;
         createdForceRpc = forceRpc;
@@ -118,6 +131,26 @@ public:
             deliver(QStringLiteral("create_new"), std::move(callback),
                     create_new(config, storage, password, forceRpc));
         });
+    }
+
+    // What restores answer, one after another, and the accounts each leaves.
+    std::vector<std::pair<int, int>> restores;
+    std::vector<unsigned> restoredDepths;
+    QString restoredPhrase;
+    // Shares its storage with what was sent, so it shows whether that was wiped.
+    QString sentPhrase;
+    void restore_storageAsync(const QString& phrase, unsigned depth, std::function<void(int)> callback,
+                              Timeout = Timeout())
+    {
+        restoredPhrase = QString(phrase.constData(), phrase.size());
+        sentPhrase = phrase;
+        const auto [result, found] = restores.at(restoredDepths.size());
+        restoredDepths.push_back(depth);
+        accounts.clear();
+        for (int index = 0; index < found; ++index)
+            accounts << QVariantMap { { QStringLiteral("account_id"), QString::number(index) },
+                                      { QStringLiteral("is_public"), false } };
+        deliver(QStringLiteral("restore_storage"), std::move(callback), int(result));
     }
 
     int save()
@@ -142,14 +175,24 @@ public:
         deliver(QStringLiteral("get_last_synced_block"), std::move(callback), get_last_synced_block());
     }
 
+    // The wallet is busy for longer than a call waits.
+    bool heightUnanswered = false;
     void get_current_block_heightAsync(std::function<void(int)> callback)
     {
-        deliver(QStringLiteral("get_current_block_height"), std::move(callback), get_current_block_height());
+        deliver(QStringLiteral("get_current_block_height"), std::move(callback),
+                heightUnanswered ? 0 : get_current_block_height());
     }
 
-    int sync_to_block(int)
+    // The node refuses an answer with more blocks than this. 0: it never does.
+    int mostBlocks = 0;
+    int sync_to_block(int block)
     {
         ++syncCalls;
+        if (mostBlocks > 0) {
+            if (block - lastSyncedBlock > mostBlocks)
+                return 16;
+            lastSyncedBlock = qMax(lastSyncedBlock, block);
+        }
         return syncResult;
     }
 
@@ -169,16 +212,28 @@ public:
             callback(syncResult);
     }
 
-    QString get_sequencer_addr() const { return sequencerAddress; }
+    // Busy with something long: the call ends without an answer.
+    bool silent = false;
+    QString get_sequencer_addr(logos::CallError* error = nullptr) const
+    {
+        if (silent && error)
+            error->code = "timeout";
+        return silent ? QString() : sequencerAddress;
+    }
 
     void get_sequencer_addrAsync(std::function<void(QString)> callback)
     {
         deliver(QStringLiteral("get_sequencer_addr"), std::move(callback), get_sequencer_addr());
     }
 
-    QVariantList list_accounts()
+    bool listUnanswered = false;
+    QVariantList list_accounts(logos::CallError* error = nullptr)
     {
         ++listCalls;
+        if (listUnanswered && error) {
+            error->code = "timeout";
+            return {};
+        }
         return accounts;
     }
 

@@ -65,15 +65,25 @@ public:
 
     void start();
     QString createAccount(bool isPublic);
+    // While the wallet proves a transaction it answers nothing else for minutes. Paused, it
+    // isn't asked for its accounts, so that its silence isn't taken for a failure.
+    void setPaused(bool paused);
     void refresh();
     QString balance(const QString& accountId, bool isPublic);
     // Selects the fee payer; only a funded public wallet account is accepted.
     // The choice persists per app across restarts.
     bool setFeePayer(const QString& accountId);
+    // Accounts that never pay a fee for anything else, whatever they hold: a fee would show that
+    // they belong together with the account it is paid for.
+    void setReserved(const QStringList& accountIds);
     QString createDefaultWallet(const QString& password);
     QString createWallet(const QString& configPath,
                          const QString& storagePath,
                          const QString& password);
+    // Makes the wallet of a recovery phrase. The state says "restoring" until it is found, then
+    // goes on like an opening, or "closed" with the reason in syncError.
+    // Without a password after a restore that found its wallet: searches that one deeper.
+    bool restoreWallet(const QString& password, const QString& mnemonic);
     bool open(const QString& password = {}, bool requirePasswordCheck = false);
     void cancelSync();
     void disconnect();
@@ -89,6 +99,7 @@ private:
     void openOnStartup();
     bool beginOpen(const QString& config, const QString& storage,
                    const QString& password, bool onStartup, bool requirePasswordCheck = false);
+    void syncNewWallet();
     void applySnapshot(const WalletSnapshot& snapshot, bool newSession = false);
     void selectFeePayer(const QVector<WalletAccount>& accounts);
     void applySyncProgress(const WalletSyncProgress& progress);
@@ -107,9 +118,13 @@ private:
     QTimer* m_snapshotPollTimer;
     int m_snapshotRetryDelayMs = 1000;
     int m_refreshFailures = 0;
+    bool m_paused = false;
     bool m_refreshInFlight = false;
     bool m_started = false;
+    // A restore found the wallet, and the next start opens it.
+    bool m_restored = false;
     QVector<WalletAccount> m_accounts;
     QStringList m_accountIdentities;
+    QStringList m_reserved;
     quint64 m_operationGeneration = 0;
 };

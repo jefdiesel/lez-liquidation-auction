@@ -7,7 +7,8 @@ import Logos.Controls
 import Logos.Layouts
 
 // Creates a wallet, then shows its recovery phrase until the user says it is
-// backed up. Nothing closes it while it works or while the phrase shows.
+// backed up. Or makes the wallet of a phrase the user has. Nothing closes it
+// while it works or while the phrase shows.
 LogosDialog {
     id: root
 
@@ -25,27 +26,121 @@ LogosDialog {
     property int syncRemainingBlocks: 0
     property string syncError: ""
 
+    // Whether the app can restore a wallet, and why it last couldn't.
+    property bool canRestore: false
+    property string restoreError: ""
+    property bool restoreMode: false
+    property bool restoring: false
+    property string phraseError: ""
+
     readonly property bool showingPhrase: root.mnemonic.length > 0
 
     signal createRequested(string password)
+    // Without a password: search the wallet that was just found deeper.
+    signal restoreRequested(string password, string phrase)
     signal copyRequested(string text)
     signal cancelSyncRequested()
 
     function tryCreate() {
         root.errorText = ""
-        root.passwordError = passwordField.text.length === 0 ? qsTr("Password cannot be empty.") : ""
-        root.confirmError = root.passwordError.length === 0 && passwordField.text !== confirmField.text
+        root.phraseError = root.restoreMode && phraseField.text.trim() === "" ? qsTr("Enter your recovery phrase.") : ""
+        root.passwordError = root.deeper ? "" : passwordField.text.length === 0 ? qsTr("Password cannot be empty.") : ""
+        root.confirmError = !root.deeper && root.passwordError.length === 0 && passwordField.text !== confirmField.text
             ? qsTr("Passwords do not match.") : ""
-        if (root.passwordError.length > 0 || root.confirmError.length > 0)
+        if (root.passwordError.length > 0 || root.confirmError.length > 0 || root.phraseError.length > 0)
             return
-        root.createRequested(passwordField.text)
+        if (root.restoreMode)
+            root.restoreRequested(root.deeper ? "" : passwordField.text, phraseField.text)
+        else
+            root.createRequested(passwordField.text)
+    }
+
+    // The phrase isn't kept longer than it is used.
+    function forgetPhrase() {
+        phraseField.text = ""
+        phraseShown.checked = false
+    }
+
+    function explainRestore(code) {
+        if (code.startsWith("phrase_word:"))
+            return qsTr("Word %1 isn't a recovery word. Check its spelling.").arg(code.slice(12))
+        switch (code) {
+        case "phrase_length": return qsTr("A recovery phrase has 12, 15, 18, 21 or 24 words, with a space between them.")
+        case "": return ""
+        case "restore_unfinished": return qsTr("The last restore didn't get to the end. Enter your phrase to start again.")
+        case "phrase_checksum":
+        case "invalid_phrase": return qsTr("This isn't a valid recovery phrase. Check the words and their order.")
+        case "wallet_exists": return qsTr("There is a wallet here already, so nothing was changed.")
+        case "restart_needed": return qsTr("A restore that didn't finish is still open. Quit Basecamp and open it again, then try once more.")
+        case "restore_running": return qsTr("Another app or another copy of Basecamp is restoring a wallet here. Wait until it is done.")
+        case "reopen_needed": return qsTr("Quit Basecamp and open it again, then unlock the wallet with its new password. Until then it can't send or show anything, here or in other apps.")
+        case "other_phrase": return qsTr("This is another phrase than the one of this wallet. Nothing was changed.")
+        case "restore_failed": return qsTr("The search for your accounts stopped. Nothing is lost: check your connection and start again.")
+        case "capability_unavailable": return qsTr("This app can't restore a wallet.")
+        default: return qsTr("The wallet could not be restored.")
+        }
+    }
+    function restoreRefused() {
+        root.forgetPhrase()
+        root.errorText = root.explainRestore(root.restoreError)
+    }
+    // Everything was found, and the wallet waits for the next start.
+    readonly property bool restored: root.restoreMode && root.restoreError === "reopen_needed"
+    onRestoreErrorChanged: {
+        if (!root.opened || !root.restoreMode || root.restoreError === "")
+            return
+        if (root.restoreError === "reopen_needed") {
+            if (root.deeper)
+                ++root.searches
+            root.deeper = false
+            return
+        }
+        // What a deeper search left undone is a restore from the start.
+        if (root.deeper && ["restore_failed", "restart_needed"].indexOf(root.restoreError) >= 0)
+            root.deeper = false
+        root.restoreRefused()
+    }
+    // Somebody misses an account. A search ends when this many in a row were never used.
+    property bool deeper: false
+    property int searches: 0
+    readonly property var unusedInARow: [32, 128, 512]
+    onRestoringChanged: {
+        if (!root.restoring)
+            return
+        root.forgetPhrase()
+        root.firstBlock = -1
+        root.timeLeft = ""
+    }
+
+    // How long the rest takes at the speed of this search so far.
+    property int firstBlock: -1
+    property double firstAt: 0
+    property string timeLeft: ""
+    property var now: function() { return Date.now() }
+    onSyncCurrentBlockChanged: {
+        if (!root.restoring || !root.syncProgressKnown)
+            return
+        // A deeper search starts at the first block again.
+        if (root.firstBlock < 0 || root.syncCurrentBlock < root.firstBlock) {
+            root.firstBlock = root.syncCurrentBlock
+            root.firstAt = root.now()
+            root.timeLeft = ""
+            return
+        }
+        const seconds = (root.now() - root.firstAt) / 1000
+        const read = root.syncCurrentBlock - root.firstBlock
+        if (seconds < 30 || read <= 0)
+            return
+        const minutes = Math.ceil((root.syncTargetBlock - root.syncCurrentBlock) * seconds / read / 60)
+        root.timeLeft = minutes <= 1 ? qsTr("About a minute left.") : qsTr("About %1 minutes left.").arg(minutes)
     }
 
     parent: Overlay.overlay
-    title: root.showingPhrase ? qsTr("Back up recovery phrase") : qsTr("Create wallet")
+    title: root.showingPhrase ? qsTr("Back up recovery phrase")
+         : root.restoreMode ? qsTr("Restore wallet") : qsTr("Create wallet")
     preferredWidth: 420
     fullPage: true
-    closePolicy: root.busy || root.showingPhrase
+    closePolicy: root.busy || root.restoring || root.showingPhrase
         ? Popup.NoAutoClose
         : Popup.CloseOnEscape | Popup.CloseOnPressOutside
 
@@ -53,11 +148,17 @@ LogosDialog {
         passwordField.text = ""
         confirmField.text = ""
         acknowledgement.checked = false
-        root.errorText = ""
+        root.forgetPhrase()
+        root.phraseError = ""
         root.passwordError = ""
         root.confirmError = ""
         root.mnemonic = ""
+        root.deeper = false
+        root.searches = 0
+        root.restoreMode = root.canRestore && root.restoreError === "restore_unfinished"
+        root.errorText = root.restoreMode ? root.explainRestore(root.restoreError) : ""
     }
+    onClosed: root.forgetPhrase()
     onOpened: passwordField.forceActiveFocus()
 
     body: ColumnLayout {
@@ -66,11 +167,16 @@ LogosDialog {
         ColumnLayout {
             Layout.fillWidth: true
             spacing: Theme.spacing.large
-            visible: !root.showingPhrase
+            visible: !root.showingPhrase && !root.restoring && (!root.restored || root.deeper)
 
             LogosText {
                 Layout.fillWidth: true
-                text: root.walletHome.length > 0
+                text: root.deeper
+                    ? qsTr("Looks further, until %1 accounts in a row were never used. It reads the whole chain again and takes several times as long as the first search. If it is cut off, you start again from your phrase.")
+                        .arg(root.unusedInARow[root.searches + 1])
+                    : root.restoreMode
+                    ? qsTr("Restoring downloads the whole chain. At the end of 2026 that was 1.5 GB and about 25 minutes on the public testnet, and it grows. The time left is shown after half a minute. If Basecamp is closed meanwhile, it starts over.")
+                    : root.walletHome.length > 0
                     ? qsTr("Wallet will be stored at %1").arg(root.walletHome)
                     : qsTr("Wallet will use default storage")
                 color: Theme.palette.textSecondary
@@ -79,7 +185,35 @@ LogosDialog {
 
             LogosFormField {
                 Layout.fillWidth: true
-                label: qsTr("Password")
+                visible: root.restoreMode
+                label: qsTr("Recovery phrase")
+                error: root.phraseError
+
+                LogosTextField {
+                    id: phraseField
+                    objectName: "walletPhraseField"
+                    textInput.Accessible.name: phraseField.Accessible.name
+                    textInput.Accessible.description: phraseField.Accessible.description
+                    textInput.inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText | Qt.ImhNoAutoUppercase
+                    placeholderText: qsTr("Your words, in order")
+                    // Hidden, it can't be copied from the field either.
+                    echoMode: phraseShown.checked ? TextInput.Normal : TextInput.Password
+                    enabled: !root.busy
+                }
+            }
+
+            LogosCheckbox {
+                id: phraseShown
+                objectName: "walletPhraseShown"
+                Layout.fillWidth: true
+                visible: root.restoreMode
+                text: qsTr("Show the words")
+            }
+
+            LogosFormField {
+                Layout.fillWidth: true
+                visible: !root.deeper
+                label: root.restoreMode ? qsTr("New password") : qsTr("Password")
                 error: root.passwordError
 
                 LogosTextField {
@@ -96,6 +230,7 @@ LogosDialog {
 
             LogosFormField {
                 Layout.fillWidth: true
+                visible: !root.deeper
                 label: qsTr("Confirm password")
                 error: root.confirmError
 
@@ -118,6 +253,57 @@ LogosDialog {
                 severity: LogosNotice.Error
                 message: root.errorText
             }
+
+            LogosButton {
+                objectName: "walletRestoreModeButton"
+                Layout.fillWidth: true
+                visible: root.canRestore && !root.deeper
+                enabled: !root.busy
+                text: root.restoreMode ? qsTr("Create a new wallet instead") : qsTr("I have a recovery phrase")
+                onClicked: {
+                    root.restoreMode = !root.restoreMode
+                    root.forgetPhrase()
+                    root.errorText = ""
+                    root.phraseError = ""
+                }
+            }
+        }
+
+        LogosNotice {
+            objectName: "walletRestoring"
+            Layout.fillWidth: true
+            shown: root.restoring
+            severity: LogosNotice.Info
+            title: qsTr("Searching for your accounts")
+            message: (root.syncProgressKnown
+                ? qsTr("%1 of %2 blocks read.").arg(root.syncCurrentBlock).arg(root.syncTargetBlock)
+                : qsTr("Starting.")) + (root.timeLeft !== "" ? " " + root.timeLeft : "") + " "
+                + qsTr("Keep Basecamp open and this computer online: if this is cut off, it starts over.")
+        }
+
+        LogosNotice {
+            objectName: "walletRestored"
+            Layout.fillWidth: true
+            shown: root.restored && !root.restoring && !root.deeper
+            severity: LogosNotice.Success
+            title: qsTr("The search is done")
+            message: root.explainRestore("reopen_needed")
+        }
+        LogosText {
+            objectName: "walletSearchedTo"
+            Layout.fillWidth: true
+            visible: root.restored && !root.restoring && !root.deeper
+            text: qsTr("The search stopped where %1 accounts in a row were never used, for public and private accounts apart, or after 4,095 of each. An account after such a gap isn't found. Every valid phrase opens a wallet, so if yours seems empty after the restart, check the phrase.")
+                .arg(root.unusedInARow[root.searches])
+            color: Theme.palette.textSecondary
+            wrapMode: Text.WordWrap
+        }
+        LogosButton {
+            objectName: "walletSearchDeeperButton"
+            Layout.fillWidth: true
+            visible: root.restored && !root.restoring && !root.deeper && root.searches + 1 < root.unusedInARow.length
+            text: qsTr("Search deeper")
+            onClicked: root.deeper = true
         }
 
         ColumnLayout {
@@ -189,10 +375,16 @@ LogosDialog {
 
     leftActions: [
         LogosButton {
-            visible: !root.showingPhrase
-            text: qsTr("Cancel")
+            visible: !root.showingPhrase && !root.restoring
+            text: root.restored && !root.deeper ? qsTr("Close") : qsTr("Cancel")
             enabled: !root.busy
-            onClicked: root.close()
+            onClicked: {
+                root.forgetPhrase()
+                if (root.restored && root.deeper)
+                    root.deeper = false
+                else
+                    root.close()
+            }
         }
     ]
 
@@ -200,10 +392,11 @@ LogosDialog {
         LogosButton {
             id: createButton
             objectName: "createWalletButton"
-            visible: !root.showingPhrase
+            visible: !root.showingPhrase && (!root.restored || root.deeper)
             variant: LogosButton.Variant.Primary
-            text: root.busy ? qsTr("Creating...") : qsTr("Create wallet")
-            enabled: !root.busy
+            text: root.restoring ? qsTr("Restoring...") : root.busy ? qsTr("Creating...")
+                : root.deeper ? qsTr("Search deeper") : root.restoreMode ? qsTr("Restore wallet") : qsTr("Create wallet")
+            enabled: !root.busy && !root.restoring
             onClicked: root.tryCreate()
         },
         LogosButton {

@@ -31,6 +31,10 @@ class OperationFlow : public QObject {
     Q_OBJECT
 
 public:
+    // In the context of every step but the first: the nonces before the last one that was applied.
+    // A read that still shows the signer's is older than that step.
+    static inline const QString PASSED = QStringLiteral("passed");
+
     // `context` is the caller's own: what it needs to submit the steps, kept with the
     // record of a sent transaction.
     struct Calls {
@@ -53,7 +57,8 @@ public:
         std::function<QVariantMap(const QString& transactionId)> receipt;
         // Whether a step still holds. Asked before every step after the first, because the
         // caller's own checks were at the click. { status: ok }, or an error, and then the
-        // step is not sent; no answer is one too (check_unanswered). May be left out.
+        // step is not sent; no answer is one too (check_unanswered). With skip: true there is
+        // nothing left for this step to do, and the flow goes on. May be left out.
         std::function<QVariantMap(const QString& step, const QVariantMap& context)> check = {};
         // What became of a submission whose answer this flow didn't get, by what remember()
         // kept in the context: { transactionId } if it was sent, { state: working } while it

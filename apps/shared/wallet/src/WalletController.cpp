@@ -55,7 +55,12 @@ WalletController::WalletController(WalletProvider& wallet,
       m_snapshotPollTimer(new QTimer(this))
 {
     m_state.walletHome = defaultWalletHome();
-    m_state.walletExists = QFileInfo::exists(defaultStoragePath());
+    // Half a restored wallet isn't opened: accounts would seem to be missing.
+    removeRestoreSettings(defaultStoragePath());
+    const bool unfinished = QFileInfo::exists(unfinishedRestorePath(defaultStoragePath()));
+    m_state.walletExists = !unfinished && QFileInfo::exists(defaultStoragePath());
+    if (unfinished)
+        m_state.syncError = QStringLiteral("restore_unfinished");
 
     m_reachabilityTimer->setObjectName(QStringLiteral("walletReachabilityTimer"));
     m_reachabilityTimer->setInterval(10000);
@@ -106,6 +111,8 @@ void WalletController::openOnStartup()
 
     const QString config = defaultConfigPath();
     const QString storage = defaultStoragePath();
+    if (QFileInfo::exists(unfinishedRestorePath(storage)))
+        return;
     beginOpen(config, storage, {}, true);
 }
 
@@ -115,7 +122,8 @@ bool WalletController::beginOpen(const QString& config, const QString& storage,
 {
     if (m_state.isWalletOpen
         || m_state.syncStatus == QStringLiteral("opening")
-        || m_state.syncStatus == QStringLiteral("syncing")) {
+        || m_state.syncStatus == QStringLiteral("syncing")
+        || m_state.syncStatus == QStringLiteral("restoring")) {
     return false;
     }
 
@@ -143,6 +151,15 @@ bool WalletController::beginOpen(const QString& config, const QString& storage,
         [this, generation, config, storage, onStartup](WalletSession session) {
             if (generation != m_operationGeneration)
                 return;
+            if (session.failure == WalletFailure::ReopenNeeded) {
+                m_state.isWalletOpen = false;
+                m_state.initialSync = false;
+                m_state.syncStatus = QStringLiteral("closed");
+                m_state.syncError = walletFailureCode(session.failure);
+                m_state.walletExists = true;
+                emit stateChanged();
+                return;
+            }
             const bool locked = session.failure == WalletFailure::WrongPassword;
             if (session.failure == WalletFailure::WalletMissing || locked) {
                 m_state.isWalletOpen = false;
@@ -195,6 +212,10 @@ QString WalletController::createWallet(const QString& configPath,
     if (creation.mnemonic.isEmpty()) {
         qWarning() << "WalletController: wallet creation failed"
                    << walletFailureCode(creation.failure);
+        if (creation.failure == WalletFailure::RestartNeeded || creation.failure == WalletFailure::RestoreRunning) {
+            m_state.syncError = walletFailureCode(creation.failure);
+            emit stateChanged();
+        }
         return {};
     }
 
@@ -209,6 +230,12 @@ QString WalletController::createWallet(const QString& configPath,
         return creation.mnemonic;
     }
 
+    syncNewWallet();
+    return creation.mnemonic;
+}
+
+void WalletController::syncNewWallet()
+{
     const quint64 generation = ++m_operationGeneration;
     m_snapshotPollTimer->stop();
     m_refreshInFlight = false;
@@ -242,7 +269,64 @@ QString WalletController::createWallet(const QString& configPath,
                 return;
             applySyncProgress(progress);
         });
-    return creation.mnemonic;
+}
+
+bool WalletController::restoreWallet(const QString& password, const QString& mnemonic)
+{
+    if (m_state.isWalletOpen || password.isEmpty() != m_restored
+        || m_state.syncStatus == QStringLiteral("opening")
+        || m_state.syncStatus == QStringLiteral("syncing")
+        || m_state.syncStatus == QStringLiteral("restoring"))
+        return false;
+    const QString problem = recoveryPhraseProblem(mnemonic);
+    if (!problem.isEmpty()) {
+        m_state.syncError = problem;
+        emit stateChanged();
+        return false;
+    }
+
+    const QString config = defaultConfigPath();
+    const QString storage = defaultStoragePath();
+    const quint64 generation = ++m_operationGeneration;
+    m_state.syncStatus = QStringLiteral("restoring");
+    m_state.syncError.clear();
+    m_state.syncProgressKnown = false;
+    m_state.syncCurrentBlock = 0;
+    m_state.syncTargetBlock = 0;
+    m_state.syncRemainingBlocks = 0;
+    emit stateChanged();
+    m_wallet.restoreWalletAsync({ config, storage }, password, mnemonic,
+        [this, generation, config, storage](WalletFailure failure) {
+            if (generation != m_operationGeneration)
+                return;
+            if (failure != WalletFailure::None) {
+                if (failure != WalletFailure::OtherPhrase) {
+                    m_restored = failure == WalletFailure::ReopenNeeded;
+                    // Half a wallet isn't one.
+                    if (QFileInfo::exists(unfinishedRestorePath(storage)))
+                        m_state.walletExists = false;
+                }
+                if (failure == WalletFailure::ReopenNeeded) {
+                    m_state.configPath = config;
+                    m_state.storagePath = storage;
+                    m_state.walletExists = true;
+                    QSettings(SETTINGS_ORG, m_settingsApplication).setValue(DISCONNECTED_KEY, false);
+                }
+                m_state.syncStatus = QStringLiteral("closed");
+                m_state.syncError = walletFailureCode(failure);
+                emit stateChanged();
+                return;
+            }
+            m_state.configPath = config;
+            m_state.storagePath = storage;
+            m_state.walletExists = true;
+            QSettings(SETTINGS_ORG, m_settingsApplication).setValue(DISCONNECTED_KEY, false);
+            syncNewWallet();
+        }, [this, generation](WalletSyncProgress progress) {
+            if (generation == m_operationGeneration)
+                applySyncProgress(progress);
+        });
+    return true;
 }
 
 bool WalletController::open(const QString& password, bool requirePasswordCheck)
@@ -341,11 +425,22 @@ void WalletController::refresh()
     refreshSnapshot();
 }
 
+void WalletController::setPaused(bool paused)
+{
+    if (m_paused == paused)
+        return;
+    m_paused = paused;
+    if (paused)
+        m_snapshotPollTimer->stop();
+    else if (m_state.isWalletOpen && !m_state.initialSync)
+        scheduleSnapshotPoll(false);
+}
+
 // Background refreshes keep syncStatus at "ready", so the UI does not treat
 // every poll as a reconnect.
 void WalletController::refreshSnapshot()
 {
-    if (!m_state.isWalletOpen || m_state.initialSync || m_refreshInFlight)
+    if (!m_state.isWalletOpen || m_state.initialSync || m_refreshInFlight || m_paused)
         return;
 
     m_snapshotPollTimer->stop();
@@ -382,11 +477,25 @@ QString WalletController::balance(const QString& accountId, bool isPublic)
     return {};
 }
 
+void WalletController::setReserved(const QStringList& accountIds)
+{
+    QStringList now;
+    for (const QString& id : accountIds)
+        now << id.toLower();
+    if (now == m_reserved)
+        return;
+    m_reserved = now;
+    const QString before = m_state.feePayerId;
+    selectFeePayer(m_accounts);
+    if (m_state.feePayerId != before)
+        emit stateChanged();
+}
+
 bool WalletController::setFeePayer(const QString& accountId)
 {
     const QString id = accountId.trimmed().toLower();
     for (const WalletAccount& account : m_accounts) {
-        if (account.address.toLower() != id || !canPayFees(account, m_minimumFeeBalance))
+        if (account.address.toLower() != id || !canPayFees(account, m_minimumFeeBalance) || m_reserved.contains(id))
             continue;
         QSettings(SETTINGS_ORG, m_settingsApplication).setValue(FEE_PAYER_KEY, id);
         if (m_state.feePayerId != id) {
@@ -406,7 +515,7 @@ void WalletController::selectFeePayer(const QVector<WalletAccount>& accounts)
         .value(FEE_PAYER_KEY).toString();
     const WalletAccount* best = nullptr;
     for (const WalletAccount& account : accounts) {
-        if (!canPayFees(account, m_minimumFeeBalance))
+        if (!canPayFees(account, m_minimumFeeBalance) || m_reserved.contains(account.address.toLower()))
             continue;
         if (account.address.toLower() == saved) {
             m_state.feePayerId = saved;
@@ -474,7 +583,7 @@ void WalletController::applySyncProgress(const WalletSyncProgress& progress)
 // height first and skips the full sync (and its wallet save) when nothing is new.
 void WalletController::pollSnapshot()
 {
-    if (!m_state.isWalletOpen || m_refreshInFlight)
+    if (!m_state.isWalletOpen || m_refreshInFlight || m_paused)
         return;
 
     const quint64 generation = m_operationGeneration;
@@ -492,7 +601,7 @@ void WalletController::pollSnapshot()
 
 void WalletController::scheduleSnapshotPoll(bool retry)
 {
-    if (!m_state.isWalletOpen)
+    if (!m_state.isWalletOpen || m_paused)
         return;
 
     const int delay = retry ? m_snapshotRetryDelayMs : SNAPSHOT_POLL_INTERVAL_MS;

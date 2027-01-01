@@ -28,6 +28,8 @@ if(LOGOS_WALLET_BUILD_ACCESS)
         src/WalletProvider.h
         src/WalletProvider.cpp
         src/LogosWalletProvider.h
+        src/RestoreRelay.h
+        src/RestoreRelay.cpp
         src/LogosWalletProvider.cpp
         src/WalletAccountModel.h
         src/WalletAccountModel.cpp
@@ -65,6 +67,7 @@ if(LOGOS_WALLET_BUILD_QML)
     )
     set(wallet_public_qml
         qml/WalletControl.qml
+        qml/FeeReserveNotice.qml
         qml/ProgramAccountSelector.qml
         qml/TransactionConfirmationDialog.qml
         qml/SubmittedTransaction.qml
@@ -139,6 +142,7 @@ if(BUILD_TESTING)
         tests/cpp/LogosWalletProviderTest.cpp
         src/WalletProvider.cpp
         src/LogosWalletProvider.cpp
+        src/RestoreRelay.cpp
         src/WalletAccountModel.cpp
         src/WalletAccountModel.h
         src/WalletController.cpp
@@ -161,6 +165,7 @@ if(BUILD_TESTING)
         tests/cpp/LogosWalletActorTest.cpp
         src/WalletProvider.cpp
         src/LogosWalletProvider.cpp
+        src/RestoreRelay.cpp
     )
     target_compile_features(logos_wallet_actor_test PRIVATE cxx_std_17)
     target_include_directories(logos_wallet_actor_test PRIVATE tests/cpp/fixtures src)

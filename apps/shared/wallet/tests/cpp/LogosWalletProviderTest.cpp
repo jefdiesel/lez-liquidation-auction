@@ -1,22 +1,33 @@
 #include <QByteArray>
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLockFile>
 #include <QNetworkAccessManager>
+#include <QNetworkInterface>
+#include <QNetworkReply>
 #include <QScopeGuard>
 #include <QSettings>
 #include <QSignalSpy>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
+#include <QTemporaryFile>
 #include <QTimer>
 #include <QUrl>
 #include <QtTest>
 
+#include <memory>
+#include <optional>
+#include <tuple>
 #include <utility>
 
 #include "FakeWalletProvider.h"
 #include "LogosWalletProvider.h"
+#include "RestoreRelay.h"
 #include "WalletAccountModel.h"
 #include "WalletController.h"
 #include "logos_sdk.h"
@@ -67,10 +78,27 @@ private slots:
     void retriesCapabilityWarmupBeforeReadingWallet();
     void boundsPersistentCapabilityWarmupFailure();
     void reportsProgressDuringAsyncSync();
+    void catchesUpInSmallStepsAfterARefusal();
     void releasesAsyncSyncProgress_data();
     void releasesAsyncSyncProgress();
     void opensConfiguredWalletWhenNoSharedSessionExists();
     void createsAndPersistsWallet();
+    void restoresWallet();
+    void restoreLeavesNoRelayBehind_data();
+    void restoreLeavesNoRelayBehind();
+    void removesRestoreSettingsAtTheNextStart();
+    void restoredWalletWaitsForTheNextStart();
+    void relayAsksAgain();
+    void relayReadsAhead();
+    void relayPassesOnlyReads();
+    void checksRecoveryPhrase_data();
+    void checksRecoveryPhrase();
+    void wipesThePhrase();
+    void restoreTellsItsProgress();
+    void restoreNeverReplacesWallet();
+    void restoreStartsAgain();
+    void limitsBlocksPerRequest();
+    void controllerRestoresWallet();
     void cancelsWalletCreationOnDestruction_data();
     void cancelsWalletCreationOnDestruction();
     void cancelsControllerCreationOnDestruction();
@@ -241,6 +269,38 @@ void LogosWalletProviderTest::reportsProgressDuringAsyncSync()
         QVERIFY(progress.at(index - 1).currentBlock < progress.at(index).currentBlock);
 }
 
+// A wallet somebody already has asks for 100 blocks at once, which the node can refuse for ever.
+void LogosWalletProviderTest::catchesUpInSmallStepsAfterARefusal()
+{
+    for (const bool waits : { false, true }) {
+        LogosModules modules;
+        modules.lez_core.sequencerAddress = QStringLiteral("http://sequencer");
+        modules.lez_core.currentBlockHeight = 1500;
+        modules.lez_core.lastSyncedBlock = 1400;
+        modules.lez_core.mostBlocks = 7;
+        LogosWalletProvider provider(&modules);
+        WalletSession session;
+        bool completed = !waits;
+        if (waits)
+            provider.connectAsync({}, [&](WalletSession value) { completed = true; session = value; });
+        else
+            session = provider.connect({});
+        QTRY_VERIFY_WITH_TIMEOUT(completed, 2000);
+        QVERIFY(session.ok());
+        QCOMPARE(modules.lez_core.lastSyncedBlock, 1500);
+        // One refusal, then 15 steps.
+        QCOMPARE(modules.lez_core.syncCalls, 16);
+    }
+    // Not even that few: said, and not tried for ever.
+    LogosModules modules;
+    modules.lez_core.sequencerAddress = QStringLiteral("http://sequencer");
+    modules.lez_core.currentBlockHeight = 1500;
+    modules.lez_core.mostBlocks = 1;
+    LogosWalletProvider provider(&modules);
+    QCOMPARE(provider.connect({}).failure, WalletFailure::ReadFailed);
+    QCOMPARE(modules.lez_core.syncCalls, 2);
+}
+
 void LogosWalletProviderTest::releasesAsyncSyncProgress_data()
 {
     QTest::addColumn<bool>("deferred");
@@ -289,7 +349,8 @@ void LogosWalletProviderTest::releasesAsyncSyncProgress()
             if (cancelled)
                 provider.disconnect();
             modules.lez_core.finishSync();
-            if (!fails && !cancelled) {
+            // After a failure once more, with fewer blocks.
+            if (!cancelled) {
                 QCOMPARE(completed, 0);
                 QCOMPARE(modules.lez_core.syncCalls, 2);
                 QVERIFY(!lifetime.expired());
@@ -298,7 +359,7 @@ void LogosWalletProviderTest::releasesAsyncSyncProgress()
         }
 
         QCOMPARE(completed, cancelled ? 0 : 1);
-        QCOMPARE(modules.lez_core.syncCalls, fails || cancelled ? 1 : 2);
+        QCOMPARE(modules.lez_core.syncCalls, cancelled ? 1 : 2);
         QCOMPARE(progress.size(), fails || cancelled ? 1 : 3);
         if (!cancelled)
             QCOMPARE(result.failure, fails ? WalletFailure::ReadFailed : WalletFailure::None);
@@ -378,6 +439,654 @@ void LogosWalletProviderTest::createsAndPersistsWallet()
     const WalletCreation unsaved = unsavedProvider.createWallet(paths, QStringLiteral("secret"));
     QCOMPARE(unsaved.failure, WalletFailure::SaveFailed);
     QCOMPARE(unsaved.mnemonic, unsavedModules.lez_core.mnemonic);
+}
+
+namespace {
+// Published with BIP-39 as a test: entropy of zeros.
+const QString PHRASE = QStringLiteral("abandon abandon abandon abandon abandon abandon abandon abandon "
+                                      "abandon abandon abandon about");
+
+struct RestoreCase {
+    QTemporaryDir directory;
+    WalletPaths paths { directory.filePath(QStringLiteral("wallet/wallet_config.json")),
+                        directory.filePath(QStringLiteral("wallet/storage.json")) };
+    LogosModules modules;
+    std::unique_ptr<LogosWalletProvider> provider = std::make_unique<LogosWalletProvider>(&modules);
+
+    RestoreCase() { modules.lez_core.currentBlockHeight = 90; }
+    bool write(const QString& path, const QByteArray& text = "x")
+    {
+        QFile file(path);
+        return QDir().mkpath(QFileInfo(path).path()) && file.open(QIODevice::WriteOnly) && file.write(text) == text.size();
+    }
+    WalletFailure run(const QString& phrase = PHRASE, const QString& password = QStringLiteral("secret"))
+    {
+        auto failure = std::make_shared<std::optional<WalletFailure>>();
+        provider->restoreWalletAsync(paths, password, phrase,
+                                     [failure](WalletFailure value) { *failure = value; });
+        [&] { QTRY_VERIFY(failure->has_value()); }();
+        return failure->value_or(WalletFailure::ReadFailed);
+    }
+    bool unfinished() const { return QFileInfo::exists(unfinishedRestorePath(paths.storage)); }
+};
+}
+
+void LogosWalletProviderTest::restoresWallet()
+{
+    RestoreCase test;
+    auto& core = test.modules.lez_core;
+    core.lastSyncedBlock = 90;
+    // The last of 7 layers is only reached by the 32nd account.
+    core.restores = { { 0, 31 } };
+    QCOMPARE(test.run(QStringLiteral(" Abandon abandon\n") + PHRASE.section(QLatin1Char(' '), 2) + QStringLiteral("  ")), WalletFailure::ReopenNeeded);
+    QCOMPARE(core.restoredPhrase, PHRASE);
+    QCOMPARE(core.restoredDepths, std::vector<unsigned>({ 7 }));
+    QCOMPARE(core.createdPassword, QStringLiteral("secret"));
+    QVERIFY(core.saveCalls > 0);
+    QVERIFY(!test.unfinished());
+
+    // Somebody with more accounts than the small search covers.
+    RestoreCase deep;
+    deep.modules.lez_core.lastSyncedBlock = 90;
+    deep.modules.lez_core.restores = { { 0, 32 }, { 0, 200 }, { 0, 200 } };
+    QCOMPARE(deep.run(), WalletFailure::ReopenNeeded);
+    QCOMPARE(deep.modules.lez_core.restoredDepths, std::vector<unsigned>({ 7, 9, 10 }));
+
+    // Stopped before the end of the chain, or nobody says what it found: not a wallet to trust.
+    RestoreCase early, silent, none;
+    early.modules.lez_core.lastSyncedBlock = 89;
+    early.modules.lez_core.restores = { { 0, 3 } };
+    QCOMPARE(early.run(), WalletFailure::RestoreFailed);
+    QVERIFY(early.unfinished());
+    silent.modules.lez_core.lastSyncedBlock = 90;
+    silent.modules.lez_core.restores = { { 0, 3 } };
+    silent.modules.lez_core.listUnanswered = true;
+    QCOMPARE(silent.run(), WalletFailure::RestoreFailed);
+    none.modules.lez_core.lastSyncedBlock = 90;
+    none.modules.lez_core.restores = { { 0, 0 } };
+    QCOMPARE(none.run(), WalletFailure::RestoreFailed);
+
+    // How high the chain was at the start stays unknown: what it read is held against now.
+    for (const auto& [now, read, good] : { std::tuple(90, 90, true), std::tuple(90, 0, false), std::tuple(1000, 801, true),
+                                           std::tuple(1000, 799, false), std::tuple(0, 90, false) }) {
+        RestoreCase busy;
+        busy.modules.lez_core.heightUnanswered = true;
+        busy.modules.lez_core.currentBlockHeight = now;
+        busy.modules.lez_core.lastSyncedBlock = read;
+        busy.modules.lez_core.restores = { { 0, 3 } };
+        QCOMPARE(busy.run(), good ? WalletFailure::ReopenNeeded : WalletFailure::RestoreFailed);
+    }
+
+    // Somebody misses an account, and looks deeper in the wallet that was just found.
+    auto& again = test.modules.lez_core;
+    again.sequencerAddress = QStringLiteral("http://node");
+    again.restores = { { 0, 31 }, { 0, 31 }, { 11, 0 } };
+    const QString zoo = QStringLiteral("zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong");
+    QCOMPARE(test.run(zoo, {}), WalletFailure::OtherPhrase);
+    QCOMPARE(test.run(PHRASE, QStringLiteral("secret")), WalletFailure::WalletExists);
+    QCOMPARE(again.restoredDepths, std::vector<unsigned>({ 7 }));
+    QVERIFY(!test.unfinished());
+    QCOMPARE(test.run(PHRASE, {}), WalletFailure::ReopenNeeded);
+    QCOMPARE(again.restoredDepths, std::vector<unsigned>({ 7, 9 }));
+    QVERIFY(!test.unfinished());
+    // One that fails leaves half a wallet, and that is marked.
+    QCOMPARE(test.run(PHRASE, {}), WalletFailure::RestoreFailed);
+    QCOMPARE(again.restoredDepths, std::vector<unsigned>({ 7, 9, 11 }));
+    QVERIFY(test.unfinished());
+
+    for (const char* phrase : { "", "abandon abandon about", "zebra zebra zebra zebra zebra zebra zebra zebra zebra zebra zebra zebra" }) {
+        RestoreCase wrong;
+        QCOMPARE(wrong.run(QString::fromLatin1(phrase)), WalletFailure::InvalidPhrase);
+        QCOMPARE(wrong.modules.lez_core.createAsyncCalls, 0);
+    }
+}
+
+// Whatever becomes of a restore, the settings that other programs use name the node.
+void LogosWalletProviderTest::restoreLeavesNoRelayBehind_data()
+{
+    QTest::addColumn<int>("result");
+    QTest::addColumn<bool>("killed");
+    QTest::newRow("found") << 0 << false;
+    QTest::newRow("failed") << 11 << false;
+    QTest::newRow("ended in the middle") << 0 << true;
+}
+
+void LogosWalletProviderTest::restoreLeavesNoRelayBehind()
+{
+    QFETCH(int, result);
+    QFETCH(bool, killed);
+    RestoreCase test;
+    auto& core = test.modules.lez_core;
+    const QByteArray own = R"({"sequencer":{"sequencer_addr":"http://mine.example/"},"extra":1})";
+    QVERIFY(test.write(test.paths.config, own));
+    core.lastSyncedBlock = 90;
+    core.restores = { { result, 3 } };
+    core.deferredMethod = QStringLiteral("restore_storage");
+    std::optional<WalletFailure> ended;
+    test.provider->restoreWalletAsync(test.paths, QStringLiteral("secret"), PHRASE, [&ended](WalletFailure value) { ended = value; });
+    QTRY_COMPARE(core.pendingReplies.size(), size_t(1));
+    const QUrl relay(QJsonDocument::fromJson(core.createdSettings).object().value(QStringLiteral("sequencer")).toObject()
+                         .value(QStringLiteral("sequencer_addr")).toString());
+    QVERIFY2(RestoreRelay::isAddress(relay.toString()), core.createdSettings.constData());
+    const auto listens = [&relay] {
+        QTcpSocket socket;
+        socket.connectToHost(QHostAddress::LocalHost, quint16(relay.port()));
+        return socket.waitForConnected(1000);
+    };
+    const auto settled = [&test] {
+        QDir folder = QFileInfo(test.paths.storage).dir();
+        for (const QString& name : folder.entryList(QDir::Files | QDir::Hidden)) {
+            QFile file(folder.filePath(name));
+            if (!file.open(QIODevice::ReadOnly) || file.readAll().contains("127.0.0.1"))
+                return false;
+        }
+        return true;
+    };
+    QVERIFY(listens());
+    // Not even while it runs: a power cut can come at any time.
+    QVERIFY(settled());
+    if (killed)
+        test.provider.reset();
+    else
+        core.completePendingReplies();
+    QCOMPARE(ended.has_value(), !killed);
+    QVERIFY(!listens());
+    QVERIFY(settled());
+    QFile config(test.paths.config);
+    QVERIFY(config.open(QIODevice::ReadOnly));
+    QCOMPARE(QJsonDocument::fromJson(config.readAll()).object().value(QStringLiteral("sequencer")).toObject()
+                 .value(QStringLiteral("sequencer_addr")).toString(), QStringLiteral("http://mine.example/"));
+}
+
+// The one moment in which a file does name the relay is while the wallet reads it.
+void LogosWalletProviderTest::removesRestoreSettingsAtTheNextStart()
+{
+    RestoreCase test;
+    const QString home = QFileInfo(test.paths.storage).path();
+    const QString left = restoreSettingsPath(test.paths.storage);
+    qputenv("LEE_WALLET_HOME_DIR", home.toLocal8Bit());
+    const auto reset = qScopeGuard([] { qunsetenv("LEE_WALLET_HOME_DIR"); });
+    FakeWalletProvider provider;
+    QVERIFY(test.write(left));
+    {
+        // A restore that runs in another copy of the app still needs them.
+        QLockFile other(restoreLockPath(test.paths.storage));
+        QVERIFY(other.tryLock(0));
+        WalletController controller(provider, QStringLiteral("WalletRestoreTest"));
+        QVERIFY(QFile::exists(left));
+    }
+    WalletController controller(provider, QStringLiteral("WalletRestoreTest"));
+    QVERIFY(!QFile::exists(left));
+}
+
+// The wallet of a restore asks an address that is gone. It isn't used before the next start.
+void LogosWalletProviderTest::restoredWalletWaitsForTheNextStart()
+{
+    LogosModules modules;
+    auto& core = modules.lez_core;
+    core.sequencerAddress = QStringLiteral("http://127.0.0.1:4711/logos-restore-00");
+    core.accounts << QVariantMap { { QStringLiteral("account_id"), QString(64, QLatin1Char('a')) }, { QStringLiteral("is_public"), true } };
+    LogosWalletProvider provider(&modules);
+    WalletPaths paths { QStringLiteral("/nowhere/wallet_config.json"), QStringLiteral("/nowhere/storage.json") };
+    std::optional<WalletFailure> failure;
+    provider.connectAsync(paths, [&failure](WalletSession session) { failure = session.failure; });
+    QTRY_COMPARE(failure, std::optional(WalletFailure::ReopenNeeded));
+    // With the password too: the wallet module says only that one is open.
+    QTemporaryFile storage;
+    QVERIFY(storage.open());
+    paths.storage = storage.fileName();
+    paths.password = QStringLiteral("secret");
+    core.openResult = 99;
+    failure.reset();
+    provider.connectAsync(paths, [&failure](WalletSession session) { failure = session.failure; });
+    QTRY_COMPARE(failure, std::optional(WalletFailure::ReopenNeeded));
+    QCOMPARE(core.openCalls, 1);
+    QCOMPARE(core.syncCalls, 0);
+    QCOMPARE(core.publicReadCalls, 0);
+    QVERIFY(!provider.createAccount(true).ok());
+}
+
+namespace {
+// A node that does as told, for the relay.
+struct FakeNode : QTcpServer {
+    // For each request in turn: 0 closes without an answer, -1 never answers, else the status.
+    QList<int> statuses;
+    QByteArray body = R"({"jsonrpc":"2.0","id":1,"result":7})";
+    // Answers questions for blocks with the range it was asked for.
+    bool hasBlocks = false;
+    QList<QByteArray> asked;
+    FakeNode()
+    {
+        listen(QHostAddress::LocalHost);
+        QObject::connect(this, &QTcpServer::newConnection, this, [this] {
+            QTcpSocket* const socket = nextPendingConnection();
+            const auto got = std::make_shared<QByteArray>();
+            QObject::connect(socket, &QTcpSocket::readyRead, this, [this, socket, got] {
+                *got += socket->readAll();
+                if (!got->endsWith('}'))
+                    return;
+                asked << *got;
+                got->clear();
+                const int status = statuses.isEmpty() ? 200 : statuses.takeFirst();
+                const QJsonObject question = QJsonDocument::fromJson(asked.last().mid(asked.last().indexOf("\r\n\r\n") + 4)).object();
+                QByteArray body = this->body;
+                if (hasBlocks && question.value(QStringLiteral("method")).toString() == QStringLiteral("getBlockRange")) {
+                    const QJsonArray range = question.value(QStringLiteral("params")).toArray();
+                    body = "{\"jsonrpc\":\"2.0\",\"id\":" + QByteArray::number(question.value(QStringLiteral("id")).toInt())
+                        + ",\"result\":[\"" + QByteArray::number(range.at(0).toInt()) + '-' + QByteArray::number(range.at(1).toInt()) + "\"]}";
+                }
+                if (status < 0)
+                    return;
+                if (status > 0)
+                    socket->write("HTTP/1.1 " + QByteArray::number(status) + " X\r\nConnection: close\r\nContent-Length: "
+                                  + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+                socket->disconnectFromHost();
+            });
+        });
+    }
+    QUrl address() const { return QUrl(QStringLiteral("http://127.0.0.1:%1/node").arg(serverPort())); }
+};
+
+// Status and body of one question to an address.
+std::pair<int, QByteArray> question(const QString& address, const QByteArray& body, const QByteArray& method = "POST",
+                                    const QByteArray& login = "Basic abc")
+{
+    QNetworkAccessManager network;
+    QNetworkRequest request { QUrl(address) };
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QByteArrayLiteral("application/json"));
+    if (!login.isEmpty())
+        request.setRawHeader("Authorization", login);
+    QNetworkReply* const reply = network.sendCustomRequest(request, method, body);
+    QSignalSpy finished(reply, &QNetworkReply::finished);
+    finished.wait(5000);
+    const std::pair result { reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt(), reply->readAll() };
+    delete reply;
+    return result;
+}
+
+const QByteArray READ = R"({"jsonrpc":"2.0","id":1,"method":"getLastBlockId","params":[]})";
+}
+
+void LogosWalletProviderTest::relayAsksAgain()
+{
+    FakeNode node;
+    node.statuses = { 0, 503, -1, 429, 200 };
+    RestoreRelay relay(node.address());
+    relay.firstPauseMilliseconds = 5;
+    relay.silenceMilliseconds = 100;
+    QVERIFY(relay.start());
+    QCOMPARE(question(relay.address(), READ), std::pair(200, node.body));
+    QCOMPARE(node.asked.size(), 5);
+    QVERIFY(node.asked.last().startsWith("POST /node "));
+    QVERIFY(node.asked.last().toLower().contains("authorization: basic abc"));
+    QVERIFY(node.asked.last().endsWith(READ));
+
+    // A name and password in the node's own address reach the node, and nobody else's do.
+    FakeNode locked;
+    QUrl withLogin = locked.address();
+    withLogin.setUserInfo(QStringLiteral("me:p%40ss"));
+    RestoreRelay guarded(withLogin);
+    QVERIFY(guarded.start());
+    QCOMPARE(question(guarded.address(), READ, "POST", {}).first, 200);
+    QVERIFY(locked.asked.last().contains("Basic " + QByteArray("me:p@ss").toBase64()));
+    QVERIFY(!guarded.address().contains(QStringLiteral("me")));
+
+    // Not for ever: the wallet waits a minute.
+    node.statuses = QList<int>(50, 503);
+    relay.patienceMilliseconds = 60;
+    QCOMPARE(question(relay.address(), READ).first, 504);
+    // An answer that will stay the same isn't asked for twice.
+    node.asked.clear();
+    node.statuses = { 401 };
+    relay.patienceMilliseconds = 5000;
+    QCOMPARE(question(relay.address(), READ).first, 401);
+    QCOMPARE(node.asked.size(), 1);
+}
+
+// A network that is gone for a while isn't noticed by the wallet as long as there are blocks.
+void LogosWalletProviderTest::relayReadsAhead()
+{
+    FakeNode node;
+    node.hasBlocks = true;
+    node.body = R"({"jsonrpc":"2.0","id":1,"result":60})";
+    RestoreRelay relay(node.address());
+    relay.firstPauseMilliseconds = 5;
+    relay.patienceMilliseconds = 300;
+    QVERIFY(relay.start());
+    const auto range = [](int id, int first, int last) {
+        return QStringLiteral(R"({"jsonrpc":"2.0","id":%1,"method":"getBlockRange","params":[%2,%3]})").arg(id).arg(first).arg(last).toUtf8();
+    };
+    const auto blocks = [](int id, int first, int last) {
+        return std::pair(200, QStringLiteral(R"({"jsonrpc":"2.0","id":%1,"result":["%2-%3"]})").arg(id).arg(first).arg(last).toUtf8());
+    };
+    QCOMPARE(question(relay.address(), READ).first, 200);
+    QCOMPARE(question(relay.address(), range(5, 1, 7)), blocks(5, 1, 7));
+    // Up to the last block there is, each once.
+    QTRY_COMPARE(node.asked.size(), 1 + 9);
+    QVERIFY(node.asked.last().contains("[57,60]") || node.asked.at(8).contains("[57,60]")
+            || node.asked.at(7).contains("[57,60]") || node.asked.at(6).contains("[57,60]"));
+    node.close();
+    for (int first = 8, id = 6; first <= 60; first += 7, ++id)
+        QCOMPARE(question(relay.address(), range(id, first, qMin(first + 6, 60))), blocks(id, first, qMin(first + 6, 60)));
+    QCOMPARE(node.asked.size(), 1 + 9);
+
+    // Blocks that are still on their way, after some tries.
+    FakeNode slow;
+    slow.hasBlocks = true;
+    slow.body = node.body;
+    RestoreRelay second(slow.address());
+    second.firstPauseMilliseconds = 100;
+    second.questionsAhead = 1;
+    QVERIFY(second.start());
+    QCOMPARE(question(second.address(), READ).first, 200);
+    slow.statuses = { 200, 503, 0, 200 };
+    QCOMPARE(question(second.address(), range(5, 1, 7)).first, 200);
+    QCOMPARE(question(second.address(), range(6, 8, 14)), blocks(6, 8, 14));
+    // Another range than the next one is asked for as it is.
+    QCOMPARE(question(second.address(), range(7, 1, 20)), blocks(7, 1, 20));
+    QCOMPARE(question(second.address(), range(8, 21, 40)), blocks(8, 21, 40));
+    // A refusal reaches the wallet, and only so much is kept.
+    second.mostAhead = second.largestAhead = 200;
+    QCOMPARE(question(second.address(), range(9, 1, 2)).first, 200);
+    QTest::qWait(50);
+    slow.statuses = QList<int>(4, 400);
+    QCOMPARE(question(second.address(), range(10, 3, 4)).first, 200);
+    QTest::qWait(50);
+    QCOMPARE(question(second.address(), range(11, 5, 6)).first, 400);
+}
+
+void LogosWalletProviderTest::relayPassesOnlyReads()
+{
+    FakeNode node;
+    RestoreRelay relay(node.address());
+    QVERIFY(relay.start());
+    for (const char* method : { "sendTransaction", "submitSystemApproval", "getAccountBalance", "" })
+        QCOMPARE(question(relay.address(), QByteArray(READ).replace("getLastBlockId", method)).first, 403);
+    // More than one question at once isn't looked into.
+    QCOMPARE(question(relay.address(), '[' + READ + ']').first, 403);
+    QCOMPARE(question(relay.address(), READ, "PUT").first, 404);
+    // Whoever doesn't know the path gets nothing, and it is another one each time.
+    const QUrl address(relay.address());
+    QCOMPARE(question(QStringLiteral("http://127.0.0.1:%1/").arg(address.port()), READ).first, 404);
+    QCOMPARE(question(relay.address() + QLatin1Char('0'), READ).first, 404);
+    QCOMPARE(address.path().size(), 15 + 32);
+    QVERIFY(QUrl(RestoreRelay(node.address()).address()).path() != address.path());
+    // Cut off while it is still being sent, so the answer itself may not arrive.
+    QVERIFY(question(relay.address(), QByteArray(70000, ' ') + READ).first != 200);
+    QCOMPARE(node.asked.size(), 0);
+    // Only from this computer.
+    for (const QHostAddress& own : QNetworkInterface::allAddresses()) {
+        if (own.isLoopback() || own.protocol() != QAbstractSocket::IPv4Protocol)
+            continue;
+        QTcpSocket outside;
+        outside.connectToHost(own, quint16(address.port()));
+        QVERIFY(!outside.waitForConnected(500));
+    }
+
+    relay.largestAnswer = 1000;
+    node.body = QByteArray(5000, 'x');
+    QCOMPARE(question(relay.address(), READ).first, 502);
+
+    relay.stop();
+    QCOMPARE(question(relay.address(), READ).first, 0);
+    // A second try of the same restore finds it where it was.
+    node.body = "{}";
+    QVERIFY(relay.start());
+    QCOMPARE(relay.address(), address.toString());
+    QCOMPARE(question(relay.address(), READ).first, 200);
+}
+
+// All from the published BIP-39 test vectors, or those with a mistake in them.
+void LogosWalletProviderTest::checksRecoveryPhrase_data()
+{
+    QTest::addColumn<QString>("phrase");
+    QTest::addColumn<QString>("problem");
+    const QString none;
+    QTest::newRow("12 words") << PHRASE << none;
+    QTest::newRow("18 words") << QStringLiteral("legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal will") << none;
+    QTest::newRow("24 words") << QStringLiteral("zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo vote") << none;
+    QTest::newRow("capitals and lines") << PHRASE.toUpper().replace(QLatin1Char(' '), QStringLiteral(" \n")) << none;
+    QTest::newRow("empty") << QString() << QStringLiteral("phrase_length");
+    QTest::newRow("13 words") << PHRASE + QStringLiteral(" about") << QStringLiteral("phrase_length");
+    QTest::newRow("27 words") << QStringLiteral("zoo ").repeated(27) << QStringLiteral("phrase_length");
+    QTest::newRow("unknown word") << QString(PHRASE).replace(QStringLiteral("about"), QStringLiteral("abuot")) << QStringLiteral("phrase_word:12");
+    QTest::newRow("beyond the last word") << QString(PHRASE).replace(QStringLiteral("about"), QStringLiteral("zzz")) << QStringLiteral("phrase_word:12");
+    QTest::newRow("wrong last word") << QString(PHRASE).replace(QStringLiteral("about"), QStringLiteral("ability")) << QStringLiteral("phrase_checksum");
+    QTest::newRow("two words swapped") << QStringLiteral("winner legal thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal will") << QStringLiteral("phrase_checksum");
+}
+
+void LogosWalletProviderTest::checksRecoveryPhrase()
+{
+    QFETCH(QString, phrase);
+    QTEST(recoveryPhraseProblem(phrase), "problem");
+}
+
+void LogosWalletProviderTest::wipesThePhrase()
+{
+    QString secret(PHRASE.constData(), PHRASE.size());
+    const QString shared = secret;
+    wipe(secret);
+    QVERIFY(secret.isEmpty());
+    QCOMPARE(shared, QString(PHRASE.size(), QChar(0)));
+    QString builtIn = QStringLiteral("part of the program");
+    wipe(builtIn);
+    QVERIFY(builtIn.isEmpty());
+
+    const QString gone(PHRASE.size(), QChar(0));
+    // Found, refused by the wallet, and given up in the middle.
+    for (const int result : { 0, 11 }) {
+        RestoreCase test;
+        test.modules.lez_core.lastSyncedBlock = 90;
+        test.modules.lez_core.restores = { { result, 3 } };
+        test.run();
+        QCOMPARE(test.modules.lez_core.restoredPhrase, PHRASE);
+        QTRY_COMPARE(test.modules.lez_core.sentPhrase, gone);
+    }
+    RestoreCase stopped;
+    auto& core = stopped.modules.lez_core;
+    core.restores = { { 0, 3 } };
+    core.deferredMethod = QStringLiteral("restore_storage");
+    bool answered = false;
+    stopped.provider->restoreWalletAsync(stopped.paths, QStringLiteral("secret"), PHRASE,
+                                         [&answered](WalletFailure) { answered = true; });
+    QTRY_COMPARE(core.pendingReplies.size(), size_t(1));
+    stopped.provider.reset();
+    core.completePendingReplies();
+    QVERIFY(!answered);
+    QCOMPARE(core.sentPhrase, gone);
+}
+
+void LogosWalletProviderTest::restoreTellsItsProgress()
+{
+    RestoreCase test;
+    auto& core = test.modules.lez_core;
+    core.currentBlockHeight = 200;
+    core.lastSyncedBlock = 200;
+    core.restores = { { 0, 3 } };
+    core.deferredMethod = QStringLiteral("restore_storage");
+    WalletSyncProgress last;
+    bool done = false;
+    test.provider->restoreWalletAsync(test.paths, QStringLiteral("secret"), PHRASE,
+        [&done](WalletFailure) { done = true; }, [&last](WalletSyncProgress now) { last = now; });
+    QTRY_COMPARE(core.pendingReplies.size(), size_t(1));
+    // Three blocks: with no spent note, with two, and one that is only half written.
+    QByteArray records(4, 0);
+    records += QByteArray("\x02\0\0\0", 4) + QByteArray(64, 'n') + QByteArray("\x01\0\0\0", 4) + QByteArray(8, 'n');
+    QFile file(QFileInfo(test.paths.storage).path() + QStringLiteral("/storage.nullifiers"));
+    QVERIFY(file.open(QIODevice::WriteOnly) && file.write(records) == records.size());
+    file.close();
+    QTRY_VERIFY(last.known);
+    QCOMPARE(last.currentBlock, quint64(2));
+    QCOMPARE(last.targetBlock, quint64(200));
+    core.completePendingReplies();
+    QTRY_VERIFY(done);
+}
+
+void LogosWalletProviderTest::restoreNeverReplacesWallet()
+{
+    RestoreCase stored;
+    QVERIFY(stored.write(stored.paths.storage));
+    QCOMPARE(stored.run(), WalletFailure::WalletExists);
+    QCOMPARE(stored.modules.lez_core.createAsyncCalls, 0);
+
+    RestoreCase open;
+    open.modules.lez_core.sequencerAddress = QStringLiteral("http://node");
+    QCOMPARE(open.run(), WalletFailure::WalletExists);
+    QVERIFY(open.modules.lez_core.restoredDepths.empty());
+}
+
+void LogosWalletProviderTest::restoreStartsAgain()
+{
+    RestoreCase test;
+    auto& core = test.modules.lez_core;
+    // Refused, then no answer at all, which looks like success but for the block, then found.
+    core.restores = { { 17, 0 }, { 11, 0 }, { 0, 3 }, { 0, 3 } };
+    QCOMPARE(test.run(), WalletFailure::InvalidPhrase);
+    QVERIFY(test.unfinished());
+    core.sequencerAddress = QStringLiteral("http://node");
+    QCOMPARE(test.run(), WalletFailure::RestoreFailed);
+    QCOMPARE(test.run(), WalletFailure::RestoreFailed);
+    QVERIFY(test.unfinished());
+    // The wallet left open has the first password.
+    QCOMPARE(test.run(PHRASE, QStringLiteral("other")), WalletFailure::RestartNeeded);
+    core.lastSyncedBlock = 90;
+    QCOMPARE(test.run(), WalletFailure::ReopenNeeded);
+    QCOMPARE(core.createAsyncCalls, 1);
+    QVERIFY(!test.unfinished());
+
+    // A new wallet can't be made while the one of a failed search is open, and the mark that says
+    // it isn't whole stays.
+    RestoreCase instead;
+    auto& half = instead.modules.lez_core;
+    half.restores = { { 11, 0 } };
+    QCOMPARE(instead.run(), WalletFailure::RestoreFailed);
+    half.sequencerAddress = QStringLiteral("http://node");
+    QCOMPARE(instead.provider->createWallet(instead.paths, QStringLiteral("secret")).failure, WalletFailure::RestartNeeded);
+    QCOMPARE(half.createAsyncCalls, 1);
+    QVERIFY(instead.unfinished());
+    // Another copy of the app, with a wallet module of its own, leaves it alone too.
+    LogosModules otherModules;
+    LogosWalletProvider other(&otherModules);
+    QCOMPARE(other.createWallet(instead.paths, QStringLiteral("secret")).failure, WalletFailure::RestoreRunning);
+    WalletFailure refused = WalletFailure::None;
+    other.restoreWalletAsync(instead.paths, QStringLiteral("secret"), PHRASE, [&refused](WalletFailure value) { refused = value; });
+    QTRY_COMPARE(refused, WalletFailure::RestoreRunning);
+    QCOMPARE(otherModules.lez_core.createAsyncCalls, 0);
+    // No answer doesn't mean that no wallet is open.
+    RestoreCase busy;
+    busy.modules.lez_core.silent = true;
+    QCOMPARE(busy.run(), WalletFailure::RestoreRunning);
+    QVERIFY(!busy.unfinished());
+    QCOMPARE(busy.modules.lez_core.createAsyncCalls, 0);
+    // After a new start it can be made, and then the mark goes.
+    instead.provider.reset();
+    QVERIFY(instead.write(instead.paths.storage));
+    QVERIFY(other.createWallet(instead.paths, QStringLiteral("secret")).ok());
+    QVERIFY(!instead.unfinished());
+    QCOMPARE(QFileInfo(instead.paths.storage).dir().entryList({ QStringLiteral("storage.json.unfinished-*") }).size(), 1);
+
+    // After a new start what the last try left is kept beside the new wallet.
+    RestoreCase later;
+    later.modules.lez_core.lastSyncedBlock = 90;
+    later.modules.lez_core.restores = { { 0, 3 } };
+    QVERIFY(later.write(later.paths.storage));
+    QVERIFY(later.write(unfinishedRestorePath(later.paths.storage)));
+    QCOMPARE(later.run(), WalletFailure::ReopenNeeded);
+    QCOMPARE(QFileInfo(later.paths.storage).dir().entryList({ QStringLiteral("storage.json.unfinished-*") }).size(), 1);
+    QVERIFY(!later.unfinished());
+}
+
+void LogosWalletProviderTest::limitsBlocksPerRequest()
+{
+    const auto blocks = [](const QString& path) {
+        QFile file(path);
+        return file.open(QIODevice::ReadOnly)
+            ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
+    };
+    RestoreCase test;
+    QVERIFY(test.provider->createWallet(test.paths, QStringLiteral("secret")).ok());
+    const QJsonObject written = blocks(test.paths.config);
+    QCOMPARE(written.value(QStringLiteral("seq_block_poll_max_amount")).toInt(), 7);
+    QVERIFY(written.value(QStringLiteral("sequencer")).toObject().contains(QStringLiteral("sequencer_addr")));
+
+    // The command line wallet and other apps use these settings too.
+    const QByteArray own = R"({"sequencer":{"sequencer_addr":"http://mine"},"seq_block_poll_max_amount":100,"extra":1})";
+    RestoreCase existing;
+    QVERIFY(existing.write(existing.paths.storage) && existing.write(existing.paths.config, own));
+    existing.provider->connect(existing.paths);
+    QCOMPARE(QJsonDocument(blocks(existing.paths.config)), QJsonDocument::fromJson(own));
+
+    // A restore that is refused halfway has to start over, so there the number goes down.
+    RestoreCase restored;
+    QVERIFY(restored.write(restored.paths.config, own));
+    restored.modules.lez_core.lastSyncedBlock = 90;
+    restored.modules.lez_core.restores = { { 0, 1 } };
+    QCOMPARE(restored.run(), WalletFailure::ReopenNeeded);
+    const QJsonObject lowered = blocks(restored.paths.config);
+    QCOMPARE(lowered.value(QStringLiteral("seq_block_poll_max_amount")).toInt(), 7);
+    QCOMPARE(lowered.value(QStringLiteral("extra")).toInt(), 1);
+    // Settings of another app, without the number: the wallet then takes its own, which is 100.
+    RestoreCase silent;
+    const QByteArray without = R"({"sequencer":{"sequencer_addr":"http://mine"}})";
+    QVERIFY(silent.write(silent.paths.config, without));
+    silent.modules.lez_core.lastSyncedBlock = 90;
+    silent.modules.lez_core.restores = { { 0, 1 } };
+    QCOMPARE(silent.run(), WalletFailure::ReopenNeeded);
+    QCOMPARE(blocks(silent.paths.config).value(QStringLiteral("seq_block_poll_max_amount")).toInt(), 7);
+    QCOMPARE(lowered.value(QStringLiteral("sequencer")).toObject().value(QStringLiteral("sequencer_addr")).toString(),
+             QStringLiteral("http://mine"));
+}
+
+void LogosWalletProviderTest::controllerRestoresWallet()
+{
+    const QString settingsApplication = QStringLiteral("WalletRestoreTest");
+    QSettings settings(QStringLiteral("Logos"), settingsApplication);
+    settings.clear();
+    FakeWalletProvider provider;
+    provider.deferAsync = true;
+    WalletController controller(provider, settingsApplication);
+    QVERIFY(!controller.restoreWallet({}, PHRASE));
+    QVERIFY(!controller.restoreWallet(QStringLiteral("secret"), QStringLiteral("made up words")));
+    QCOMPARE(controller.state().syncError, QStringLiteral("phrase_length"));
+    QVERIFY(provider.restoredPhrase.isEmpty());
+    QVERIFY(controller.restoreWallet(QStringLiteral("secret"), PHRASE));
+    QCOMPARE(controller.state().syncStatus, QStringLiteral("restoring"));
+    // Neither a second one nor an opening gets in between.
+    QVERIFY(!controller.restoreWallet(QStringLiteral("secret"), PHRASE));
+    QVERIFY(!controller.open());
+    provider.pendingRestore(WalletFailure::RestoreFailed);
+    QCOMPARE(controller.state().syncStatus, QStringLiteral("closed"));
+    QCOMPARE(controller.state().syncError, QStringLiteral("restore_failed"));
+    QVERIFY(!controller.state().isWalletOpen);
+
+    QVERIFY(controller.restoreWallet(QStringLiteral("secret"), PHRASE));
+    QVERIFY(controller.state().syncError.isEmpty());
+    provider.pendingRestore(WalletFailure::None);
+    QVERIFY(controller.state().isWalletOpen);
+    QCOMPARE(controller.state().syncStatus, QStringLiteral("syncing"));
+    provider.finishSnapshot();
+    QCOMPARE(controller.state().syncStatus, QStringLiteral("ready"));
+    controller.disconnect();
+
+    // Found, and not open: there is a wallet, and what to do is said.
+    QVERIFY(controller.restoreWallet(QStringLiteral("secret"), PHRASE));
+    QVERIFY(!controller.restoreWallet({}, PHRASE));
+    provider.pendingRestore(WalletFailure::ReopenNeeded);
+    QCOMPARE(controller.state().syncStatus, QStringLiteral("closed"));
+    QCOMPARE(controller.state().syncError, QStringLiteral("reopen_needed"));
+    // Only the deeper search goes on from here, and another phrase doesn't end that.
+    QVERIFY(!controller.restoreWallet(QStringLiteral("secret"), PHRASE));
+    QVERIFY(controller.restoreWallet({}, PHRASE));
+    provider.pendingRestore(WalletFailure::OtherPhrase);
+    QCOMPARE(controller.state().syncError, QStringLiteral("other_phrase"));
+    QVERIFY(controller.state().walletExists);
+    QVERIFY(controller.restoreWallet({}, PHRASE));
+    provider.pendingRestore(WalletFailure::ReopenNeeded);
+
+    QVERIFY(controller.state().walletExists);
+    QVERIFY(!controller.state().isWalletOpen);
+    QVERIFY(!controller.state().canSubmit());
+    settings.clear();
 }
 
 void LogosWalletProviderTest::cancelsWalletCreationOnDestruction_data()
@@ -1204,6 +1913,14 @@ void LogosWalletProviderTest::controllerSelectsFundedFeePayer()
     QVERIFY(!controller.setFeePayer(ACCOUNT_A));
     QVERIFY(!controller.setFeePayer(PROGRAM_ID));
     QVERIFY(controller.setFeePayer(ACCOUNT_B.toUpper()));
+    QCOMPARE(controller.state().feePayerId, ACCOUNT_B);
+
+    // One kept for something else is neither taken nor chosen, and is the payer again after.
+    controller.setReserved({ ACCOUNT_B.toUpper() });
+    QVERIFY(controller.state().feePayerId != ACCOUNT_B);
+    QVERIFY(!controller.state().feePayerId.isEmpty());
+    QVERIFY(!controller.setFeePayer(ACCOUNT_B));
+    controller.setReserved({});
     QCOMPARE(controller.state().feePayerId, ACCOUNT_B);
 
     // The choice survives a restart. A saved payer with a positive balance below

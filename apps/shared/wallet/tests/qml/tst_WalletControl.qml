@@ -54,6 +54,19 @@ Item {
                 return "alpha beta gamma"
             }
 
+            property string restoredPhrase: ""
+            property string refuseRestore: ""
+            function restoreWallet(_password, phrase) {
+                syncError = ""
+                if (refuseRestore !== "") {
+                    syncError = refuseRestore
+                    return false
+                }
+                restoredPhrase = phrase
+                syncStatus = "restoring"
+                return true
+            }
+
             function createAccountPublic() {
                 publicAccountCalls++
                 return "a".repeat(64)
@@ -169,6 +182,152 @@ Item {
             mouseClick(connectButton)
             compare(fixture.backend.openCalls, 1)
             tryCompare(fixture.control, "connected", true)
+        }
+
+        function test_restoresFromPhrase() {
+            const fixture = createControl({ walletExists: false }, [])
+            mouseClick(findChild(fixture.control, "walletConnectButton"))
+            const dialog = findChild(fixture.control, "createWalletDialog")
+            tryCompare(dialog, "opened", true)
+            mouseClick(findChild(dialog, "walletRestoreModeButton"))
+            compare(dialog.title, "Restore wallet")
+            const phrase = findChild(dialog, "walletPhraseField")
+            const button = findChild(dialog, "createWalletButton")
+            tryCompare(phrase, "visible", true)
+            findChild(dialog, "walletPasswordField").text = "secret"
+            findChild(dialog, "walletConfirmPasswordField").text = "secret"
+            mouseClick(button)
+            verify(dialog.phraseError !== "")
+            compare(fixture.backend.restoredPhrase, "")
+
+            // Nobody reads the words over a shoulder unless they are asked for.
+            compare(phrase.textInput.echoMode, TextInput.Password)
+            mouseClick(findChild(dialog, "walletPhraseShown"))
+            compare(phrase.textInput.echoMode, TextInput.Normal)
+
+            // A refusal forgets them, and names the word by its place only.
+            fixture.backend.refuseRestore = "phrase_word:3"
+            phrase.text = "made up words"
+            mouseClick(button)
+            compare(phrase.text, "")
+            compare(phrase.textInput.echoMode, TextInput.Password)
+            verify(dialog.errorText.indexOf("Word 3") === 0)
+            phrase.text = "made up words"
+            mouseClick(button)
+            verify(dialog.errorText.indexOf("Word 3") === 0)
+            fixture.backend.refuseRestore = ""
+
+            phrase.text = "a b c d e f g h i j k l"
+            mouseClick(button)
+            compare(fixture.backend.restoredPhrase, "a b c d e f g h i j k l")
+            compare(phrase.text, "")
+            verify(dialog.restoring)
+            tryCompare(findChild(dialog, "walletRestoring"), "shown", true)
+            verify(!button.enabled)
+            compare(fixture.backend.createCalls, 0)
+            fixture.backend.syncCurrentBlock = 70
+            fixture.backend.syncTargetBlock = 200
+            fixture.backend.syncProgressKnown = true
+            verify(findChild(dialog, "walletRestoring").message.indexOf("70 of 200 blocks") === 0)
+            // The time comes from the speed of this search: 30 blocks in 40 seconds, 100 to go.
+            let now = 0
+            dialog.now = function() { return now }
+            verify(findChild(dialog, "walletRestoring").message.indexOf("left") < 0)
+            fixture.backend.syncCurrentBlock = 1
+            now = 40000
+            fixture.backend.syncCurrentBlock = 31
+            verify(findChild(dialog, "walletRestoring").message.indexOf("About 4 minutes left.") > 0,
+                   findChild(dialog, "walletRestoring").message)
+
+            fixture.backend.syncError = "restore_failed"
+            fixture.backend.syncStatus = "closed"
+            verify(findChild(dialog, "walletCreateError").shown)
+            verify(button.enabled)
+
+            phrase.text = "a b c d e f g h i j k l"
+            mouseClick(button)
+            compare(dialog.errorText, "")
+            fixture.backend.isWalletOpen = true
+            fixture.backend.syncStatus = "ready"
+            tryCompare(dialog, "opened", false)
+            compare(phrase.text, "")
+        }
+
+        function test_everyRefusalIsExplained() {
+            const fixture = createControl({ walletExists: false }, [])
+            const dialog = findChild(fixture.control, "createWalletDialog")
+            const seen = []
+            for (const code of ["phrase_word:3", "phrase_length", "phrase_checksum", "restore_unfinished", "wallet_exists",
+                                "restart_needed", "restore_running", "reopen_needed", "restore_failed", "capability_unavailable", "other_phrase", "other"]) {
+                const words = dialog.explainRestore(code)
+                verify(words.length > 20 && seen.indexOf(words) < 0, code)
+                seen.push(words)
+            }
+            compare(dialog.explainRestore("invalid_phrase"), dialog.explainRestore("phrase_checksum"))
+        }
+
+        // Found, but of use only after the next start: that is no failure, and is said again when
+        // somebody tries to open the wallet before.
+        function test_restoredWalletWaitsForTheNextStart() {
+            const fixture = createControl({ walletExists: false }, [])
+            mouseClick(findChild(fixture.control, "walletConnectButton"))
+            const dialog = findChild(fixture.control, "createWalletDialog")
+            tryCompare(dialog, "opened", true)
+            mouseClick(findChild(dialog, "walletRestoreModeButton"))
+            findChild(dialog, "walletPasswordField").text = "secret"
+            findChild(dialog, "walletConfirmPasswordField").text = "secret"
+            findChild(dialog, "walletPhraseField").text = "a b c d e f g h i j k l"
+            mouseClick(findChild(dialog, "createWalletButton"))
+            fixture.backend.walletExists = true
+            fixture.backend.syncError = "reopen_needed"
+            fixture.backend.syncStatus = "closed"
+            const found = findChild(dialog, "walletRestored")
+            tryCompare(found, "shown", true)
+            verify(found.message.indexOf("Quit Basecamp and open it again") === 0)
+            compare(findChild(dialog, "walletPhraseField").text, "")
+            verify(!findChild(dialog, "walletCreateError").shown)
+            verify(!findChild(dialog, "createWalletButton").visible)
+            // It says how far it looked, and looks further when asked, without a new password.
+            const reach = findChild(dialog, "walletSearchedTo")
+            verify(reach.visible && reach.text.indexOf("32 accounts in a row") > 0)
+            const deeper = findChild(dialog, "walletSearchDeeperButton")
+            for (const next of ["128", "512"]) {
+                verify(deeper.visible)
+                mouseClick(deeper)
+                verify(!found.shown && !reach.visible && !findChild(dialog, "walletPasswordField").visible)
+                findChild(dialog, "walletPhraseField").text = "a b c d e f g h i j k l"
+                mouseClick(findChild(dialog, "createWalletButton"))
+                compare(findChild(dialog, "walletPhraseField").text, "")
+                fixture.backend.syncError = "reopen_needed"
+                fixture.backend.syncStatus = "closed"
+                tryCompare(found, "shown", true)
+                verify(reach.text.indexOf(next + " accounts in a row") > 0, reach.text)
+            }
+            verify(!deeper.visible)
+            dialog.close()
+            tryCompare(dialog, "opened", false)
+        }
+
+        function test_closingForgetsThePhrase() {
+            const fixture = createControl({ walletExists: false }, [])
+            mouseClick(findChild(fixture.control, "walletConnectButton"))
+            const dialog = findChild(fixture.control, "createWalletDialog")
+            tryCompare(dialog, "opened", true)
+            mouseClick(findChild(dialog, "walletRestoreModeButton"))
+            const phrase = findChild(dialog, "walletPhraseField")
+            phrase.text = "made up words"
+            dialog.close()
+            tryCompare(dialog, "opened", false)
+            compare(phrase.text, "")
+        }
+
+        function test_unfinishedRestoreIsSaid() {
+            const fixture = createControl({ walletExists: false, syncError: "restore_unfinished" }, [])
+            mouseClick(findChild(fixture.control, "walletConnectButton"))
+            const dialog = findChild(fixture.control, "createWalletDialog")
+            tryCompare(dialog, "opened", true)
+            verify(dialog.restoreMode)
+            verify(dialog.errorText !== "")
         }
 
         function test_requiresSeedBackupAcknowledgement() {

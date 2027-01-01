@@ -229,6 +229,8 @@ void OperationFlow::submitCurrent()
     const QString name = text(m_steps.at(m_current).toMap(), "name");
     m_transactionId.clear();
     m_nonces.clear();
+    if (m_current > 0)
+        m_context[PASSED] = m_before;
     m_waitedAt.clear();
     m_pastSince = 0;
     m_belowSince = 0;
@@ -247,6 +249,10 @@ void OperationFlow::submitCurrent()
         if (!isOk(answer)) {
             const QString error = text(answer, "error");
             fail(error.isEmpty() ? QStringLiteral("check_unanswered") : error, text(answer, "reason"));
+            return;
+        }
+        if (answer.value(QStringLiteral("skip")).toBool()) {
+            applied({});
             return;
         }
     }
