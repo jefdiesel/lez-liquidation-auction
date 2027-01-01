@@ -1,0 +1,629 @@
+#!/usr/bin/env python3
+"""Watches the loans of one stablecoin and opens the auction of those that can be liquidated.
+
+Each round it reads the list of loans, keeps the price going, liquidates, and bids if that is
+switched on. It sends at most one transaction a round, and none while the last one isn't settled.
+Without --send it only says what it would do.
+
+It works through liquidation_module in a running logoscore, like the command line tool, and uses
+that tool's code. README.md has the settings and what can go wrong.
+
+Exit codes: 0 it was told to stop, or --once is done; 1 it stopped itself, or the --once round
+failed; 2 wrong usage or settings, or another bot has this wallet.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import signal
+import sys
+import tempfile
+import threading
+import time
+from fractions import Fraction
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from types import SimpleNamespace
+
+
+def command_line_tool():
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "cli", "liquidation")
+    # It has no .py to its name, and a cache would be left beside it.
+    sys.dont_write_bytecode = True
+    spec = spec_from_loader("liquidation_cli", SourceFileLoader("liquidation_cli", path))
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+cli = command_line_tool()
+DONE, FAILED, USAGE = cli.DONE, cli.FAILED, cli.USAGE
+DAY = 24 * 3600
+ONE = 10**27
+# A feed whose first record fell out of the window needs two before it can be published. With more
+# than this, the blocks are too far apart for its window, and each would only cost its fee.
+RECORDS_FOR_ONE_PRICE = 3
+# After a race it lost for a loan it leaves that loan alone for a minute, then two, four, up to this.
+LONGEST_PAUSE = 3600
+BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+class Stopped(Exception):
+    """It doesn't go on by itself."""
+
+
+# ── Settings ────────────────────────────────────────────────────────────────────
+
+
+def account(value):
+    """One way to write each account, so that two bots with the same one see each other."""
+    number = 0
+    for character in value if isinstance(value, str) and len(value) <= 44 else "0":
+        digit = BASE58.find(character)
+        if digit < 0:
+            raise ValueError("an account id in base58")
+        number = number * 58 + digit
+    leading = len(value) - len(value.lstrip("1"))
+    if leading + (number.bit_length() + 7) // 8 != 32:
+        raise ValueError("an account id in base58")
+    return value
+
+
+def amount(value):
+    if isinstance(value, int) and not isinstance(value, bool):
+        value = str(value)
+    if not isinstance(value, str) or not value.isascii() or not value.isdigit() or int(value) >= 2**128:
+        raise ValueError("a whole number in the token's smallest unit")
+    return int(value)
+
+
+def number(value):
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    raise ValueError("a whole number")
+
+
+def positive(value):
+    if number(value) == 0:
+        raise ValueError("a whole number above 0")
+    return value
+
+
+def share(value):
+    if 1 <= number(value) <= 90:
+        return value
+    raise ValueError("a whole number from 1 to 90")
+
+
+def decimal(value):
+    try:
+        if isinstance(value, str) and value.isascii() and "/" not in value and Fraction(value) >= 0:
+            return Fraction(value)
+    except ValueError:
+        pass
+    raise ValueError('a decimal number in quotes, such as "0.25"')
+
+
+def switch(value):
+    if isinstance(value, bool):
+        return value
+    raise ValueError("true or false")
+
+
+REQUIRED = object()
+SETTINGS = {
+    "payer": (account, REQUIRED),
+    "fee_per_transaction": (amount, REQUIRED),
+    "fee_per_day": (amount, REQUIRED),
+    # Nothing on the chain prices the fee's token in stablecoins.
+    "fee_token_value": (decimal, REQUIRED),
+    "margin": (amount, REQUIRED),
+    "liquidate": (switch, True),
+    "reward_to": (account, None),
+    "keep_price": (switch, True),
+    "refresh_price_at_percent": (share, 50),
+    "record_every_seconds": (number, 0),
+    "price_fee_per_day": (amount, None),
+    "maximum_source_age_seconds": (number, DAY),
+    "bid": (switch, False),
+    "bidder": (account, None),
+    "collateral_to": (account, None),
+    "change_to": (account, None),
+    "minimum_discount_percent": (decimal, None),
+    "pay_per_transaction": (amount, None),
+    "pay_per_day": (amount, None),
+    "pay_in_total": (amount, None),
+    "seconds_between_rounds": (positive, 15),
+    "reverts_before_stop": (positive, 3),
+    "patience_seconds": (positive, 900),
+    "patience_blocks": (positive, 10),
+}
+NEEDED_TO_BID = ("bidder", "collateral_to", "minimum_discount_percent", "pay_per_transaction",
+                 "pay_per_day", "pay_in_total")
+
+
+def read_settings(path):
+    """The settings, or a ValueError that says what is wrong with them."""
+    try:
+        with open(path, encoding="utf-8") as file:
+            given = json.load(file)
+    except OSError as problem:
+        raise ValueError(f"{path}: {problem.strerror}") from None
+    except ValueError as problem:
+        raise ValueError(f"{path} is not JSON: {problem}") from None
+    if not isinstance(given, dict):
+        raise ValueError(f"{path} is not a JSON object")
+    # A limit with a typing error in its name must not be one that isn't there.
+    if unknown := sorted(set(given) - set(SETTINGS)):
+        raise ValueError(f"no such setting: {', '.join(unknown)}")
+    values = {}
+    for name, (read, default) in SETTINGS.items():
+        if name not in given:
+            if default is REQUIRED:
+                raise ValueError(f"{name} is missing")
+            values[name] = default
+            continue
+        try:
+            values[name] = read(given[name])
+        except ValueError as problem:
+            raise ValueError(f"{name} must be {problem}") from None
+    if values["liquidate"] and values["reward_to"] is None:
+        raise ValueError("reward_to is missing: the collateral account that gets the rewards")
+    if values["price_fee_per_day"] is None:
+        # Upkeep earns nothing. It may not use up what a liquidation needs.
+        values["price_fee_per_day"] = values["fee_per_day"] // 2
+    if values["bid"] and (missing := [name for name in NEEDED_TO_BID if values[name] is None]):
+        raise ValueError(f"bidding needs {', '.join(missing)}")
+    return SimpleNamespace(**values)
+
+
+# ── What was spent ──────────────────────────────────────────────────────────────
+
+
+class Ledger:
+    """What the last day cost, the sum of all bids, and the reverts in a row.
+
+    Everything is entered at the most it can cost before it is sent, and corrected once its outcome
+    is known. If that never happens, it stays at the most.
+    """
+
+    def __init__(self, folder):
+        self.path = os.path.join(folder, "bot-ledger.json")
+        self.entries, self.paid, self.reverts = [], 0, 0
+        try:
+            with open(self.path, encoding="utf-8") as file:
+                stored = json.load(file)
+            self.entries = [{**entry, "fee": amount(entry["fee"]), "pay": amount(entry["pay"]),
+                             "at": float(entry["at"])} for entry in stored["entries"]]
+            self.paid, self.reverts = amount(stored["paid"]), number(stored["reverts"])
+        except FileNotFoundError:
+            pass
+        except (AttributeError, KeyError, TypeError, ValueError):
+            # Without it the limits mean nothing.
+            raise Stopped(f"{self.path} can't be read, so what was spent today isn't known."
+                          " Look at it before you remove it.") from None
+
+    def save(self):
+        folder = os.path.dirname(self.path)
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        self.entries = [entry for entry in self.entries if time.time() - entry["at"] < DAY]
+        handle, name = tempfile.mkstemp(dir=folder)
+        with os.fdopen(handle, "w", encoding="utf-8") as file:
+            # Amounts in quotes, like everywhere else.
+            entries = [{**entry, "fee": str(entry["fee"]), "pay": str(entry["pay"])}
+                       for entry in self.entries]
+            json.dump({"entries": entries, "paid": str(self.paid), "reverts": self.reverts}, file)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(name, self.path)
+
+    def today(self, what, kind=None):
+        return sum(entry[what] for entry in self.entries
+                   if time.time() - entry["at"] < DAY and kind in (None, entry["kind"]))
+
+    def paused(self, about):
+        """Whether what this is about was lost to others too recently to try again."""
+        lost = [entry["at"] for entry in self.entries if entry.get("lost") and entry.get("about") == about]
+        return bool(lost) and time.time() - max(lost) < min(LONGEST_PAUSE, 60 * 2 ** (len(lost) - 1))
+
+    def reserve(self, number_, kind, fee, pay, **more):
+        self.entries.append({"id": number_, "at": time.time(), "kind": kind, "fee": fee, "pay": pay, **more})
+        self.paid += pay
+        self.save()
+
+    def correct(self, number_, fee=None, pay=None, **more):
+        for entry in self.entries:
+            if entry["id"] == number_:
+                entry.update(more)
+                if fee is not None:
+                    entry["fee"] = min(entry["fee"], fee)
+                if pay is not None:
+                    self.paid -= entry["pay"] - pay
+                    entry["pay"] = pay
+        self.save()
+
+
+# ── Deciding ────────────────────────────────────────────────────────────────────
+
+
+class Plan:
+    """One transaction that a duty proposes, with its preview."""
+
+    def __init__(self, action, preview, text, pay=0, worth=None, **entry):
+        self.action, self.preview, self.text = action, preview, text
+        # The most stablecoins it can take, and what it brings in, in stablecoins. None: it is
+        # upkeep, and only the limits count.
+        self.pay, self.worth = pay, worth
+        self.entry = entry
+
+
+class Bot:
+    def __init__(self, module, settings, folder, send):
+        self.module, self.settings, self.send = module, settings, send
+        self.notes, self.ledger = cli.Note(folder), Ledger(folder)
+        self.said, self.saying = set(), set()
+        # What a liquidation took at the most the last time. A loan worth less needs no preview.
+        self.usual = 0
+
+    def say(self, text):
+        """What is still so from one round to the next is said once."""
+        self.saying.add(text)
+        if text not in self.said:
+            cli.say(f"{time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())} {text}")
+
+    def round(self):
+        """True if the next round shouldn't wait long: something was sent, or blocks are left to read."""
+        try:
+            return self.look()
+        finally:
+            self.said, self.saying = self.saying, set()
+
+    def look(self):
+        if self.send and self.ledger.reverts >= self.settings.reverts_before_stop:
+            raise Stopped(f"The last {self.ledger.reverts} transactions reverted, and each cost its fee."
+                          " Find out why, then start it with --clear-reverts.")
+        if not self.is_settled():
+            return True
+        # Somebody can hold up the reading of blocks, and a first reading takes an hour. Neither may
+        # hold up the rest, so there is a little of it in each round.
+        reading, view, worked = False, None, False
+        for duty in DUTIES:
+            try:
+                if duty is Bot.keep_price:
+                    plans = duty(self, self.module.read("deployment"))
+                else:
+                    if view is None:
+                        scan = self.module.read("sync", {"seconds": 8})
+                        reading = not scan["behind"] and (not scan["upToDate"] or bool(scan.get("unchecked")))
+                        view = self.list()
+                    plans = duty(self, view) if view else ()
+                for plan in plans:
+                    if self.carry_out(plan):
+                        return True
+                worked = True
+            except cli.Failure as failure:
+                # What holds up one duty doesn't hold up the others.
+                self.say(" ".join(cli.reasons(failure)))
+        if not worked:
+            raise cli.Failure("no_answer", {"reason": "nothing could be read in this round"})
+        return reading
+
+    def list(self):
+        """The loans and auctions. Every one in it was read from the chain, and is previewed before
+        anything is sent, so a list that lacks some is good for the others."""
+        view = self.module.read("overview")
+        if view["coverage"] == "node_behind":
+            self.say("The node is behind what was read before. Nothing is done with its list.")
+            return {}
+        if view["coverage"] != "complete":
+            self.say(f"The list lacks something: {view['coverage']}, {view['unlistedDebt']} of the debt is not in it."
+                     " The bot goes on with what it has.")
+        return view
+
+    def is_settled(self):
+        note = self.notes.read()
+        if note is None:
+            return True
+        if not self.send:
+            self.say("A transaction isn't settled yet. A dry run leaves it alone.")
+            return True
+        if not note.get("bot"):
+            self.say("A transaction that the bot didn't send isn't settled. `liquidation status` asks what came of it.")
+            return False
+        if note["session"] != self.module.session:
+            self.say(f"The last one was sent with --session {note['session'] or 'left out'}. Start the bot with that.")
+            return False
+        known, status = cli.verdict(self.module, self.notes, note)
+        name = f"{note['bot']} ({note.get('transactionId') or 'without a transaction id'})"
+        if known is None:
+            return self.give_up(note, status, name)
+        fee = status.get("feePaid")
+        fee = amount(fee) if fee else None
+        if known == "applied":
+            self.ledger.reverts = 0
+            self.ledger.correct(note["id"], fee)
+            self.say(f"Done: {name}. Fee paid: {fee}.")
+        elif known == "reverted":
+            lost = self.was_lost(note)
+            self.ledger.reverts += not lost
+            self.ledger.correct(note["id"], fee, pay=0, lost=lost)
+            self.say(f"Reverted: {name}. Only the fee is gone: {fee}. "
+                     + ("It can't be done any more: somebody was quicker." if lost
+                        else f"Nothing explains it. That makes {self.ledger.reverts} in a row."))
+        else:
+            self.say(f"Nobody can say what came of {name}, and it can't go through any more. It counts as spent.")
+        # The next round reads the chain as it is after it.
+        return False
+
+    def was_lost(self, note):
+        """Whether the chain as it is now refuses the same thing, or would make another of it. Then it
+        came too late, which is how several bots live side by side. Otherwise something is wrong."""
+        try:
+            now = self.module.read(note["previewMethod"], note["request"])
+        except cli.Failure:
+            return False
+        refused = {one.get("code") for one in now.get("refusals") or []}
+        if not now.get("accepted") and refused and not refused & {"refused_by_program", "fee_payer_short"}:
+            return True
+        return bool(note.get("auctionId")) and now.get("auctionId", note["auctionId"]) != note["auctionId"]
+
+    def give_up(self, note, status, name):
+        waited = time.time() - note["at"]
+        # A nonce that moved since the note was written is most likely its own doing.
+        late = ((waited >= self.settings.patience_seconds or note.get("maybeIn"))
+                and status.get("block", 0) >= note["block"] + self.settings.patience_blocks)
+        if late and note["kind"] != "bid":
+            # What is sent next uses the same nonce of the payer, so the network takes only one.
+            self.notes.clear(note)
+            self.say(f"No trace of {name} after {int(waited)} s. It counts as spent, and the bot goes on.")
+        elif late:
+            self.say(f"No trace of {name}. Nothing else is sent until you have looked and dropped its"
+                     " note with `liquidation status --forget`.")
+        else:
+            self.say(f"Waiting for {name}.")
+        return False
+
+    def preview(self, kind, name, **fields):
+        """The action and its preview, or None for it when it is refused."""
+        given = dict.fromkeys(("position", "reward_to", "auction", "bidder", "pay", "collateral_to",
+                               "change_to", "minimum", "to", "step"))
+        action = cli.Action(kind, SimpleNamespace(**{**given, **fields, "payer": self.settings.payer}))
+        try:
+            return action, cli.preview_of(self.module, action)
+        except cli.Failure as failure:
+            self.say(f"Not now: {name}. {' '.join(cli.reasons(failure))}")
+            return action, None
+
+    # ── The duties. Each proposes plans, the best first. ──
+
+    def keep_price(self, view):
+        # Every liquidation stops on an old price, so this doesn't wait for the list of loans.
+        settings, house = self.settings, view["deployment"]
+        if not settings.keep_price:
+            return
+        if house["price"] is None:
+            self.say("The feed has no price this module can read.")
+            return
+        now, published = int(view["chainTime"]), int(house["price"]["timestamp"])
+        due = (now - published) * 100 >= int(house["maximumPriceAgeMilliseconds"]) * settings.refresh_price_at_percent
+        if not due and not settings.record_every_seconds:
+            return
+        state = self.module.read("previewUpdatePrice", {"step": "publish", "feePayerId": settings.payer})
+        now, published = int(state["chainTime"]), int(state["publishedAt"])
+        recorded = int(state["recordedAt"] or 0)
+        moved = state["sourceUpdatedAt"]
+        if limit := settings.maximum_source_age_seconds:
+            # The oracle dates an average by the moment it is published, however old its source is.
+            if moved is None or now - int(moved) > limit * 1000:
+                self.say("The price's source "
+                         + ("never moved since it was made." if moved is None
+                            else f"hasn't moved for more than {limit} s.")
+                         + " Publishing it would make an old price look new, so the bot doesn't.")
+                return
+        if due and recorded > published:
+            publish, preview = self.preview("price", "publishing the price", step="publish")
+            if preview:
+                yield Plan(publish, preview, "publish the price")
+                return
+        if not due and now - recorded < settings.record_every_seconds * 1000:
+            return
+        entry = {"published": published} if due else {}
+        if due and sum(one.get("published") == published for one in self.ledger.entries) >= RECORDS_FOR_ONE_PRICE:
+            self.say(f"The price still can't be published after {RECORDS_FOR_ONE_PRICE} records. The blocks may be"
+                     " too far apart for its window. The bot records no more for it today.")
+            return
+        record, preview = self.preview("price", "recording the price", step="record")
+        if preview:
+            yield Plan(record, preview, "record the price", **entry)
+
+    def liquidate(self, view):
+        if not self.settings.liquidate or not self.may_sell(view):
+            return
+        price = int(view["deployment"]["startingPrice"])
+        for loan in view["loans"]:
+            if not loan["liquidatable"]:
+                continue
+            # Anybody can open hundreds of tiny loans.
+            estimate = Fraction(int(loan["estimatedReward"]) * ONE, price)
+            if estimate < self.usual * self.settings.fee_token_value + self.settings.margin:
+                self.say(f"Not worth it: liquidating {loan['positionId']}, for about {int(estimate)} stablecoins.")
+                continue
+            if self.ledger.paused(loan["positionId"]):
+                self.say(f"Lost the last race for {loan['positionId']}, and leaves it alone for a while.")
+                continue
+            name = f"liquidating {loan['positionId']}"
+            action, preview = self.preview("liquidate", name, position=loan["positionId"],
+                                           reward_to=self.settings.reward_to)
+            if preview:
+                self.usual = self.most(preview.get("fee")) or self.usual
+                yield Plan(action, preview, f"liquidate {loan['positionId']}, debt {preview['debtToCover']},"
+                           f" for a reward of {preview['reward']} collateral",
+                           worth=Fraction(int(preview["reward"]) * ONE, int(preview["startingPrice"])),
+                           about=loan["positionId"])
+
+    def bid(self, view):
+        settings = self.settings
+        if not settings.bid or not self.may_sell(view):
+            return
+        open_ones = [auction for auction in view["auctions"] if auction["status"] == "open"
+                     and Fraction(int(auction["discount"]) * 100, ONE) >= settings.minimum_discount_percent]
+        if not open_ones:
+            return
+        held = self.module.read("tokenHoldings", {"accountIds": [settings.bidder]})["stablecoins"]
+        rest = min(settings.pay_per_transaction, settings.pay_per_day - self.ledger.today("pay"),
+                   settings.pay_in_total - self.ledger.paid, int(held[0]["balance"]) if held else 0)
+        if rest <= 0:
+            self.say("No bids: the bidder has no stablecoins, or a limit for bids is reached.")
+            return
+        for auction in sorted(open_ones, key=lambda one: -int(one["discount"])):
+            name, pay = f"bidding in {auction['auctionId']}", min(rest, int(auction["debtLeft"]))
+            fields = {"auction": auction["auctionId"], "bidder": settings.bidder, "pay": pay,
+                      "collateral_to": settings.collateral_to, "change_to": settings.change_to}
+            action, preview = self.preview("bid", name, **fields)
+            if not preview:
+                continue
+            action.request["minimumCollateral"] = preview["suggestedMinimum"]
+            # By the feed's price of now, not by the one the auction opened with.
+            value = Fraction(int(preview["collateral"]) * ONE, int(view["deployment"]["startingPrice"]))
+            yield Plan(action, preview, f"bid {pay} in {auction['auctionId']} for {preview['collateral']} collateral",
+                       pay=pay, worth=value - int(preview["paid"]))
+
+    def may_sell(self, view):
+        """Whether the feed has a price that counts and the engine goes on."""
+        blockers = [one["code"] for one in view["deployment"]["blockers"]]
+        if blockers:
+            self.say(f"No loan can be liquidated now: {', '.join(blockers)}")
+        return not blockers and bool(view["deployment"]["startingPrice"])
+
+    # ── Sending ──
+
+    def most(self, fee):
+        """The most a transaction is signed for, when the day's limits leave that much."""
+        return min(int(fee["maximum"]), self.settings.fee_per_transaction) if fee else 0
+
+    def carry_out(self, plan):
+        """Sends it if the limits allow. True if it may be on its way."""
+        settings, fee = self.settings, plan.preview.get("fee")
+        if not fee:
+            self.say(f"Not now: {plan.text}. {' '.join(cli.reasons(cli.Failure('fee_unknown', plan.preview)))}")
+            return False
+        if not fee.get("enforced", True):
+            self.say(f"Not now: {plan.text}. The bot pays from public accounts only.")
+            return False
+        left = settings.fee_per_day - self.ledger.today("fee")
+        if plan.action.kind == "price":
+            left = min(left, settings.price_fee_per_day - self.ledger.today("fee", "price"))
+        most = min(self.most(fee), left)
+        if int(fee["held"]) > most:
+            self.say(f"Over a limit: {plan.text}. The network holds {fee['held']} for its fee. The limit is"
+                     f" {settings.fee_per_transaction}, and {max(left, 0)} is left for today.")
+            return False
+        if plan.worth is not None and plan.worth < most * settings.fee_token_value + settings.margin:
+            self.say(f"Not worth it: {plan.text}. It brings {int(plan.worth)} stablecoins, less than a fee of"
+                     f" {most} and the margin.")
+            return False
+        if not self.send:
+            self.say(f"Would {plan.text}, for a fee of {fee['expected']}, {most} at most.")
+            return False
+        try:
+            note = cli.note_of(self.module, plan.action, plan.preview, bot=plan.text, at=time.time(),
+                               previewMethod=plan.action.preview_method, request=plan.action.request,
+                               auctionId=plan.preview.get("auctionId"))
+        except cli.Failure as failure:
+            self.say(f"Not now: {plan.text}. {' '.join(cli.reasons(failure))}")
+            return False
+        # Before the note: what was sent is never missing from the sum, whenever the bot is stopped.
+        self.ledger.reserve(note["id"], plan.action.kind, most, plan.pay, **plan.entry)
+        if not self.notes.claim(note):
+            self.ledger.correct(note["id"], 0, 0)
+            self.say("The command line tool is sending. The bot waits.")
+            return True
+        try:
+            known = cli.hand_over(self.module, self.notes, note, plan.action, plan.preview, str(most))
+        except cli.Failure as failure:
+            self.ledger.correct(note["id"], 0, 0)
+            self.say(f"Not sent: {plan.text}. {' '.join(cli.reasons(failure))}")
+            return False
+        self.say(f"Sent: {plan.text} ({note.get('transactionId')})." if known
+                 else f"It isn't known whether this was sent: {plan.text}.")
+        return True
+
+
+# What a round looks at, in this order. Settling an auction's shortfall and starting the auctions of
+# surplus and debt belong here too, once programs and module have them: each is a method like these.
+DUTIES = (Bot.keep_price, Bot.liquidate, Bot.bid)
+
+
+# ── Running ─────────────────────────────────────────────────────────────────────
+
+
+def lock(folder, accounts):
+    """One bot to a note and to each account that signs. The files stay open until it ends."""
+    # The same place whatever --state says, or two of them wouldn't meet.
+    shared = os.path.expanduser("~/.local/state/liquidation-locks")
+    held = []
+    for path in [os.path.join(folder, "bot.lock"), *(os.path.join(shared, f"{one}.lock") for one in accounts)]:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        file = open(path, "w", encoding="utf-8")
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return None
+        held.append(file)
+    return held
+
+
+def arguments():
+    parser = argparse.ArgumentParser(prog="liquidation-bot", description=__doc__, allow_abbrev=False,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--config", required=True, help="the JSON file with the settings")
+    parser.add_argument("--send", action="store_true", help="really send, and spend")
+    parser.add_argument("--once", action="store_true", help="one round, then stop")
+    parser.add_argument("--clear-reverts", action="store_true", help="go on after it stopped for reverts")
+    cli.connection(parser)
+    return parser.parse_args()
+
+
+def main():
+    options = arguments()
+    try:
+        settings = read_settings(options.config)
+    except ValueError as problem:
+        return cli.usage(str(problem))
+    signers = {settings.payer, settings.bidder} if settings.bid else {settings.payer}
+    held = lock(options.state, sorted(signers)) if options.send else []
+    if held is None:
+        return cli.usage("Another bot runs with this wallet or this --state.")
+    stop = threading.Event()
+    for name in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(name, lambda *_: stop.set())
+    try:
+        bot = Bot(cli.Module(options.logosctl, options.session), settings, options.state, options.send)
+        if options.clear_reverts and options.send:
+            bot.ledger.reverts = 0
+            bot.ledger.save()
+        cli.say(f"{'Sending' if options.send else 'Dry run: nothing is sent'}. Payer {settings.payer}. Fees: at most"
+                f" {settings.fee_per_transaction} each and {settings.fee_per_day} a day,"
+                f" {bot.ledger.today('fee')} spent in the last one.")
+        while True:
+            failed = False
+            try:
+                waiting = bot.round()
+            except cli.Failure as failure:
+                failed, waiting = True, False
+                print("\n".join(cli.reasons(failure)), file=sys.stderr, flush=True)
+            if options.once:
+                return FAILED if failed else DONE
+            # What was sent is usually in within a block.
+            seconds = settings.seconds_between_rounds
+            if stop.wait(min(5, seconds) if waiting else seconds):
+                cli.say("Stopped. What was sent and not settled is looked at when it starts again.")
+                return DONE
+    except Stopped as reason:
+        print(reason, file=sys.stderr)
+        return FAILED
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -6,3 +6,5 @@ result-*
 **/*/.DS_Store
 # Token UI e2e screenshots
 apps/token/tests/screenshots/
+
+__pycache__/

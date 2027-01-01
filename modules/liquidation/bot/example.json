@@ -1,0 +1,8 @@
+{
+  "payer": "<public account that pays the fees>",
+  "reward_to": "<public collateral account>",
+  "fee_per_transaction": "10000000",
+  "fee_per_day": "200000000",
+  "fee_token_value": "0.25",
+  "margin": "1000000"
+}
