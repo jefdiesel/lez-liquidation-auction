@@ -755,6 +755,10 @@ LOGOS_TEST(the_price_is_kept_going_at_the_oracle_of_the_house) {
     LOGOS_ASSERT_EQ(f.module.updatePrice(request("forget")).at("error"), json("bad_request"));
     LOGOS_ASSERT_EQ(f.module.updatePrice({{"step", "record"}}).at("error"), json("invalid_fee_payer"));
     LOGOS_ASSERT_EQ(f.module.updatePrice("record").at("error"), json("bad_request"));
+    {
+        ScopedEnvironment source_program{"LIQUIDATION_PRICE_SOURCE_PROGRAM_ID", "nonsense"};
+        LOGOS_ASSERT_EQ(f.module.updatePrice(request("record")).at("error"), json("invalid_account_id"));
+    }
     ScopedEnvironment other{"LIQUIDATION_PRICE_WINDOW_MS", "614400001"};
     // What the request says of it doesn't count.
     auto forged = request("record");
