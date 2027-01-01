@@ -320,7 +320,9 @@ The four rows of the surplus auction were measured before the checks of section 
 
 On a local sequencer, `modules/liquidation/tests/e2e/liquidation-module-system.sh` runs one round with public accounts: a collateral auction that ends short, a debt auction that two bidders cover, settling, and a surplus auction that is closed before all of it is sold.
 
-Not tested: real proofs of either auction, private bids on them on a sequencer, and a protocol token whose supply is near the limit of its 128 bits. There, minting would fail, and the auction would end only at its cap.
+`liquidation-module-system-private.sh`, beside it, has a private account bid in both auctions on a local sequencer, with proofs in dev mode. `liquidation-module-bot-system.sh` has the bot do its part with public accounts.
+
+Not tested: real proofs of either auction, and a protocol token whose supply is near the limit of its 128 bits. There, minting would fail, and the auction would end only at its cap.
 
 ## 15. An outside review of the code
 
