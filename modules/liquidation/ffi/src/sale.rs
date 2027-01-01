@@ -3,7 +3,8 @@
 
 use lee_core::account::AccountId;
 use liquidation_core::{
-    auction::{fill_bid, BidRefusal, Fill, Lot, Offer, ONE},
+    auction::{fill_bid, BidRefusal, Fill, Lot, Offer},
+    surplus_auction::fill_surplus_bid,
     Auction, DebtAuction, LiquidationState, PriceSchedule, SurplusAuction,
 };
 use serde_json::{json, Value};
@@ -11,7 +12,7 @@ use serde_json::{json, Value};
 use crate::{
     deployment::{Deployment, Refusal},
     ids::with_ids,
-    overview::{auction_json, discount_now, scaled},
+    overview::{auction_json, discount_now},
 };
 
 pub(crate) enum Sale {
@@ -272,49 +273,10 @@ fn closable_from(schedule: &PriceSchedule, opened_at: u64) -> Option<u64> {
     opened_at.checked_add(reached.checked_add(1)?.checked_mul(step)?)
 }
 
-/// Stablecoins for protocol tokens, at `price` protocol tokens for one.
-///
-/// `bought = floor(pay × ONE / price)`; where that is more than is left, all that is left for
-/// `ceil(left × price / ONE)`. Both roundings go against the bidder.
-fn fill_surplus_bid(left: u128, offer: Offer, price: u128) -> Result<Fill, BidRefusal> {
-    if left == 0 {
-        return Err(BidRefusal::AuctionOver);
-    }
-    if offer.pay == 0 {
-        return Err(BidRefusal::NothingOffered);
-    }
-    let fill = match u128::try_from(scaled(offer.pay, ONE, price)) {
-        Ok(collateral) if collateral <= left => Fill {
-            paid: offer.pay,
-            collateral,
-        },
-        _ => Fill {
-            paid: scaled_up(left, price, ONE),
-            collateral: left,
-        },
-    };
-    if fill.collateral == 0 {
-        return Err(BidRefusal::BuysNothing);
-    }
-    if scaled(offer.minimum_collateral, fill.paid, offer.pay)
-        > alloy_primitives::U256::from(fill.collateral)
-    {
-        return Err(BidRefusal::BelowMinimum);
-    }
-    Ok(fill)
-}
-
-/// `a × b / c`, rounded up, and the largest amount there is above 128 bits.
-fn scaled_up(a: u128, b: u128, c: u128) -> u128 {
-    alloy_primitives::U256::from(a)
-        .saturating_mul(alloy_primitives::U256::from(b))
-        .div_ceil(alloy_primitives::U256::from(c.max(1)))
-        .try_into()
-        .unwrap_or(u128::MAX)
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
+    use liquidation_core::auction::ONE;
+
     use super::*;
 
     pub const FALLING: PriceSchedule = PriceSchedule {
@@ -460,37 +422,6 @@ pub(crate) mod tests {
         assert_eq!(
             sale.fill(lot, offer(9, 0), 10_000),
             Err(BidRefusal::BuysNothing)
-        );
-    }
-
-    #[test]
-    fn a_surplus_bid_rounds_against_the_bidder() {
-        let price = ONE / 10 * 25;
-        for (left, pay, result) in [
-            (100, 25, Ok((25, 10))),
-            (100, 24, Ok((24, 9))),
-            (100, 2, Err(BidRefusal::BuysNothing)),
-            (100, 250, Ok((250, 100))),
-            // Not cut short: what rounding loses is under one stablecoin.
-            (100, 251, Ok((251, 100))),
-            (100, 253, Ok((250, 100))),
-            (100, u128::MAX, Ok((250, 100))),
-            // The last unit costs 2.5, so 3.
-            (1, 3, Ok((3, 1))),
-            (1, 9, Ok((3, 1))),
-            (0, 9, Err(BidRefusal::AuctionOver)),
-            (1, 0, Err(BidRefusal::NothingOffered)),
-        ] {
-            assert_eq!(
-                fill_surplus_bid(left, offer(pay, 0), price),
-                result.map(|(paid, collateral)| Fill { paid, collateral }),
-                "{pay} for {left}"
-            );
-        }
-        assert!(fill_surplus_bid(100, offer(25, 10), price).is_ok());
-        assert_eq!(
-            fill_surplus_bid(100, offer(25, 11), price),
-            Err(BidRefusal::BelowMinimum)
         );
     }
 

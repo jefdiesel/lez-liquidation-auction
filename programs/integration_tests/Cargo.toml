@@ -89,6 +89,10 @@ path = "tests/system_auctions.rs"
 name = "liquidation_ffi"
 path = "tests/liquidation_ffi.rs"
 
+[[test]]
+name = "liquidation_ffi_system"
+path = "tests/liquidation_ffi_system.rs"
+
 [dependencies]
 program-revert = { path = "../common/revert" }
 amm_core = { workspace = true }

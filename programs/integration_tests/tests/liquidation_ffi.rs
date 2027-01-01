@@ -1251,7 +1251,11 @@ fn thousands_of_made_up_accounts_hide_no_loan() {
     let quiet = chain();
     read_overview(&quiet, cursor_of(&view)).expect("the overview reads");
     let asked = quiet.asked.borrow();
-    assert!(asked.len() < 10, "{} accounts", asked.len());
+    assert!(!made_up
+        .iter()
+        .any(|actor| asked.contains(&actor.account_id)));
+    // The two loans, and the accounts of the deployment and its ledger.
+    assert!(asked.len() < 20, "{} accounts", asked.len());
 }
 
 /// With more loans than can be read between two blocks there is still a list.
@@ -1756,7 +1760,7 @@ fn prepared(world: &mut World, byte: u8, asset: Asset) -> PrivateAccount {
     prove_plan(world, &preview, &private, &[], None).expect("the holding is prepared");
     let definition = match asset {
         Asset::Collateral => world.collateral_definition,
-        Asset::Stablecoins | Asset::Native => definition_id(world),
+        Asset::Stablecoins | Asset::ProtocolTokens | Asset::Native => definition_id(world),
     };
     settles(world, &mut private, definition, 0);
 

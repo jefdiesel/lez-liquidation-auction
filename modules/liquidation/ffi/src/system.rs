@@ -439,13 +439,7 @@ pub fn close(chain: &dyn Chain, program: AccountId, id: AccountId) -> Liquidatio
     if left == 0 {
         found.push(Refusal("auction_over", "this auction is over"));
     } else if !schedule.is_exhausted(deployment.now.saturating_sub(opened_at)) {
-        found.push(Refusal(
-            "auction_has_time",
-            match sale {
-                Sale::Surplus(_) => "the price has not been at its floor for a whole step",
-                Sale::Collateral(_) | Sale::Debt(_) => "this auction still has time",
-            },
-        ));
+        found.push(Refusal("auction_has_time", "this auction still has time"));
     }
     let preview = with(
         outcome(&snapshot, &deployment, &found),
