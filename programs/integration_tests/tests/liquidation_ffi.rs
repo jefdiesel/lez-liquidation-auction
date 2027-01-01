@@ -1243,6 +1243,46 @@ fn the_owners_auction_is_found_without_the_blocks() {
     );
 }
 
+/// An auction knows its owner by the account, not by the position in it. Closing the emptied
+/// position, or opening a new one there, takes nothing away.
+#[test]
+fn the_owner_claims_after_closing_the_position_and_after_opening_a_new_one() {
+    for opens_again in [false, true] {
+        let (mut world, user, _, bidder) = open_auction();
+        let id = auction_id(liquidation_id(), user.id(), 0);
+        let position = |world: &World| {
+            let account = world.state.get_account_by_id(user.id());
+            account.data.actor_state(world.stablecoin).to_vec()
+        };
+        close(&mut world, &user).expect("the emptied position closes");
+        assert!(position(&world).is_empty());
+        let keys = [&bidder.stable, &user.owner];
+        let preview = preview_bid(&world, &offer(&user, &bidder, FUNDS));
+        send_plan(&mut world, &preview, &keys).expect("the bid settles");
+        if opens_again {
+            open_position(&mut world, &user, 1_000).expect("it opens");
+        }
+        let before = position(&world);
+        assert_eq!(before.is_empty(), !opens_again);
+
+        let found = own_auctions(&shown(&world), None, user.id());
+        assert_eq!(found["auctions"][0]["status"], "claimable");
+        let had = holding_balance(&world, user.collateral_id());
+        let left = claim(&shown(&world), liquidation_id(), id, user.collateral_id())
+            .expect("the preview reads");
+        assert_eq!(left["accepted"], true);
+        send_plan(&mut world, &left, &keys).expect("the owner claims");
+        assert_eq!(
+            holding_balance(&world, user.collateral_id()) - had,
+            amount(&left["collateral"])
+        );
+        // The new position is not touched, and the old auction is still shown.
+        assert_eq!(position(&world), before);
+        let found = own_auctions(&shown(&world), None, user.id());
+        assert_eq!(found["auctions"][0]["status"], "finished");
+    }
+}
+
 /// The liquidator picks the auction's number. One that nobody would try is in the blocks, and the
 /// list only says that it is complete when they were all read.
 #[test]
