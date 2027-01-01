@@ -243,6 +243,12 @@ class Ledger:
                     entry["pay"] = pay
         self.save()
 
+    def drop(self, number_):
+        """Takes back what was never sent."""
+        self.paid -= sum(entry["pay"] for entry in self.entries if entry["id"] == number_)
+        self.entries = [entry for entry in self.entries if entry["id"] != number_]
+        self.save()
+
 
 # ── Deciding ────────────────────────────────────────────────────────────────────
 
@@ -536,13 +542,13 @@ class Bot:
         # Before the note: what was sent is never missing from the sum, whenever the bot is stopped.
         self.ledger.reserve(note["id"], plan.action.kind, most, plan.pay, **plan.entry)
         if not self.notes.claim(note):
-            self.ledger.correct(note["id"], 0, 0)
+            self.ledger.drop(note["id"])
             self.say("The command line tool is sending. The bot waits.")
             return True
         try:
             known = cli.hand_over(self.module, self.notes, note, plan.action, plan.preview, str(most))
         except cli.Failure as failure:
-            self.ledger.correct(note["id"], 0, 0)
+            self.ledger.drop(note["id"])
             self.say(f"Not sent: {plan.text}. {' '.join(cli.reasons(failure))}")
             return False
         self.say(f"Sent: {plan.text} ({note.get('transactionId')})." if known
