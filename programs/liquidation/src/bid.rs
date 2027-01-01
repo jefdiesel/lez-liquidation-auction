@@ -361,6 +361,26 @@ mod tests {
         assert_eq!(after.remaining_collateral(), 185);
     }
 
+    /// One unit of debt buys a tenth of a unit of collateral: nothing is sent to the bidder.
+    #[test]
+    fn the_last_unit_of_debt_can_be_covered_for_nothing() {
+        let state = LiquidationState::Auction(Auction {
+            starting_price: ONE / 10,
+            debt_to_cover: 1,
+            pending: Some(Bid {
+                pay: 1,
+                minimum_collateral: 0,
+                ..BID
+            }),
+            ..auction()
+        });
+        let response = settle(&state, 1_000);
+        assert_eq!(response.sync_messages, vec![burn(1)]);
+        let after = saved_auction(&response);
+        assert_eq!((after.debt_covered, after.collateral_sold), (1, 0));
+        assert!(!after.lot().is_open());
+    }
+
     #[test]
     fn selling_the_last_collateral_records_the_shortfall() {
         let state = LiquidationState::Auction(Auction {
@@ -483,11 +503,31 @@ mod tests {
     }
 
     #[test]
+    fn only_the_clock_tells_the_time() {
+        for from in [
+            None,
+            Some(own(BIDDER)),
+            Some(token(BIDDER)),
+            Some(Actor::new(clock_core::clock_actor().account_id, HOST)),
+        ] {
+            let _ = refusal(|| {
+                run(
+                    auction_actor(),
+                    from,
+                    false,
+                    Some(&waiting(BID)),
+                    &Reply::Timestamp(1_000),
+                )
+            });
+        }
+    }
+
+    #[test]
     #[should_panic(expected = "this auction is not waiting for the clock")]
     fn a_clock_reply_nobody_asked_for_panics() {
         let _ = settle(&LiquidationState::Auction(auction()), 1_000);
     }
 
     use clock_core::Reply;
-    use liquidation_core::{compute_auction_pda_seed, compute_proceeds_pda_seed};
+    use liquidation_core::{auction::ONE, compute_auction_pda_seed, compute_proceeds_pda_seed};
 }

@@ -448,14 +448,19 @@ fn random_histories_keep_the_books() {
             indebted.clone()
         };
         let (mut transactions, mut burned) = (18, 0);
-        for _ in 0..50 {
+        for step in 0..50 {
             wait(&mut world, u64::try_from(random(0, 45)).unwrap());
             let trader = &traders[usize::try_from(random(0, 1)).unwrap()];
             let which = usize::try_from(random(0, 1)).unwrap();
             let pay = random(1, 60_000_000);
             let started = ledger_of(&world).next_debt_auction;
             let sale = ledger_of(&world).next_surplus_auction.checked_sub(1);
-            let action = usize::try_from(random(0, 14)).unwrap();
+            // The first step starts the auction that the case is about.
+            let action = match step {
+                0 if is_healthy => 12,
+                0 => 3,
+                _ => usize::try_from(random(0, 14)).unwrap(),
+            };
             let result = match (action, started.checked_sub(1)) {
                 (0, _) => {
                     let price = quote(&world, ORACLE_ONE / 100 * random(120, 220));
