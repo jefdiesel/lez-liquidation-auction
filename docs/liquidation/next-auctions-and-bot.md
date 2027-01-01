@@ -96,6 +96,7 @@ A headless program over the core module, not another client of the chain. It nee
 3. For the riskiest loans first: `previewLiquidate`. It sends only if the reward, at the feed's price, is above the fee's maximum plus a margin. A liquidation that somebody else wins still costs its fee.
 4. If bidding is switched on: bids on open auctions when the discount is above a set percentage, up to a set amount in total. Off by default: it's trading, not upkeep.
 5. When the two auctions exist: `Settle`, and starting them when they are due. Not built: the bot has a marked place for them.
+6. Later: `RefreshGlobals` at the stablecoin's engine, when nobody has used the stablecoin for some days. After seven its fees and its redemption price stand still. This needs another method in the core module.
 
 **What keeps its money safe:** a limit for each transaction and for each day, in the fee token and in stablecoin; the same note about the last transaction as the command line tool, so a restart never sends twice; `agreed` values on every send; one instance to a wallet, by a lock; a dry-run mode that only writes what it would do. After several reverted transactions in a row it stops and says so.
 
