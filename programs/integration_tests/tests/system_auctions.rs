@@ -426,11 +426,14 @@ fn random_histories_keep_the_books() {
     let traders = traders(&mut world, &lender);
     tick(&mut world.state, T0 + SIX_DAYS);
     let lots = [&users[0], &users[1]].map(|user| auction_id(liquidation_id(), user.id(), 0));
+    // The first loan is bad debt from the start, so that there is something to raise in every case.
+    let first = liquidate_at_quote(&mut world, &users[0], LOW_QUOTE);
+    bid_for_collateral(&mut world, first, &traders[0], FUNDS).expect("all the collateral is sold");
     let fresh = world.state.clone();
     let (mut done, mut covered, mut returned) = ([0_u32; 12], 0, 0);
     for case in 0..4 {
         world.state = fresh.clone();
-        let (mut transactions, mut burned) = (12, 0);
+        let (mut transactions, mut burned) = (14, 0);
         for _ in 0..50 {
             wait(&mut world, u64::try_from(random(0, 45)).unwrap());
             let trader = &traders[usize::try_from(random(0, 1)).unwrap()];
@@ -507,6 +510,7 @@ fn random_histories_keep_the_books() {
             assert_held(&world, &holdings);
         }
         let ledger = ledger_of(&world);
+        assert!(ledger.next_debt_auction > 0, "case {case} proves nothing");
         for id in 0..ledger.next_debt_auction {
             let auction = debt_auction(&world, id);
             assert!(auction.minted <= mul_div(auction.debt_covered, DEBT_CAP, ONE));

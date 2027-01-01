@@ -191,7 +191,7 @@ Fees the sequencer charged in the `RISC0_DEV_MODE=0` run of the official files, 
 
 ## 10. System auctions: one price that moves, not rising bids
 
-*Sections 10 to 13 decide the surplus auction, the debt auction and the ledger. Their messages and states exist; the code behind them is being written, and nothing here counts as tested until this line is gone.*
+Sections 10 to 14 are about the surplus auction, the debt auction and the ledger. Section 14 says what is tested.
 
 **Context.** RFP-014 items 03 and 04 ask for both auctions "as in RAI / GEB". There, bidders outbid each other: in the surplus auction they offer more and more protocol tokens for a fixed lot of stablecoin, and in the debt auction they accept fewer and fewer protocol tokens for a fixed amount of stablecoin. The highest bid waits a while, and the winner comes back to settle.
 
@@ -262,3 +262,30 @@ The plan had "circulation = debt owed + debt in auctions + bad debt + surplus". 
 | Check the settings in the program | Accepted, with the mint authority. |
 | A surplus below threshold and lot can still leave too little in circulation | Accepted as a limit: keep threshold plus lot small against the supply. |
 | The balance formula is wrong | Accepted (section 12). |
+
+## 14. What is tested, and what a step costs
+
+The ledger and the debt auction, through the guests in dev mode, in `programs/integration_tests/tests/system_auctions.rs`:
+
+| RFP-014 | Test |
+|---|---|
+| 03, 04: bad debt is paid by surplus first, then by newly minted protocol tokens | `a_shortfall_is_paid_by_the_surplus_and_then_by_a_debt_auction` |
+| 04: what minting is limited to | `a_debt_auction_nobody_wants_ends_at_its_cap` |
+| 04, 05: thresholds, lots and prices are set once, at initialization, and checked there | `the_house_must_be_the_mint_authority`, `without_a_protocol_token_fees_still_pay_bad_debt`, and the unit tests of `initialize.rs` |
+| 07: bids from private accounts | `a_private_bid_for_debt_settles_whenever_it_lands`: 0, 12 and 60 seconds after the proof, and one that ends the auction |
+| 10: the system stays in balance | `random_histories_keep_the_books`: after every transaction of a random history, refused ones included, both formulas of section 12 hold |
+
+Three more tests cover a stranger's unit and accrued fees, a freeze, and who may touch the surplus.
+
+Compute units, metered on the same guests (`every_step_fits_the_compute_limit`). A transaction may use 2,000,000:
+
+| Step | Cycles |
+|---|---|
+| Settle | 317,935 |
+| StartDebtAuction, which settles first | 419,071 |
+| Debt bid, partial | 197,695 |
+| Debt bid, the last one, with change | 255,059 |
+| Close a debt auction | 96,855 |
+| Collateral bid, the last one, with a shortfall | 238,421 |
+
+Not tested: a debt auction on a sequencer or with real proofs, and a protocol token whose supply is near the limit of its 128 bits. There, minting would fail, and the auction would end only at its cap.
