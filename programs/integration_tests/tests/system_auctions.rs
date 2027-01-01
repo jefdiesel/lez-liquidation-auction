@@ -385,13 +385,14 @@ fn without_a_protocol_token_fees_still_pay_bad_debt() {
 
 // ── The books, at random ─────────────────────────────────────────────────────────
 
-/// Random loans, repayments, liquidations, bids, settlements, debt auctions, gifts and burns, with
-/// a fixed seed. After every transaction, refused ones included, the stablecoin in existence is the
-/// debt behind it ([`assert_balanced`]) and is all in known holdings.
+/// Random loans, repayments, liquidations, bids, settlements, both system auctions, gifts and
+/// burns, with a fixed seed. Two cases start with fees to sell and two with bad debt to raise.
+/// After every transaction, refused ones included, the stablecoin in existence is the debt behind
+/// it ([`assert_balanced`]) and is all in known holdings.
 #[test]
 fn random_histories_keep_the_books() {
     const SEED: u64 = 0x0014_2027_0101_0003;
-    const ACTIONS: [&str; 12] = [
+    const ACTIONS: [&str; 15] = [
         "liquidate",
         "bid for collateral",
         "settle",
@@ -404,6 +405,9 @@ fn random_histories_keep_the_books() {
         "repay",
         "burn",
         "gift to the proceeds",
+        "start a surplus auction",
+        "bid for surplus",
+        "close a surplus auction",
     ];
     println!("seed {SEED:#x}");
     let mut seed = SEED;
@@ -426,21 +430,32 @@ fn random_histories_keep_the_books() {
     let traders = traders(&mut world, &lender);
     tick(&mut world.state, T0 + SIX_DAYS);
     let lots = [&users[0], &users[1]].map(|user| auction_id(liquidation_id(), user.id(), 0));
-    // The first loan is bad debt from the start, so that there is something to raise in every case.
+    for trader in &traders {
+        transfer(&mut world, &treasury(), trader.protocol_id(), FUNDS).expect("a trader buys");
+    }
+    accrue(&mut world).expect("fees are minted");
+    let healthy = world.state.clone();
     let first = liquidate_at_quote(&mut world, &users[0], LOW_QUOTE);
     bid_for_collateral(&mut world, first, &traders[0], FUNDS).expect("all the collateral is sold");
-    let fresh = world.state.clone();
-    let (mut done, mut covered, mut returned) = ([0_u32; 12], 0, 0);
+    let indebted = world.state.clone();
+    let mut done = [0_u32; 15];
+    let (mut covered, mut returned, mut sold, mut unsold) = (0, 0, 0, 0);
     for case in 0..4 {
-        world.state = fresh.clone();
-        let (mut transactions, mut burned) = (14, 0);
+        let is_healthy = case % 2 == 0;
+        world.state = if is_healthy {
+            healthy.clone()
+        } else {
+            indebted.clone()
+        };
+        let (mut transactions, mut burned) = (18, 0);
         for _ in 0..50 {
             wait(&mut world, u64::try_from(random(0, 45)).unwrap());
             let trader = &traders[usize::try_from(random(0, 1)).unwrap()];
             let which = usize::try_from(random(0, 1)).unwrap();
             let pay = random(1, 60_000_000);
             let started = ledger_of(&world).next_debt_auction;
-            let action = usize::try_from(random(0, 11)).unwrap();
+            let sale = ledger_of(&world).next_surplus_auction.checked_sub(1);
+            let action = usize::try_from(random(0, 14)).unwrap();
             let result = match (action, started.checked_sub(1)) {
                 (0, _) => {
                     let price = quote(&world, ORACLE_ONE / 100 * random(120, 220));
@@ -487,6 +502,16 @@ fn random_histories_keep_the_books() {
                     let to = compute_proceeds_pda(liquidation_id(), debt_auction_id(id));
                     transfer(&mut world, &trader.stable, to, pay / 1_000 + 1)
                 }
+                (12, _) => start_surplus_auction(&mut world),
+                (13, _) if sale.is_some() => {
+                    bid_for_surplus(&mut world, sale.unwrap(), trader, pay / 30 + 1, 0)
+                }
+                (14, _) if sale.is_some() => {
+                    if random(0, 2) == 0 {
+                        wait(&mut world, (STEPS_TO_CAP + 1) * STEP_SECONDS);
+                    }
+                    close_surplus_auction(&mut world, sale.unwrap())
+                }
                 // Nothing to act on yet.
                 _ => continue,
             };
@@ -507,10 +532,22 @@ fn random_histories_keep_the_books() {
                 (0..ledger_of(&world).next_debt_auction)
                     .map(|id| compute_proceeds_pda(liquidation_id(), debt_auction_id(id))),
             );
+            holdings.extend((0..ledger_of(&world).next_surplus_auction).map(surplus_lot_id));
             assert_held(&world, &holdings);
         }
         let ledger = ledger_of(&world);
-        assert!(ledger.next_debt_auction > 0, "case {case} proves nothing");
+        let started = if is_healthy {
+            ledger.next_surplus_auction
+        } else {
+            ledger.next_debt_auction
+        };
+        assert!(started > 0, "case {case} proves nothing");
+        for id in 0..ledger.next_surplus_auction {
+            let auction = surplus_auction(&world, id);
+            assert!(auction.raised >= mul_div(auction.sold, SURPLUS_FLOOR, ONE));
+            sold += u32::from(auction.sold == auction.lot);
+            unsold += u32::from(auction.returned > 0);
+        }
         for id in 0..ledger.next_debt_auction {
             let auction = debt_auction(&world, id);
             assert!(auction.minted <= mul_div(auction.debt_covered, DEBT_CAP, ONE));
@@ -518,7 +555,9 @@ fn random_histories_keep_the_books() {
             returned += u32::from(auction.debt_returned > 0);
         }
         println!(
-            "case {case}: {transactions} transactions, {} debt auctions, bad debt {}, rounding {}",
+            "case {case}: {transactions} transactions, {} surplus and {} debt auctions, bad debt {}, \
+             rounding {}",
+            ledger.next_surplus_auction,
             ledger.next_debt_auction,
             ledger.bad_debt,
             all_debt(&world, &lots) - total_supply(&world, definition_id(&world)) - burned
@@ -527,9 +566,10 @@ fn random_histories_keep_the_books() {
     for (name, count) in ACTIONS.iter().zip(done) {
         println!("{count:>4} {name}");
     }
-    println!("{covered} debt auctions covered, {returned} closed at the cap");
+    println!("debt auctions: {covered} covered, {returned} closed at the cap");
+    println!("surplus auctions: {sold} sold out, {unsold} closed at the floor");
     assert!(done.iter().all(|count| *count > 0), "every action happened");
-    assert!(covered > 0 && returned > 0);
+    assert!(covered > 0 && returned > 0 && sold > 0 && unsold > 0);
 }
 
 // ── Private bidders ──────────────────────────────────────────────────────────────

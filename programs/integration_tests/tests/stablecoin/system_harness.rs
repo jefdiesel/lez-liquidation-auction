@@ -9,8 +9,8 @@ use lee_core::{
     program::TransactionEvent,
 };
 use liquidation_core::{
-    auction::ONE, compute_debt_auction_pda, compute_proceeds_pda, Auction, DebtAuction, Ledger,
-    LiquidationState, Message as LiquidationMessage,
+    auction::ONE, compute_debt_auction_pda, compute_proceeds_pda, compute_surplus_auction_pda,
+    Auction, DebtAuction, Ledger, LiquidationState, Message as LiquidationMessage, SurplusAuction,
 };
 use liquidation_methods::LIQUIDATION_ELF;
 use stablecoin_core::{math::mul_div_ceil, FIXED_POINT_ONE};
@@ -331,6 +331,106 @@ pub fn close_debt_auction(world: &mut World, id: u64) -> Result<Vec<TransactionE
     )
 }
 
+// ── Surplus auctions ─────────────────────────────────────────────────────────────
+
+pub fn surplus_lot_id(id: u64) -> AccountId {
+    compute_surplus_auction_pda(liquidation_id(), id)
+}
+
+pub fn surplus_proceeds_id(id: u64) -> AccountId {
+    compute_proceeds_pda(liquidation_id(), surplus_lot_id(id))
+}
+
+pub fn surplus_auction(world: &World, id: u64) -> SurplusAuction {
+    match liquidation_state(world, surplus_lot_id(id)) {
+        Some(LiquidationState::SurplusAuction(auction)) => auction,
+        other => panic!("expected a surplus auction, got {other:?}"),
+    }
+}
+
+/// Every actor `StartSurplusAuction` reaches past the ledger, for the auction `id`.
+pub fn start_surplus_actors(world: &World, id: u64) -> Vec<Actor> {
+    let mut actors = settle_actors(world);
+    actors.extend([
+        token(world, surplus_lot_id(id)),
+        token(world, surplus_proceeds_id(id)),
+        token(world, protocol_token()),
+        Actor::new(surplus_lot_id(id), liquidation_id()),
+    ]);
+    actors
+}
+
+pub fn start_surplus_auction(world: &mut World) -> Result<Vec<TransactionEvent>, LeeError> {
+    let actors = start_surplus_actors(world, ledger_of(world).next_surplus_auction);
+    let root = ledger(liquidation_id());
+    send(
+        world,
+        root,
+        &actors,
+        &[],
+        &LiquidationMessage::StartSurplusAuction,
+    )
+}
+
+/// Every actor a bid reaches past the bidder's own account and the two holdings it names. The
+/// ledger is reached only by the bid that ends the auction.
+pub fn surplus_bid_actors(world: &World, id: u64) -> Vec<Actor> {
+    vec![
+        token(world, surplus_proceeds_id(id)),
+        Actor::new(surplus_lot_id(id), liquidation_id()),
+        clock_actor(),
+        token(world, protocol_token()),
+        token(world, surplus_lot_id(id)),
+        ledger(liquidation_id()),
+    ]
+}
+
+/// A bid from `trader`, whose holding of protocol tokens signs, with the change back to it.
+pub fn bid_for_surplus(
+    world: &mut World,
+    id: u64,
+    trader: &Trader,
+    pay: u128,
+    minimum: u128,
+) -> Result<Vec<TransactionEvent>, LeeError> {
+    let (bought, change) = (trader.stable_id(), trader.protocol_id());
+    let message = bid_message(world, surplus_lot_id(id), pay, minimum, bought, change);
+    send_surplus_bid(world, id, trader, &message)
+}
+
+pub fn send_surplus_bid(
+    world: &mut World,
+    id: u64,
+    trader: &Trader,
+    message: &LiquidationMessage,
+) -> Result<Vec<TransactionEvent>, LeeError> {
+    let mut actors = vec![
+        token(world, trader.protocol_id()),
+        token(world, trader.stable_id()),
+    ];
+    actors.extend(surplus_bid_actors(world, id));
+    let root = Actor::new(trader.protocol_id(), liquidation_id());
+    send(world, root, &actors, &[&trader.protocol], message)
+}
+
+pub fn close_surplus_actors(world: &World, id: u64) -> Vec<Actor> {
+    vec![
+        clock_actor(),
+        token(world, surplus_lot_id(id)),
+        token(world, surplus_id(world)),
+        ledger(liquidation_id()),
+    ]
+}
+
+pub fn close_surplus_auction(
+    world: &mut World,
+    id: u64,
+) -> Result<Vec<TransactionEvent>, LeeError> {
+    let actors = close_surplus_actors(world, id);
+    let root = Actor::new(surplus_lot_id(id), liquidation_id());
+    send(world, root, &actors, &[], &LiquidationMessage::Close)
+}
+
 // ── Collateral auctions ──────────────────────────────────────────────────────────
 
 /// Every actor a bid on a collateral auction reaches past the bidder's own account.
@@ -419,6 +519,15 @@ pub fn assert_balanced(world: &World, lots: &[AccountId], transactions: u128, bu
         assert_eq!(
             ledger.debt_on_auction,
             if open { auction.debt_to_cover } else { 0 }
+        );
+    }
+    if let Some(last) = ledger.next_surplus_auction.checked_sub(1) {
+        let auction = surplus_auction(world, last);
+        assert_eq!(auction.pending, None, "the auction was left waiting");
+        let open = auction.remaining() > 0;
+        assert_eq!(
+            ledger.surplus_on_auction,
+            if open { auction.lot } else { 0 }
         );
     }
 }

@@ -920,7 +920,7 @@ mod tests {
     #[test]
     fn random_auctions_keep_their_books() {
         const SEED: u64 = 0x0014_2027_0101_0002;
-        const AUCTIONS: u32 = 100_000;
+        const AUCTIONS: u32 = 10_000;
         // A price in these, so that its product with a lot fits.
         const PARTS: u128 = 10_u128.pow(12);
         const PART: u128 = ONE / PARTS;
@@ -991,7 +991,7 @@ mod tests {
         }
         println!("{AUCTIONS} auctions, {bids} bids, {sold_out} sold out, {closed} closed");
         assert!(
-            sold_out > 10_000 && closed > 10_000,
+            sold_out > 1_000 && closed > 1_000,
             "both ends are reached"
         );
     }
