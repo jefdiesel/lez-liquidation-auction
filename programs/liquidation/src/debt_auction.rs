@@ -308,6 +308,8 @@ const fn reason(refusal: BidRefusal) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use liquidation_core::auction::ONE;
+
     use super::*;
     use crate::test_utils::{ledger_actor, *};
 
@@ -483,6 +485,27 @@ mod tests {
                 }
             ))
         );
+    }
+
+    /// A rest worth less than one protocol token can still be covered, and then nothing is minted.
+    #[test]
+    fn a_rest_worth_less_than_a_token_is_covered_for_nothing() {
+        let mut auction = DebtAuction {
+            debt_covered: 49,
+            minted: 49,
+            ..open_auction()
+        };
+        auction.price.initial_price = ONE / 10;
+        let bid = Bid {
+            pay: 1,
+            minimum_collateral: 0,
+            ..BID
+        };
+        let response = tick(&auction, AuctionStep::Bid(bid), 1_000);
+        assert_eq!(saved(&response).remaining(), 0);
+        assert_eq!(saved(&response).minted, 49);
+        // The payment is burned and the ledger told.
+        assert_eq!(response.sync_messages.len(), 2);
     }
 
     /// However late, one unit buys no more than the cap.

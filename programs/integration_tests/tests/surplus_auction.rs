@@ -35,28 +35,28 @@ mod liquidation_harness;
 #[path = "stablecoin/system_harness.rs"]
 mod system_harness;
 
-use clock_core::{clock_account_id, clock_actor};
+use clock_core::clock_account_id;
 use harness::*;
 use integration_tests::{
     account, assert_refused, key,
     private::{Pending, PrivateAccount, PrivateCall},
     tick,
 };
-use lee::{error::LeeError, ValidatedStateDiff};
-use lee_core::{
-    account::{AccountId, Actor},
-    program::TransactionEvent,
-};
-use liquidation_core::{
-    auction::ONE, compute_proceeds_pda, compute_surplus_auction_pda, Bid, Internal,
-    LiquidationState, Message, SurplusAuction,
-};
+use lee::ValidatedStateDiff;
+use lee_core::account::{AccountId, Actor};
+use liquidation_core::{auction::ONE, Bid, Internal, Message, SurplusAuction};
 use liquidation_harness::*;
 use liquidation_methods::LIQUIDATION_ELF;
 use program_revert::INVALID_INPUT;
 use stablecoin_core::math::{mul_div, mul_div_ceil};
 use stablecoin_methods::STABLECOIN_ELF;
-use system_harness::*;
+use system_harness::{
+    bid_for_surplus as bid, close_surplus_actors as close_actors,
+    close_surplus_auction as close_auction, send_surplus_bid as send_bid,
+    start_surplus_actors as start_actors, start_surplus_auction as start,
+    surplus_auction as auction_of, surplus_bid_actors as bid_actors, surplus_lot_id as lot_id,
+    surplus_proceeds_id as proceeds_id, *,
+};
 use token_core::{TokenHolding, TokenState};
 use token_methods::TOKEN_ELF;
 
@@ -85,95 +85,6 @@ fn open_auction() -> (World, [Trader; 2]) {
     let (mut world, traders) = surplus_world();
     start(&mut world).expect("anybody starts the auction");
     (world, traders)
-}
-
-fn lot_id(id: u64) -> AccountId {
-    compute_surplus_auction_pda(liquidation_id(), id)
-}
-
-fn proceeds_id(id: u64) -> AccountId {
-    compute_proceeds_pda(liquidation_id(), lot_id(id))
-}
-
-fn auction_of(world: &World, id: u64) -> SurplusAuction {
-    match liquidation_state(world, lot_id(id)) {
-        Some(LiquidationState::SurplusAuction(auction)) => auction,
-        other => panic!("expected a surplus auction, got {other:?}"),
-    }
-}
-
-/// Every actor `StartSurplusAuction` reaches past the ledger, for the auction `id`.
-fn start_actors(world: &World, id: u64) -> Vec<Actor> {
-    let mut actors = settle_actors(world);
-    actors.extend([
-        token(world, lot_id(id)),
-        token(world, proceeds_id(id)),
-        token(world, protocol_token()),
-        Actor::new(lot_id(id), liquidation_id()),
-    ]);
-    actors
-}
-
-fn start(world: &mut World) -> Result<Vec<TransactionEvent>, LeeError> {
-    let actors = start_actors(world, ledger_of(world).next_surplus_auction);
-    let root = ledger(liquidation_id());
-    send(world, root, &actors, &[], &Message::StartSurplusAuction)
-}
-
-/// Every actor a bid reaches past the bidder's own account and the two holdings it names. The
-/// ledger is reached only by the bid that ends the auction.
-fn bid_actors(world: &World, id: u64) -> Vec<Actor> {
-    vec![
-        token(world, proceeds_id(id)),
-        Actor::new(lot_id(id), liquidation_id()),
-        clock_actor(),
-        token(world, protocol_token()),
-        token(world, lot_id(id)),
-        ledger(liquidation_id()),
-    ]
-}
-
-/// A bid from `trader`, whose holding of protocol tokens signs, with the change back to it.
-fn bid(
-    world: &mut World,
-    id: u64,
-    trader: &Trader,
-    pay: u128,
-    minimum: u128,
-) -> Result<Vec<TransactionEvent>, LeeError> {
-    let (bought, change) = (trader.stable_id(), trader.protocol_id());
-    let message = bid_message(world, lot_id(id), pay, minimum, bought, change);
-    send_bid(world, id, trader, &message)
-}
-
-fn send_bid(
-    world: &mut World,
-    id: u64,
-    trader: &Trader,
-    message: &Message,
-) -> Result<Vec<TransactionEvent>, LeeError> {
-    let mut actors = vec![
-        token(world, trader.protocol_id()),
-        token(world, trader.stable_id()),
-    ];
-    actors.extend(bid_actors(world, id));
-    let root = Actor::new(trader.protocol_id(), liquidation_id());
-    send(world, root, &actors, &[&trader.protocol], message)
-}
-
-fn close_actors(world: &World, id: u64) -> Vec<Actor> {
-    vec![
-        clock_actor(),
-        token(world, lot_id(id)),
-        token(world, surplus_id(world)),
-        ledger(liquidation_id()),
-    ]
-}
-
-fn close_auction(world: &mut World, id: u64) -> Result<Vec<TransactionEvent>, LeeError> {
-    let actors = close_actors(world, id);
-    let root = Actor::new(lot_id(id), liquidation_id());
-    send(world, root, &actors, &[], &Message::Close)
 }
 
 /// What a stablecoin costs after `seconds`, a step at a time.

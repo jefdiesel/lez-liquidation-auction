@@ -1,6 +1,6 @@
 # Decisions: liquidation, first version (RFP-014)
 
-One collateral auction, from the liquidation to the owner's claim. This is a first version. It is not audited and not for real funds. Surplus and debt auctions and a bot are not built ([plan](../../docs/liquidation/next-auctions-and-bot.md)). The [core module](../../modules/liquidation), its [command line tool](../../modules/liquidation/cli) and the [app](../../apps/liquidation) are. "Tested" means through the real guests in dev mode, in `programs/integration_tests/tests/stablecoin_auction.rs` and `stablecoin_liquidation.rs`; anything else says so. To run them all, with the checks of the compute limit:
+One collateral auction, from the liquidation to the owner's claim. This is a first version. It is not audited and not for real funds. Sections 1 to 9 are about that auction, sections 10 to 14 about the surplus auction, the debt auction and the ledger ([plan](../../docs/liquidation/next-auctions-and-bot.md)). The [core module](../../modules/liquidation), its [command line tool](../../modules/liquidation/cli), the [bot](../../modules/liquidation/bot) and the [app](../../apps/liquidation) are built on it. "Tested" means through the real guests in dev mode, in `programs/integration_tests/tests/stablecoin_auction.rs` and `stablecoin_liquidation.rs`; anything else says so. To run them all, with the checks of the compute limit:
 
 ```sh
 RISC0_DEV_MODE=1 cargo test -p integration_tests --test stablecoin_auction \
@@ -147,9 +147,9 @@ With real proofs (`RISC0_DEV_MODE=0`, r0vm 3.1.0, Mac mini M4 with 16 GB):
 - The discount stops at its maximum and the auction does not restart. If the market falls further than that, it waits for a bidder.
 - The discount is taken from the price at the opening, never from the current market. If the collateral falls, nobody bids; if it then recovers, bidders buy at up to the maximum discount below the old opening price, whatever it is worth by then. That difference is the owner's loss.
 
-**An auction can run out of stablecoin.** The debt includes stability fees, and the stablecoin minted for those fees goes to the protocol's surplus holding, which nobody can spend. With few other borrowers, all the stablecoin people hold can be less than the debt. Then the auction cannot end, and `Claim` stays blocked for the owner although collateral is left (tested with a single borrower).
+**An auction can run out of stablecoin.** The debt includes stability fees, and the stablecoin minted for those fees goes to the protocol's surplus holding. With few other borrowers, all the stablecoin people hold can be less than the debt. Then the auction cannot end, and `Claim` stays blocked for the owner although collateral is left (tested with a single borrower).
 - The way out: anybody, the owner included, opens or uses another position, borrows what is missing and bids it, or lends it to a bidder (tested). That needs collateral, room under the debt ceiling and a protocol that is not frozen, and at least the minimum debt has to be borrowed.
-- A surplus auction, which RFP-014 asks for and this version leaves out, would put that stablecoin back in circulation.
+- A surplus auction puts that stablecoin back in circulation, but only what is above the threshold, in whole lots, and only while there is no bad debt (section 12).
 
 **The debt ceiling does not count debt in auctions.** A seizure takes the debt off `total_normalized_debt` at once, while its stablecoin circulates until bids burn it. New loans can fill that room, so the stablecoin in circulation can exceed the ceiling by the debt of the open auctions, and by every shortfall for good.
 
@@ -265,19 +265,20 @@ The plan had "circulation = debt owed + debt in auctions + bad debt + surplus". 
 
 ## 14. What is tested, and what a step costs
 
-The ledger and the debt auction, through the guests in dev mode, in `programs/integration_tests/tests/system_auctions.rs`:
+The ledger and the debt auction, through the guests in dev mode, in `programs/integration_tests/tests/system_auctions.rs`, and the surplus auction, in `surplus_auction.rs` beside it:
 
 | RFP-014 | Test |
 |---|---|
+| 03: fees are sold for protocol tokens, and those are burned | `a_lot_of_fees_is_sold_and_the_payment_is_burned`, `surplus_is_sold_only_above_the_threshold_and_without_bad_debt`, `an_auction_nobody_wants_returns_its_lot_at_the_floor` |
 | 03, 04: bad debt is paid by surplus first, then by newly minted protocol tokens | `a_shortfall_is_paid_by_the_surplus_and_then_by_a_debt_auction` |
 | 04: what minting is limited to | `a_debt_auction_nobody_wants_ends_at_its_cap` |
 | 04, 05: thresholds, lots and prices are set once, at initialization, and checked there | `the_house_must_be_the_mint_authority`, `without_a_protocol_token_fees_still_pay_bad_debt`, and the unit tests of `initialize.rs` |
-| 07: bids from private accounts | `a_private_bid_for_debt_settles_whenever_it_lands`: 0, 12 and 60 seconds after the proof, and one that ends the auction |
-| 10: the system stays in balance | `random_histories_keep_the_books`: after every transaction of a random history, refused ones included, both formulas of section 12 hold |
+| 07: bids from private accounts | `a_private_bid_for_debt_settles_whenever_it_lands`: 0, 12 and 60 seconds after the proof, and one that ends the auction. For surplus: `a_private_bid_settles_whenever_it_lands` |
+| 10: the system stays in balance | `random_histories_keep_the_books`: after every transaction of a random history, refused ones included, both formulas of section 12 hold, with auctions of all three kinds in one history. The test of the same name in `surplus_auction.rs` also checks the price of every bid and the protocol tokens burned |
 
-Three more tests cover a stranger's unit and accrued fees, a freeze, and who may touch the surplus.
+The other tests cover gifts from strangers, accrued fees, a freeze, forged messages, and who may touch the surplus.
 
-Compute units, metered on the same guests (`every_step_fits_the_compute_limit`). A transaction may use 2,000,000:
+Compute units, metered on the same guests (`every_step_fits_the_compute_limit` in both files). A transaction may use 2,000,000:
 
 | Step | Cycles |
 |---|---|
@@ -287,5 +288,9 @@ Compute units, metered on the same guests (`every_step_fits_the_compute_limit`).
 | Debt bid, the last one, with change | 255,059 |
 | Close a debt auction | 96,855 |
 | Collateral bid, the last one, with a shortfall | 238,421 |
+| StartSurplusAuction | 464,310 |
+| Surplus bid, partial | 199,496 |
+| Surplus bid, the last one, with change | 257,987 |
+| Close a surplus auction | 134,458 |
 
-Not tested: a debt auction on a sequencer or with real proofs, and a protocol token whose supply is near the limit of its 128 bits. There, minting would fail, and the auction would end only at its cap.
+Not tested: a surplus or debt auction on a sequencer or with real proofs, and a protocol token whose supply is near the limit of its 128 bits. There, minting would fail, and the auction would end only at its cap.

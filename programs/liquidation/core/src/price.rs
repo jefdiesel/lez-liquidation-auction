@@ -222,5 +222,27 @@ mod tests {
                 assert!(!bad.is_falling() && !bad.is_rising(), "{bad:?}");
             }
         }
+        // Both would reach their limit at once, or never move.
+        let to_nothing = PriceSchedule {
+            step_ratio: 0,
+            ..FALLING
+        };
+        let from_nothing = PriceSchedule {
+            initial_price: 0,
+            ..RISING
+        };
+        assert!(!to_nothing.is_falling() && !from_nothing.is_rising());
+    }
+
+    #[test]
+    fn an_amount_at_the_limit_is_rounded_down_or_too_large() {
+        let schedule = PriceSchedule {
+            limit: ONE / 2 * 3,
+            ..FALLING
+        };
+        assert_eq!(schedule.at_limit(0), Some(0));
+        assert_eq!(schedule.at_limit(3), Some(4));
+        assert_eq!(schedule.at_limit(100), Some(150));
+        assert_eq!(schedule.at_limit(u128::MAX), None);
     }
 }

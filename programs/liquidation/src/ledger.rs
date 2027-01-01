@@ -606,7 +606,13 @@ mod tests {
             });
             assert!(said.contains("the bad debt is below a lot"), "{said}");
         }
-        let _ = answered(with(50, Some(LedgerStep::StartDebtAuction)), &holds(0));
+        // Without surplus there is nothing to burn, and no message that burns nothing.
+        let response = answered(with(50, Some(LedgerStep::StartDebtAuction)), &holds(0));
+        assert!(response.events.is_empty());
+        assert!(response
+            .sync_messages
+            .iter()
+            .all(|message| message.to != house_actor()));
         let _ = answered(with(61, Some(LedgerStep::StartDebtAuction)), &holds(11));
     }
 
