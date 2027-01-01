@@ -21,17 +21,20 @@ The first `list` reads the blocks since the start block, which can take an hour 
 
 ```sh
 liquidation list [--at-risk] [--json]
-liquidation preview liquidate|bid|claim ... [--json]        # sends nothing
+liquidation preview liquidate|bid|claim|price ... [--json]  # sends nothing
 liquidation liquidate <loan> --reward-to <collateral account> --payer <account>
 liquidation bid <auction> --pay <amount> --from <stablecoin account> --collateral-to <account> --payer <account>
                           [--minimum <amount>] [--change-to <account>]
 liquidation claim <auction> --to <collateral account> --payer <account>
+liquidation price record|publish --payer <account>
 liquidation status [<transaction>] [--wait <seconds>] [--forget]
 ```
 
-Amounts are whole numbers in the token's smallest unit. Each of the three actions shows the numbers and asks before it sends. `--yes` skips the question, and a bid then needs `--minimum`. `--maximum-fee` refuses to start when the network holds more than that.
+Amounts are whole numbers in the token's smallest unit. Each action shows the numbers and asks before it sends. `--yes` skips the question, and a bid then needs `--minimum`. `--maximum-fee` refuses to start when the network holds more than that.
 
 A bid from a private account pays its own fee and needs a public account for its change: `--from P --payer P --change-to C`. The tool waits for the proof, which takes minutes. What becomes public is in the [module's README](../README.md#private-accounts).
+
+`price record` adds the live price to the oracle's records, and `price publish` publishes their average with the time of now. Anybody can do both. A price that is too old stops every liquidation, and the average needs a record of the last few minutes, so usually you record and then publish. Start `logosctl -D` with `LIQUIDATION_PRICE_WINDOW_MS` for these: `614400000` on the testnet deployment. The [bot](../bot/README.md) does it by itself. Look at how long ago the source last moved before you publish: the oracle dates the average by now, however old the source is.
 
 ## Nothing is sent twice
 
