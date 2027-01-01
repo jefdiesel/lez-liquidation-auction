@@ -8,9 +8,9 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
 use crate::{
-    BidRequest, ClaimRequest, DeploymentRequest, HoldingsRequest, LiquidateRequest,
+    BidRequest, ClaimRequest, CloseRequest, DeploymentRequest, HoldingsRequest, LiquidateRequest,
     LiquidationResult, MoveRequest, OverviewRequest, OwnAuctionsRequest, PrepareRequest,
-    PriceRequest, ProgramRequest, SyncRequest,
+    PriceRequest, ProgramRequest, StartRequest, SyncRequest, SystemRequest,
 };
 
 /// `{"ok":true,"value":…}` or `{"ok":false,"error":"code"}`.
@@ -114,6 +114,46 @@ pub unsafe extern "C" fn liquidation_preview_claim(request_json: *const c_char) 
 }
 
 #[unsafe(no_mangle)]
+/// Reads the ledger and the latest surplus and debt auction.
+///
+/// # Safety
+/// `request_json` must be null or point to a live NUL-terminated byte string.
+pub unsafe extern "C" fn liquidation_system(request_json: *const c_char) -> *mut c_char {
+    // SAFETY: Forwarded from this function's caller contract.
+    unsafe { call::<SystemRequest>(request_json, crate::system) }
+}
+
+#[unsafe(no_mangle)]
+/// Previews `Settle` and builds its submission plan.
+///
+/// # Safety
+/// `request_json` must be null or point to a live NUL-terminated byte string.
+pub unsafe extern "C" fn liquidation_preview_settle(request_json: *const c_char) -> *mut c_char {
+    // SAFETY: Forwarded from this function's caller contract.
+    unsafe { call::<SystemRequest>(request_json, crate::preview_settle) }
+}
+
+#[unsafe(no_mangle)]
+/// Previews the start of a surplus or a debt auction and builds its submission plan.
+///
+/// # Safety
+/// `request_json` must be null or point to a live NUL-terminated byte string.
+pub unsafe extern "C" fn liquidation_preview_start(request_json: *const c_char) -> *mut c_char {
+    // SAFETY: Forwarded from this function's caller contract.
+    unsafe { call::<StartRequest>(request_json, crate::preview_start) }
+}
+
+#[unsafe(no_mangle)]
+/// Previews `Close` and builds its submission plan.
+///
+/// # Safety
+/// `request_json` must be null or point to a live NUL-terminated byte string.
+pub unsafe extern "C" fn liquidation_preview_close(request_json: *const c_char) -> *mut c_char {
+    // SAFETY: Forwarded from this function's caller contract.
+    unsafe { call::<CloseRequest>(request_json, crate::preview_close) }
+}
+
+#[unsafe(no_mangle)]
 /// Previews a record of the price or its publication and builds its submission plan.
 ///
 /// # Safety
@@ -124,7 +164,7 @@ pub unsafe extern "C" fn liquidation_preview_price(request_json: *const c_char) 
 }
 
 #[unsafe(no_mangle)]
-/// Previews an empty holding of one of the two tokens and builds its submission plan.
+/// Previews an empty holding of one of the tokens and builds its submission plan.
 ///
 /// # Safety
 /// `request_json` must be null or point to a live NUL-terminated byte string.
@@ -174,7 +214,7 @@ pub unsafe extern "C" fn liquidation_nonces(request_json: *const c_char) -> *mut
 }
 
 #[unsafe(no_mangle)]
-/// Reads which accounts hold the deployment's two tokens.
+/// Reads which accounts hold the deployment's tokens.
 ///
 /// # Safety
 /// `request_json` must be null or point to a live NUL-terminated byte string.

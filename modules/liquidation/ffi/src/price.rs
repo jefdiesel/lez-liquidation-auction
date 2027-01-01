@@ -161,7 +161,7 @@ pub fn update_price(
 ) -> LiquidationResult {
     let house = read_house(chain, program)?;
     let feed = house.price_feed();
-    let wanted = Deployment::accounts(&house);
+    let wanted = Deployment::accounts(program, &house);
     let first = Snapshot::read(chain, &wanted)?;
     let quote = Deployment::from_snapshot(program, house.clone(), &first)?
         .quote

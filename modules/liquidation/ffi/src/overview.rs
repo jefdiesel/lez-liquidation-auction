@@ -21,11 +21,11 @@ use stablecoin_core::{
 
 use crate::{
     chain::{Chain, Rpc},
-    deployment::{read_house, Deployment, Snapshot},
+    deployment::{read_house_and_ledger, Deployment, Snapshot},
     found::{check, Kind, Read},
     ids::{parse_id, with_ids},
     scan::{Cursor, Seen},
-    LiquidationError, LiquidationResult,
+    system, LiquidationError, LiquidationResult,
 };
 
 /// `health` of a position exactly at the liquidation ratio.
@@ -199,6 +199,7 @@ pub(crate) fn auction_json(id: AccountId, auction: &Auction, now: u64) -> Value 
     .ok();
     with_ids(
         json!({
+            "kind": "collateral",
             "status": auction_status(auction),
             "nonce": auction.nonce.to_string(),
             "openedAt": auction.opened_at.to_string(),
@@ -277,7 +278,7 @@ pub fn read_overview(
     own: &BTreeSet<AccountId>,
 ) -> LiquidationResult {
     let program = parse_id(&cursor.liquidation_program)?;
-    let house = read_house(chain, program)?;
+    let (house, ledger) = read_house_and_ledger(chain, program)?;
     let started = Instant::now();
     // One round, for what the blocks named since the last call. Many more than that wait for
     // `sync`, and the list doesn't wait for them.
@@ -286,9 +287,9 @@ pub fn read_overview(
     }
     let budget = Duration::from_secs(MAXIMUM_SECONDS);
     let rows = cursor.rows();
-    let snapshot = Snapshot::read_rows(chain, &Deployment::accounts(&house), &rows, || {
-        started.elapsed() < budget
-    })?;
+    let mut known = Deployment::accounts(program, &house).to_vec();
+    known.extend(system::accounts(program, ledger.as_ref()));
+    let snapshot = Snapshot::read_rows(chain, &known, &rows, || started.elapsed() < budget)?;
     let deployment = Deployment::from_snapshot(program, house, &snapshot)?;
     let host = deployment.house.host_program_id;
     let mut unread = rows
@@ -442,6 +443,7 @@ pub fn read_overview(
         "loansLeftOut": loans_left_out,
         "auctionsLeftOut": auctions_left_out,
         "deployment": deployment.json(),
+        "system": system::json(&deployment, &snapshot),
         "loans": loans.iter().map(|loan| loan.json(&deployment)).collect::<Vec<_>>(),
         "auctions": auctions.into_iter().map(|(.., shown)| shown).collect::<Vec<_>>(),
         "cursor": cursor,

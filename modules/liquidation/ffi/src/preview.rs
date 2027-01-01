@@ -7,8 +7,8 @@
 
 use lee_core::account::AccountId;
 use liquidation_core::{
-    auction::{fill_bid, liquidator_reward, BidRefusal, Fill, Lot, Offer},
-    compute_auction_pda, compute_proceeds_pda, Auction, LiquidationState,
+    auction::{liquidator_reward, BidRefusal, Fill, Offer},
+    compute_auction_pda, compute_proceeds_pda,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -16,19 +16,16 @@ use stablecoin_core::compute_position_vault_pda;
 
 use crate::{
     chain::{Chain, Rpc},
-    deployment::{read_house, Deployment, Refusal, Snapshot, LATER_MILLISECONDS},
+    deployment::{read_house, refusals, Deployment, Refusal, Snapshot, LATER_MILLISECONDS},
     ids::{parse_amount, parse_id, with_ids},
-    overview::{auction_json, discount_now, scaled, Loan},
+    overview::{scaled, Loan},
     plan::{self, attach, BidPlan},
     private::{PrivateAccount, WithPrivate},
+    sale::Sale,
     LiquidationError, LiquidationResult,
 };
 
 const MAXIMUM_NONCE: u64 = 1_024;
-
-fn refusals(list: &[Refusal]) -> Value {
-    list.iter().map(|refusal| refusal.json()).collect()
-}
 
 /// A credit lands only on an existing holding of the same token.
 fn check_holding(
@@ -103,7 +100,7 @@ pub fn liquidate(
     let house = read_house(chain, program)?;
     let nonce = free_nonce(chain, program, position)?;
     let auction = compute_auction_pda(program, position, nonce);
-    let mut wanted = Deployment::accounts(&house).to_vec();
+    let mut wanted = Deployment::accounts(program, &house).to_vec();
     wanted.extend([position, reward_to]);
     let snapshot = Snapshot::read(chain, &wanted)?;
     let deployment = Deployment::from_snapshot(program, house, &snapshot)?;
@@ -193,25 +190,27 @@ pub fn liquidate(
     Ok(attach(preview, plan))
 }
 
-/// Reads the auction, its deployment and the accounts `with` names.
-fn read_auction(
+/// Reads the auction of any kind, its deployment and the accounts `with` names.
+fn read_sale(
     chain: &dyn Chain,
     program: AccountId,
     id: AccountId,
     with: &[AccountId],
-) -> LiquidationResult<(Deployment, Snapshot, Auction)> {
+) -> LiquidationResult<(Deployment, Snapshot, Sale)> {
     let house = read_house(chain, program)?;
-    let mut wanted = Deployment::accounts(&house).to_vec();
+    let mut wanted = Deployment::accounts(program, &house).to_vec();
     wanted.push(id);
     wanted.extend(with);
     let snapshot = Snapshot::read(chain, &wanted)?;
     let deployment = Deployment::from_snapshot(program, house, &snapshot)?;
-    match borsh::from_slice(snapshot.state(deployment.own(id))) {
-        Ok(LiquidationState::Auction(auction)) => Ok((deployment, snapshot, auction)),
-        _ => Err(LiquidationError("auction_not_found")),
-    }
+    let sale = Sale::decode(snapshot.state(deployment.own(id)))
+        .ok_or(LiquidationError("auction_not_found"))?;
+    Ok((deployment, snapshot, sale))
 }
 
+/// A bid at an auction of any kind. The names are the collateral auction's, as in the program's own
+/// message: in a surplus auction `pay` is protocol tokens, and `collateral` is stablecoins; in a debt
+/// auction `collateral` is protocol tokens.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BidRequest {
@@ -275,22 +274,7 @@ pub fn preview_bid(request: BidRequest) -> LiquidationResult {
     )
 }
 
-const fn bid_refusal(refusal: BidRefusal) -> Refusal {
-    match refusal {
-        BidRefusal::AuctionOver => Refusal("auction_over", "this auction is over"),
-        BidRefusal::NothingOffered => Refusal("nothing_offered", "the bid offers nothing"),
-        BidRefusal::BuysNothing => Refusal(
-            "buys_nothing",
-            "the bid is worth less than one unit of collateral",
-        ),
-        BidRefusal::BelowMinimum => Refusal(
-            "below_minimum",
-            "the bid would get less collateral than its minimum",
-        ),
-    }
-}
-
-fn outcome(pay: u128, fill: Result<Fill, BidRefusal>) -> Value {
+fn outcome(sale: &Sale, pay: u128, fill: Result<Fill, BidRefusal>) -> Value {
     match fill {
         Ok(fill) => json!({
             "accepted": true,
@@ -302,7 +286,7 @@ fn outcome(pay: u128, fill: Result<Fill, BidRefusal>) -> Value {
         // The whole transaction fails: no stablecoins move, and only the fee is gone.
         Err(refusal) => json!({
             "accepted": false,
-            "refusals": refusals(&[bid_refusal(refusal)]),
+            "refusals": refusals(&[sale.refusal(refusal)]),
             "paid": "0",
             "collateral": "0",
             "change": "0",
@@ -310,7 +294,7 @@ fn outcome(pay: u128, fill: Result<Fill, BidRefusal>) -> Value {
     }
 }
 
-/// A minimum that waiting can't break, since the discount only grows. It is 0.1 % under `fill`, for
+/// A minimum that waiting can't break, since every auction's price only moves the bidder's way. It is 0.1 % under `fill`, for
 /// the rounding of a bid that someone else's leaves the last collateral to: that one pays up to a
 /// unit of stablecoin too much, so it can still be refused when it is for less than 1,000 units.
 fn suggested_minimum(fill: Fill, pay: u128) -> u128 {
@@ -333,31 +317,25 @@ pub fn bid(chain: &dyn Chain, program: AccountId, request: &Bid) -> LiquidationR
         change_to,
         ..
     } = request;
-    let (deployment, snapshot, auction) =
-        read_auction(chain, program, id, &[bidder, collateral_to, change_to])?;
-    let stablecoin = deployment.house.stablecoin_definition_id;
-    let collateral = deployment.house.collateral_definition_id;
-    let discount = discount_now(&auction, deployment.now);
+    let (deployment, snapshot, sale) =
+        read_sale(chain, program, id, &[bidder, collateral_to, change_to])?;
+    let (takes, sells) = (sale.takes(&deployment), sale.sells(&deployment));
     let fill = |lot, minimum_collateral| {
-        fill_bid(
-            lot,
-            Offer {
-                pay,
-                minimum_collateral,
-            },
-            auction.starting_price,
-            discount,
-        )
+        let offer = Offer {
+            pay,
+            minimum_collateral,
+        };
+        sale.fill(lot, offer, deployment.now)
     };
-    let suggested = fill(auction.lot(), 0)
+    let suggested = fill(sale.lot(), 0)
         .ok()
         .map(|fill| suggested_minimum(fill, pay));
     let minimum = request.minimum_collateral.or(suggested).unwrap_or_default();
-    let filled = fill(auction.lot(), minimum);
+    let filled = fill(sale.lot(), minimum);
 
     let mut found = Vec::new();
     match snapshot.holding(deployment.token(bidder)) {
-        Some(holding) if holding.definition_id != stablecoin => found.push(Refusal(
+        Some(holding) if holding.definition_id != takes => found.push(Refusal(
             "invalid_bidder_holding",
             "recipient holds another token",
         )),
@@ -370,13 +348,14 @@ pub fn bid(chain: &dyn Chain, program: AccountId, request: &Bid) -> LiquidationR
             "receiver is not a token holding",
         )),
     }
-    if !auction.lot().is_open() {
-        found.push(bid_refusal(BidRefusal::AuctionOver));
+    if !sale.lot().is_open() {
+        found.push(sale.refusal(BidRefusal::AuctionOver));
     } else {
-        if collateral_to == id {
+        // A debt auction's account holds no token, which is found below.
+        if collateral_to == id && !matches!(sale, Sale::Debt(_)) {
             found.push(Refusal(
                 "invalid_collateral_holding",
-                "the collateral cannot go to the auction itself",
+                "what is bought cannot go to the auction itself",
             ));
         }
         if change_to == compute_proceeds_pda(program, id) {
@@ -385,7 +364,7 @@ pub fn bid(chain: &dyn Chain, program: AccountId, request: &Bid) -> LiquidationR
                 "the change cannot go to the proceeds holding",
             ));
         }
-        found.extend(filled.err().map(bid_refusal));
+        found.extend(filled.err().map(|refusal| sale.refusal(refusal)));
     }
     if let Ok(filled) = filled {
         if filled.paid < pay {
@@ -393,7 +372,7 @@ pub fn bid(chain: &dyn Chain, program: AccountId, request: &Bid) -> LiquidationR
                 &deployment,
                 &snapshot,
                 change_to,
-                stablecoin,
+                takes,
                 "invalid_change_holding",
             ));
         }
@@ -402,29 +381,20 @@ pub fn bid(chain: &dyn Chain, program: AccountId, request: &Bid) -> LiquidationR
                 &deployment,
                 &snapshot,
                 collateral_to,
-                collateral,
+                sells,
                 "invalid_collateral_holding",
             ));
         }
     }
 
     let after_rival = request.rival_pay.map(|rival_pay| {
-        let rival = fill_bid(
-            auction.lot(),
-            Offer {
-                pay: rival_pay,
-                minimum_collateral: 0,
-            },
-            auction.starting_price,
-            discount,
-        );
-        let left = rival.map_or(auction.lot(), |fill| Lot {
-            collateral: auction
-                .remaining_collateral()
-                .saturating_sub(fill.collateral),
-            debt: auction.remaining_debt().saturating_sub(fill.paid),
-        });
-        outcome(pay, fill(left, minimum))
+        let offer = Offer {
+            pay: rival_pay,
+            minimum_collateral: 0,
+        };
+        let rival = sale.fill(sale.lot(), offer, deployment.now);
+        let left = rival.map_or(sale.lot(), |fill| sale.lot_after(fill));
+        outcome(&sale, pay, fill(left, minimum))
     });
 
     let mut preview = with_ids(
@@ -435,7 +405,8 @@ pub fn bid(chain: &dyn Chain, program: AccountId, request: &Bid) -> LiquidationR
             "minimumCollateral": minimum.to_string(),
             "suggestedMinimum": suggested.map(|minimum| minimum.to_string()),
             "afterRival": after_rival,
-            "auction": auction_json(id, &auction, deployment.now),
+            "kind": sale.kind(),
+            "auction": sale.json(id, deployment.now),
         }),
         [
             ("auctionId", id),
@@ -444,7 +415,8 @@ pub fn bid(chain: &dyn Chain, program: AccountId, request: &Bid) -> LiquidationR
             ("changeToId", change_to),
         ],
     );
-    if let (Some(preview), Value::Object(outcome)) = (preview.as_object_mut(), outcome(pay, filled))
+    if let (Some(preview), Value::Object(outcome)) =
+        (preview.as_object_mut(), outcome(&sale, pay, filled))
     {
         preview.extend(outcome);
         preview.insert(String::from("accepted"), json!(found.is_empty()));
@@ -452,6 +424,7 @@ pub fn bid(chain: &dyn Chain, program: AccountId, request: &Bid) -> LiquidationR
     }
     let plan = plan::bid(
         &deployment,
+        &sale,
         &BidPlan {
             auction: id,
             bidder,
@@ -494,7 +467,11 @@ pub fn claim(
     id: AccountId,
     to: AccountId,
 ) -> LiquidationResult {
-    let (deployment, snapshot, auction) = read_auction(chain, program, id, &[to])?;
+    let (deployment, snapshot, sale) = read_sale(chain, program, id, &[to])?;
+    // Nobody owns the rest of the others: closing them sends it back.
+    let Sale::Collateral(auction) = sale else {
+        return Err(LiquidationError("nothing_to_claim_here"));
+    };
     let amount = auction.remaining_collateral();
     let mut found = Vec::new();
     if auction.lot().is_open() {
@@ -537,7 +514,7 @@ pub fn claim(
 
 #[cfg(test)]
 mod tests {
-    use liquidation_core::auction::ONE;
+    use liquidation_core::auction::{fill_bid, Lot, ONE};
 
     use super::*;
 

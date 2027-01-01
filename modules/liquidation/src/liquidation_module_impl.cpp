@@ -302,6 +302,10 @@ LogosMap LiquidationModuleImpl::deployment() {
     return guarded([&] { return publicOk(callFfi(liquidation_deployment, settings(true))); });
 }
 
+LogosMap LiquidationModuleImpl::system() {
+    return guarded([&] { return publicOk(callFfi(liquidation_system, settings(true))); });
+}
+
 LogosMap LiquidationModuleImpl::sync(const LogosMap& request) {
     return guarded([&]() -> LogosMap {
         json input = settings(true);
@@ -380,6 +384,30 @@ LogosMap LiquidationModuleImpl::previewBid(const LogosMap& request) {
 
 LogosMap LiquidationModuleImpl::previewClaim(const LogosMap& request) {
     return preview(liquidation_preview_claim, Kind::Claim, request);
+}
+
+LogosMap LiquidationModuleImpl::previewSettle(const LogosMap& request) {
+    return preview(liquidation_preview_settle, Kind::Ledger, request);
+}
+
+LogosMap LiquidationModuleImpl::settle(const LogosMap& request) {
+    return submit(liquidation_preview_settle, Kind::Ledger, request);
+}
+
+LogosMap LiquidationModuleImpl::previewStartAuction(const LogosMap& request) {
+    return preview(liquidation_preview_start, Kind::Ledger, request);
+}
+
+LogosMap LiquidationModuleImpl::startAuction(const LogosMap& request) {
+    return submit(liquidation_preview_start, Kind::Ledger, request);
+}
+
+LogosMap LiquidationModuleImpl::previewCloseAuction(const LogosMap& request) {
+    return preview(liquidation_preview_close, Kind::Ledger, request);
+}
+
+LogosMap LiquidationModuleImpl::closeAuction(const LogosMap& request) {
+    return submit(liquidation_preview_close, Kind::Ledger, request);
 }
 
 // The house names the account of the price. Its address is made from the window and the source,
@@ -518,6 +546,8 @@ LogosMap LiquidationModuleImpl::privateHoldings() {
             input["privateAccounts"].push_back({{"id", id}, {"actorStates", privateAccount(id).at("actor_states")}});
         const json held = callFfi(liquidation_holdings, input);
         const auto balance = [&](const char* token, const json& id) {
+            // There may be no protocol token.
+            if (held.at(token).is_null()) return json();
             for (const auto& row : held.at(token))
                 if (row.at("id") == id) return row.at("balance");
             return json();
@@ -529,6 +559,7 @@ LogosMap LiquidationModuleImpl::privateHoldings() {
                             {"native", row.at("balance")},
                             {"stablecoins", balance("stablecoins", row.at("id"))},
                             {"collateral", balance("collateral", row.at("id"))},
+                            {"protocolTokens", balance("protocolTokens", row.at("id"))},
                             {"otherToken", std::find(others.begin(), others.end(), row.at("id")) != others.end()}});
         if (rows.size() != ids.size()) throw Failure("private_account_unread");
         return publicOk({{"accounts", std::move(rows)}, {"block", held.at("block")}});

@@ -1,4 +1,5 @@
-//! Reads, previews and transaction plans for collateral auctions of the liquidation program.
+//! Reads, previews and transaction plans for the auctions of the liquidation program: of seized
+//! collateral, of surplus and of bad debt.
 //!
 //! Every amount comes from `liquidation_core` and `stablecoin_core`, the crates the deployed
 //! programs are built from. What the programs keep private (which refusal comes first, how a feed's
@@ -20,7 +21,9 @@ mod preview;
 mod price;
 mod private;
 mod reads;
+mod sale;
 mod scan;
+mod system;
 
 use std::fmt;
 
@@ -42,6 +45,10 @@ pub use reads::{
 };
 pub use scan::{advance, sync, Cursor, SyncRequest};
 use serde_json::Value;
+pub use system::{
+    close, preview_close, preview_settle, preview_start, read_system, settle, start, system,
+    CloseRequest, StartRequest, SystemAuction, SystemRequest,
+};
 
 pub type LiquidationResult<T = Value> = Result<T, LiquidationError>;
 

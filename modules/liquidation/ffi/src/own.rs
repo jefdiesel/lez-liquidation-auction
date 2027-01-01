@@ -84,9 +84,10 @@ pub fn read_own_auctions(
         // The blocks don't say whose an auction is: each one that isn't known yet is read.
         let named = cursor.map(Cursor::auctions_to_read).unwrap_or_default();
         ids.extend(named.into_iter().filter(|id| once.insert(*id)));
-        let snapshot = Snapshot::read_rows(chain, &Deployment::accounts(&house), &ids, || {
-            started.elapsed() < budget
-        })?;
+        let snapshot =
+            Snapshot::read_rows(chain, &Deployment::accounts(program, &house), &ids, || {
+                started.elapsed() < budget
+            })?;
         let full = positions.iter().any(|position| {
             (0..numbers).all(|number| {
                 let id = compute_auction_pda(program, *position, number);

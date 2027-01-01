@@ -84,6 +84,38 @@ char *liquidation_preview_bid(const char *request_json);
 char *liquidation_preview_claim(const char *request_json);
 
 /**
+ * Reads the ledger and the latest surplus and debt auction.
+ *
+ * # Safety
+ * `request_json` must be null or point to a live NUL-terminated byte string.
+ */
+char *liquidation_system(const char *request_json);
+
+/**
+ * Previews `Settle` and builds its submission plan.
+ *
+ * # Safety
+ * `request_json` must be null or point to a live NUL-terminated byte string.
+ */
+char *liquidation_preview_settle(const char *request_json);
+
+/**
+ * Previews the start of a surplus or a debt auction and builds its submission plan.
+ *
+ * # Safety
+ * `request_json` must be null or point to a live NUL-terminated byte string.
+ */
+char *liquidation_preview_start(const char *request_json);
+
+/**
+ * Previews `Close` and builds its submission plan.
+ *
+ * # Safety
+ * `request_json` must be null or point to a live NUL-terminated byte string.
+ */
+char *liquidation_preview_close(const char *request_json);
+
+/**
  * Previews a record of the price or its publication and builds its submission plan.
  *
  * # Safety
@@ -92,7 +124,7 @@ char *liquidation_preview_claim(const char *request_json);
 char *liquidation_preview_price(const char *request_json);
 
 /**
- * Previews an empty holding of one of the two tokens and builds its submission plan.
+ * Previews an empty holding of one of the tokens and builds its submission plan.
  *
  * # Safety
  * `request_json` must be null or point to a live NUL-terminated byte string.
@@ -132,7 +164,7 @@ char *liquidation_receipt(const char *request_json);
 char *liquidation_nonces(const char *request_json);
 
 /**
- * Reads which accounts hold the deployment's two tokens.
+ * Reads which accounts hold the deployment's tokens.
  *
  * # Safety
  * `request_json` must be null or point to a live NUL-terminated byte string.

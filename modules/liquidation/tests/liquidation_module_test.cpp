@@ -307,7 +307,183 @@ struct PrivateFixture : Fixture {
     }
 };
 
+// A deployment with a ledger: the fixture's own is from before it, so its state is made up here.
+struct LedgerFixture : Fixture {
+    // The addresses that the fixture's program gives its ledger and its first debt auction.
+    static constexpr char LEDGER[] = "ELkxanMKEFSp9ujqoze3Zjqm61oYga9gSDds9cBvABRZ";
+    static constexpr char DEBT_AUCTION[] = "Hhzw3UNK71D8SwK8SdYsVaAxbAQ5YGifXU9tH58WVVp4";
+    const std::string protocol_token = std::string(64, '6');
+    const std::string surplus_holding = std::string(64, '7');
+
+    using Bytes = std::vector<int>;
+    static void id(Bytes& bytes, const std::string& hex) {
+        for (std::size_t at = 0; at < hex.size(); at += 2) bytes.push_back(std::stoi(hex.substr(at, 2), nullptr, 16));
+    }
+    static void number(Bytes& bytes, unsigned __int128 value, int size) {
+        for (int at = 0; at < size; ++at, value >>= 8) bytes.push_back(static_cast<int>(value & 0xff));
+    }
+    static unsigned __int128 whole() {
+        unsigned __int128 one = 1;
+        for (int at = 0; at < 27; ++at) one *= 10;
+        return one;
+    }
+    static void schedule(Bytes& bytes, int first, int ratio, int limit) {
+        number(bytes, whole() * first, 16);
+        number(bytes, whole() / 2 * ratio, 16);
+        number(bytes, 60000, 8);
+        number(bytes, whole() * limit, 16);
+    }
+    void put(const char* account, const Bytes& bytes) {
+        sequencer.accounts[account] = {{"nonce", 0}, {"data", {{"actor_states", {{fixture::PROGRAM, bytes}}}}}};
+    }
+
+    void ledger(int bad_debt, int debt_on_auction, int debt_auctions, bool with_token = true) {
+        Bytes bytes{3};
+        for (const auto* of : {fixture::ENGINE_HEX, fixture::STABLECOIN_HEX, fixture::TOKEN_HEX}) id(bytes, of);
+        id(bytes, std::string(64, '8'));
+        id(bytes, surplus_holding);
+        bytes.push_back(with_token ? 1 : 0);
+        if (with_token) {
+            id(bytes, protocol_token);
+            number(bytes, 10, 16);
+            number(bytes, 20, 16);
+            schedule(bytes, 8, 1, 1);
+            number(bytes, 100, 16);
+            schedule(bytes, 1, 4, 8);
+        }
+        for (const int amount : {bad_debt, debt_on_auction, 0}) number(bytes, static_cast<unsigned>(amount), 16);
+        number(bytes, 0, 8);
+        number(bytes, static_cast<unsigned>(debt_auctions), 8);
+        bytes.push_back(0);
+        put(LEDGER, bytes);
+    }
+
+    // Opened at the start of time, so its price is at the cap of 8 and it can be closed.
+    void debtAuction() {
+        Bytes bytes{5};
+        number(bytes, 0, 8);
+        id(bytes, fixture::TOKEN_HEX);
+        id(bytes, protocol_token);
+        schedule(bytes, 1, 4, 8);
+        number(bytes, 1000, 8);
+        for (const int amount : {100, 10, 20, 0}) number(bytes, static_cast<unsigned>(amount), 16);
+        bytes.push_back(0);
+        put(DEBT_AUCTION, bytes);
+    }
+
+    LogosMap paid() { return {{"feePayerId", fixture::PAYER}}; }
+};
+
 }  // namespace
+
+LOGOS_TEST(a_deployment_from_before_the_ledger_says_that_it_has_no_such_auctions) {
+    Fixture f;
+    const auto read = f.module.system();
+    LOGOS_ASSERT_EQ(read.at("status"), json("ok"));
+    LOGOS_ASSERT_EQ(read.at("system").at("available"), json(false));
+    LOGOS_ASSERT_EQ(read.at("system").at("reason"), json("no_ledger"));
+    const LogosMap payer{{"feePayerId", fixture::PAYER}};
+    const LogosMap surplus{{"kind", "surplus"}, {"feePayerId", fixture::PAYER}};
+    const LogosMap lot{{"auctionId", fixture::AUCTION}, {"feePayerId", fixture::PAYER}};
+    for (const auto& answer : {f.module.previewSettle(payer), f.module.settle(payer), f.module.previewStartAuction(surplus),
+                               f.module.startAuction(surplus), f.module.previewCloseAuction(lot), f.module.closeAuction(lot)})
+        LOGOS_ASSERT_EQ(answer.at("error"), json("no_system_auctions"));
+    LOGOS_ASSERT_EQ(f.module.tokenHoldings({{"accountIds", {fixture::BIDDER}}}).at("protocolTokens"), json());
+    LOGOS_ASSERT(f.wallet().dry_runs.empty() && f.wallet().submissions.empty());
+}
+
+LOGOS_TEST(bad_debt_is_settled_and_auctions_start_and_close_with_the_payer_alone) {
+    LedgerFixture f;
+    f.ledger(1000000000, 0, 0);
+    auto read = f.module.system().at("system");
+    LOGOS_ASSERT_EQ(read.at("badDebt"), json("1000000000"));
+    // Nobody has minted the last two minutes of fees yet, and they count.
+    const auto fees = std::stoll(read.at("surplus").get<std::string>());
+    LOGOS_ASSERT_EQ(read.at("surplusMinted"), json("0"));
+    LOGOS_ASSERT(fees > 0 && fees < 1000000);
+    LOGOS_ASSERT_EQ(read.at("surplusAuction"), json());
+    LOGOS_ASSERT_EQ(read.at("startDebtRefusals").size(), std::size_t{0});
+    LOGOS_ASSERT_EQ(read.at("startSurplusRefusals").at(0).at("code"), json("bad_debt_first"));
+    LOGOS_ASSERT_EQ(read.at("settleRefusals").size(), std::size_t{0});
+
+    auto request = f.paid();
+    request["kind"] = "debt";
+    const auto preview = f.module.previewStartAuction(request);
+    LOGOS_ASSERT_EQ(preview.at("accepted"), json(true));
+    LOGOS_ASSERT_EQ(preview.at("auctionId"), json(LedgerFixture::DEBT_AUCTION));
+    LOGOS_ASSERT(!preview.contains("plan"));
+    LOGOS_ASSERT(f.wallet().submissions.empty());
+    request["agreed"] = {{"auctionId", fixture::AUCTION}};
+    LOGOS_ASSERT_EQ(f.module.startAuction(request).at("error"), json("preview_changed"));
+    LOGOS_ASSERT(f.wallet().submissions.empty());
+    request["agreed"] = {{"auctionId", LedgerFixture::DEBT_AUCTION}};
+    LOGOS_ASSERT_EQ(f.module.startAuction(request).at("transactionId"), json(TX));
+
+    f.ledger(1000000000, 100, 1);
+    f.debtAuction();
+    read = f.module.system().at("system");
+    LOGOS_ASSERT_EQ(read.at("debtAuction").at("left"), json("90"));
+    LOGOS_ASSERT_EQ(read.at("debtAuction").at("closable"), json(true));
+    LOGOS_ASSERT_EQ(read.at("debtAuction").at("nextPrice"), json());
+    request = f.paid();
+    request["auctionId"] = LedgerFixture::DEBT_AUCTION;
+    LOGOS_ASSERT_EQ(f.module.previewCloseAuction(request).at("returned"), json("90"));
+    LOGOS_ASSERT_EQ(f.module.closeAuction(request).at("transactionId"), json(TX));
+
+    // The surplus holding has something now.
+    LedgerFixture::Bytes holding{1};
+    LedgerFixture::id(holding, std::string(64, '8'));
+    LedgerFixture::number(holding, 50, 16);
+    f.sequencer.accounts["93MB2qRDNVLxbmmPuYpLdAqn3u2x9ZhaVZK5wELHueP8"]
+        = {{"nonce", 0}, {"data", {{"actor_states", {{fixture::TOKEN, holding}}}}}};
+    LOGOS_ASSERT_EQ(f.module.previewSettle(f.paid()).at("settled"), json(std::to_string(fees + 50)));
+    LOGOS_ASSERT_EQ(f.module.settle(f.paid()).at("badDebtAfter"), json(std::to_string(1000000000 - fees - 50)));
+
+    LOGOS_ASSERT_EQ(f.wallet().submissions.size(), std::size_t{3});
+    for (const auto& sent : f.wallet().submissions) {
+        LOGOS_ASSERT_EQ(sent.payer, std::string(fixture::PAYER_HEX));
+        for (const bool grant : sent.grants) LOGOS_ASSERT(!grant);
+    }
+    // Nothing else is read into a request.
+    request["surprise"] = "1";
+    LOGOS_ASSERT_EQ(f.module.previewCloseAuction(request).at("error"), json("bad_request"));
+    LOGOS_ASSERT_EQ(f.module.settle(request).at("error"), json("bad_request"));
+    f.ledger(300, 0, 0, false);
+    LOGOS_ASSERT_EQ(f.module.system().at("system").at("auctionsAvailable"), json(false));
+    LOGOS_ASSERT_EQ(f.module.previewStartAuction({{"kind", "debt"}}).at("error"), json("no_protocol_token"));
+}
+
+LOGOS_TEST(a_bid_at_a_debt_auction_goes_the_way_of_any_bid) {
+    LedgerFixture f;
+    f.ledger(200, 100, 1);
+    f.debtAuction();
+    auto request = f.bid();
+    request["auctionId"] = LedgerFixture::DEBT_AUCTION;
+    request["pay"] = "95";
+    // It holds collateral, not protocol tokens.
+    LOGOS_ASSERT_EQ(f.module.previewBid(request).at("kind"), json("debt"));
+    request.erase("feePayerId");
+    auto preview = f.module.previewBid(request);
+    LOGOS_ASSERT_EQ(preview.at("refusals").at(0).at("code"), json("invalid_collateral_holding"));
+    LedgerFixture::Bytes holding{1};
+    LedgerFixture::id(holding, f.protocol_token);
+    LedgerFixture::number(holding, 0, 16);
+    f.sequencer.accounts[fixture::REWARD]["data"]["actor_states"] = {{fixture::TOKEN, holding}};
+    preview = f.module.previewBid(request);
+    LOGOS_ASSERT_EQ(preview.at("accepted"), json(true));
+    LOGOS_ASSERT_EQ(preview.at("paid"), json("90"));
+    LOGOS_ASSERT_EQ(preview.at("change"), json("5"));
+    LOGOS_ASSERT_EQ(preview.at("collateral"), json("720"));
+    request["feePayerId"] = fixture::PAYER;
+    auto unnamed = request;
+    unnamed.erase("minimumCollateral");
+    LOGOS_ASSERT_EQ(f.module.placeBid(unnamed).at("error"), json("minimum_missing"));
+    LOGOS_ASSERT_EQ(f.module.placeBid(request).at("transactionId"), json(TX));
+    const auto& sent = f.wallet().submissions.at(0);
+    for (std::size_t i = 0; i < sent.grants.size(); ++i)
+        LOGOS_ASSERT_EQ(static_cast<bool>(sent.grants[i]), sent.accounts[i] == fixture::BIDDER_HEX);
+    LOGOS_ASSERT_EQ(f.module.tokenHoldings({{"accountIds", {fixture::REWARD}}}).at("protocolTokens").size(), std::size_t{1});
+}
 
 LOGOS_TEST(the_scan_finds_the_loan_and_the_auction) {
     Fixture f;

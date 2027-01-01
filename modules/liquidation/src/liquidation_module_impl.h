@@ -11,7 +11,8 @@
 #include <logos_json.h>
 #include <logos_module_context.h>
 
-// Universal Logos core module for the collateral auctions of one stablecoin. Rust
+// Universal Logos core module for the auctions of one stablecoin: of seized collateral, of surplus
+// and of bad debt. Rust
 // liquidation_ffi reads the chain, computes every amount and builds the transactions. This
 // adapter holds the settings and the scan's cursor, and submits through the wallet.
 class LiquidationModuleImpl : public LogosModuleContext {
@@ -35,10 +36,17 @@ public:
     /// read so far show that there are no others.
     LogosMap ownAuctions(const LogosMap& request);
 
+    /// Read the ledger: bad debt, surplus, the terms, and the latest surplus and debt auction with
+    /// the price now and when it moves next. `available` is false in a deployment without one.
+    LogosMap system();
+
     /// Preview a liquidation: what is seized, the reward, the debt and why it would be refused.
     LogosMap previewLiquidate(const LogosMap& request);
 
-    /// Preview a bid: what it pays and gets, the change, and the same after someone else's bid.
+    /// Preview a bid: what it pays and gets, the change, and the same after someone else's bid. It
+    /// works at an auction of any kind, and `kind` says which: a collateral auction takes
+    /// stablecoins for collateral, a surplus auction protocol tokens for stablecoins, a debt
+    /// auction stablecoins for new protocol tokens. What is bought is always called collateral.
     LogosMap previewBid(const LogosMap& request);
 
     /// Preview the owner's claim of the collateral an auction did not need. It may go to a private
@@ -48,13 +56,33 @@ public:
     /// Liquidate a position. The wallet signs for the fee payer only.
     LogosMap liquidate(const LogosMap& request);
 
-    /// Bid stablecoins for discounted collateral, signed by the paying holding. If that is a
-    /// private account the bid is proven on this device, which takes minutes: the answer has a
-    /// proofId for proofStatus.
+    /// Bid at an auction of any kind, signed by the paying holding. If that is a private
+    /// account the bid is proven on this device, which takes minutes: the answer has a proofId for
+    /// proofStatus.
     LogosMap placeBid(const LogosMap& request);
 
     /// Claim the rest of an ended auction, signed by the owner of the liquidated position.
     LogosMap claimCollateral(const LogosMap& request);
+
+    /// Preview burning surplus against bad debt, as much as there is of both.
+    LogosMap previewSettle(const LogosMap& request);
+
+    /// Burn surplus against bad debt. Anyone may; only the fee payer signs.
+    LogosMap settle(const LogosMap& request);
+
+    /// Preview the start of an auction: `kind` is "surplus", which sells a lot of stablecoins for
+    /// protocol tokens, or "debt", which mints protocol tokens to cover a lot of bad debt.
+    LogosMap previewStartAuction(const LogosMap& request);
+
+    /// Start a surplus or a debt auction. Anyone may; only the fee payer signs.
+    LogosMap startAuction(const LogosMap& request);
+
+    /// Preview closing a surplus or a debt auction whose price has stayed at its limit: what is
+    /// left goes back to the surplus or to the bad debt.
+    LogosMap previewCloseAuction(const LogosMap& request);
+
+    /// Close such an auction. Anyone may; only the fee payer signs.
+    LogosMap closeAuction(const LogosMap& request);
 
     /// Preview one step of keeping the price going, at the oracle the house names: `step` is
     /// "record" for the live price, or "publish" for the average of the records.
@@ -64,16 +92,16 @@ public:
     LogosMap updatePrice(const LogosMap& request);
 
     /// Catch up with the chain and read the wallet's private accounts: { id, native, stablecoins,
-    /// collateral } each, null for a token it can't hold yet.
+    /// collateral, protocolTokens } each, null for a token it can't hold yet.
     LogosMap privateHoldings();
 
-    /// Preview an empty holding of an asset (collateral or stablecoins) on an account.
+    /// Preview an empty holding of an asset (collateral, stablecoins or protocolTokens) on an account.
     LogosMap previewPrepareHolding(const LogosMap& request);
 
     /// Make an account able to hold an asset. A private account's is proven, as a private bid is.
     LogosMap prepareHolding(const LogosMap& request);
 
-    /// Preview moving an amount of an asset (collateral, stablecoins or native) between accounts.
+    /// Preview moving an amount of an asset (the same, or native) between accounts.
     LogosMap previewMoveTokens(const LogosMap& request);
 
     /// Move an asset between accounts of the wallet. With a private one it is proven, as a private
@@ -91,13 +119,13 @@ public:
     /// account of the wallet it is a count kept on this device: one more for each state seen.
     LogosMap accountNonces(const LogosMap& request);
 
-    /// Which of the accounts hold the collateral and the stablecoin. An account that can't be
+    /// Which of the accounts hold the collateral, the stablecoin and the protocol token. An account that can't be
     /// read is an error, never a missing one.
     LogosMap tokenHoldings(const LogosMap& request);
 
 private:
     using Operation = char* (*)(const char*);
-    enum class Kind { Liquidate, Bid, Claim, Price, Funds };
+    enum class Kind { Liquidate, Bid, Claim, Price, Ledger, Funds };
     // A private transaction on its way through the wallet, which answers when it has sent it.
     struct Proof;
 

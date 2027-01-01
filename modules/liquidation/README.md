@@ -1,8 +1,8 @@
 # Liquidation core module
 
-`liquidation_module` 0.1 gives Logos applications the collateral auctions of one stablecoin deployment, through `lez_core` 0.8.1 at the revision `flake.nix` pins. It lists the loans by how close they are to liquidation, shows the auctions, previews a liquidation, a bid and a claim, and sends them through the connected wallet.
+`liquidation_module` 0.1 gives Logos applications the auctions of one stablecoin deployment: of seized collateral, of surplus and of bad debt, through `lez_core` 0.8.1 at the revision `flake.nix` pins. It lists the loans by how close they are to liquidation, shows the auctions, previews a liquidation, a bid, a claim and the steps of the ledger, and sends them through the connected wallet.
 
-**A first version: not audited, not for real funds.** Not in this version: debt and surplus auctions ([plan](../../docs/liquidation/next-auctions-and-bot.md)). Bids can be paid from a private account and claims can go to one; see [Private accounts](#private-accounts). The [command line tool](cli/README.md) and the [liquidator bot](bot/README.md) use this module.
+**A first version: not audited, not for real funds.** A deployment from before the surplus and debt auctions stays readable, and has none of them: see [The ledger](#the-ledger-and-its-two-auctions). Bids can be paid from a private account and claims can go to one; see [Private accounts](#private-accounts). The [command line tool](cli/README.md) and the [liquidator bot](bot/README.md) use this module.
 
 The C++ adapter holds the settings and talks to the wallet. Its Rust library, `liquidation_ffi`, reads the chain, computes every amount with `liquidation_core`, `stablecoin_core` and `twap_oracle_core`, and encodes the messages.
 
@@ -65,24 +65,44 @@ Every reply has `status` and `error`: `ok` and an empty string, or `error` and a
 | `programInfo()` | `programIdHex`: the configured liquidation program, without asking the network. |
 | `deployment()` | `block`, `chainTime` and `deployment`: the addresses, the auction's settings, the liquidation and borrowing ratios, the feed's price with its `timestamp` and `expiresAt`, and `blockers`: why no position can be liquidated now. |
 | `sync({seconds?})` | Reads blocks for about that long (default 8 s) and looks at the accounts they name. Returns `scannedTo`, `lastBlock`, `upToDate`, `behind`, `unchecked` and `scanError`. Call it until `upToDate` with nothing `unchecked`, then every so often. |
-| `overview()` | `block`, `chainTime`, `coverage`, `totalDebt`, `unlistedDebt`, `unread`, `unchecked`, `doubtful`, `behind`, `loansLeftOut`, `auctionsLeftOut`, `deployment`, `loans` and `auctions`, from one block unless `coverage` says otherwise. |
+| `overview()` | `block`, `chainTime`, `coverage`, `totalDebt`, `unlistedDebt`, `unread`, `unchecked`, `doubtful`, `behind`, `loansLeftOut`, `auctionsLeftOut`, `deployment`, `system` (see [The ledger](#the-ledger-and-its-two-auctions)), `loans` and `auctions`, from one block unless `coverage` says otherwise. |
 | `ownAuctions({positionIds})` | `block`, `chainTime`, `scannedTo`, `coverage`, `unread`, `doubtful` and `auctions`: every auction of up to 200 positions, finished ones too, the newest first, with the same fields as in `overview`. It works before the first `sync`. An auction's address comes from the position and a number the liquidator picks; this module takes the first free one, and those are tried. Somebody else can pick any number, so only the blocks show that there are no others: `coverage` is `complete` when every block was read and every auction in them could be. Before, it is `not_scanned`, `scanning`, `node_behind`, `accounts_unread`, or `accounts_left_out` when so many were named that some are forgotten. |
+| `system()` | `block`, `chainTime` and `system`: the ledger and the latest surplus and debt auction, without reading any blocks. |
 | `previewLiquidate({positionId, rewardToId, feePayerId?})` | `collateralSeized`, `reward`, `collateralForSale`, `debtToCover`, `startingPrice`, `nonce` and the `auctionId` it would open. For a block up to `laterMilliseconds` from now, by the chain's clock or this device's, whichever is ahead (this device's by a day at most): `debtToCoverAtMost`, and `laterRefusals`, what could refuse it by then although nothing does now. Both hold if a stability fee or redemption price that has stopped starts again meanwhile. |
-| `previewBid({auctionId, bidderId, pay, collateralToId, minimumCollateral?, changeToId?, rivalPay?, feePayerId?})` | `paid`, `collateral`, `change`, `minimumCollateral`, `suggestedMinimum`, `auction`, and `afterRival`: the same bid after someone else's of `rivalPay`. |
+| `previewBid({auctionId, bidderId, pay, collateralToId, minimumCollateral?, changeToId?, rivalPay?, feePayerId?})` | A bid at an auction of any kind; `kind` in the reply says which. `paid`, `collateral`, `change`, `minimumCollateral`, `suggestedMinimum`, `auction`, and `afterRival`: the same bid after someone else's of `rivalPay`. What is bought is called collateral in every kind, see [Bids](#bids). |
 | `previewClaim({auctionId, toId, feePayerId?})` | `collateral` and the `ownerId` that signs. |
+| `previewSettle({feePayerId?})` | `settled`, `badDebt`, `badDebtAfter`, `surplus` and `surplusAfter`. |
+| `previewStartAuction({kind, feePayerId?})` | `kind` is `surplus` or `debt`. The `auctionId` and `number` it would get, its `lot`, `price` and `schedule`. For `debt` also what is settled first (`settled`, `badDebtAfter`), `protocolTokensAtMost`, and `laterRefusals`: fees can take the bad debt below a lot before it settles. For `surplus` also `surplus` and `surplusNeeded`. |
+| `previewCloseAuction({auctionId, feePayerId?})` | `returned`: what goes back to the surplus or to the bad debt. |
 | `previewUpdatePrice({step, feePayerId?})` | One step of keeping the price going: `step` is `record` or `publish`. See [The price](#the-price). `records`, `recordedAt`, `recordableFrom`, `publishableUntil`, `publishedAt`, `expiresAt`, `windowMilliseconds`, `intervalMilliseconds`, `maximumPriceAgeMilliseconds`, `priceSourceId`, and `sourceUpdatedAt`: when the source last moved, `null` if never since it was made. |
 | `transactionStatus({transactionId})` | `transactionStatus`: `pending`, `applied` or `reverted`, and `feePaid`. Pending is also the answer for a transaction the sequencer does not know. |
 | `accountNonces({accountIds, privateIds?})` | `nonces` by the ids they were asked for, the chain's `block`, and which of them are private (`privateIds`). Give those back when you ask later: with another wallet open it is then an error, and not a question to the network. A transaction is good for one nonce of each signer, so these tell when it can't be waiting any more. |
-| `tokenHoldings({accountIds})` | `collateral` and `stablecoins`: which of the accounts hold these tokens, with `id` and `balance`, the largest first. `unreadAccounts` names the accounts that couldn't be read; any other that is left out holds neither. If none can be read, the call fails. |
-| `privateHoldings()` | `accounts`: the wallet's private accounts, with `native`, `stablecoins` and `collateral`. `null` means that the account can't hold that token. Syncs the wallet first. |
-| `previewPrepareHolding({accountId, asset, feePayerId?})`, `prepareHolding` | An empty holding of `collateral` or `stablecoins` on an account of the wallet, private ones included. An account holds one token only. |
-| `previewMoveTokens({fromId, toId, asset, amount, feePayerId?})`, `moveTokens` | Moves `collateral`, `stablecoins` or `native`, the network's own token, between accounts. |
+| `tokenHoldings({accountIds})` | `collateral`, `stablecoins` and `protocolTokens`: which of the accounts hold these tokens, with `id` and `balance`, the largest first. `protocolTokens` is `null` where the deployment has no such token. `unreadAccounts` names the accounts that couldn't be read; any other that is left out holds none. If none can be read, the call fails. |
+| `privateHoldings()` | `accounts`: the wallet's private accounts, with `native`, `stablecoins`, `collateral` and `protocolTokens`. `null` means that the account can't hold that token. Syncs the wallet first. |
+| `previewPrepareHolding({accountId, asset, feePayerId?})`, `prepareHolding` | An empty holding of `collateral`, `stablecoins` or `protocolTokens` on an account of the wallet, private ones included. An account holds one token only. |
+| `previewMoveTokens({fromId, toId, asset, amount, feePayerId?})`, `moveTokens` | Moves `collateral`, `stablecoins`, `protocolTokens` or `native`, the network's own token, between accounts. |
 | `proofStatus({proofId})` | What came of a transaction that this device proves: `state` is `proving`, `sent` with the `transactionId`, or `failed` with the error. `seconds` is how long it has taken. |
-| `liquidate`, `placeBid`, `claimCollateral`, `updatePrice` | The same requests, with `feePayerId`, sent. The reply is the preview it was sent with, and `transactionId`. `placeBid` needs `minimumCollateral`. `agreed` is optional: what the user saw, see [Sending](#sending). |
+| `liquidate`, `placeBid`, `claimCollateral`, `settle`, `startAuction`, `closeAuction`, `updatePrice` | The same requests, with `feePayerId`, sent. The reply is the preview it was sent with, and `transactionId`. `placeBid` needs `minimumCollateral`. `agreed` is optional: what the user saw, see [Sending](#sending). |
 
 A loan has `collateral`, `debt`, `collateralizationRatio`, `estimatedReward`, `liquidatable` and `health`: how far its ratio is above the line, where 1000000000 is exactly at the line and less can be liquidated. Loans are sorted by it, riskiest first. `health` is null when the engine takes no liquidations from this program. `liquidatable` is about the loan alone: check `blockers` as well, which stop every liquidation, for example a stale price or a frozen engine.
 
 An auction has `status` (`open`, `claimable`, `finished`), `collateralLeft`, `debtLeft`, `discount`, `price`, `openingPrice`, `discountPerMillisecond`, `maximumDiscount`, `millisecondsToMaximumDiscount`, `costOfRest` and its totals. An app can move the discount between two reads with `discountPerMillisecond`. The chain uses the time of its last block, not the wall clock.
+
+### The ledger and its two auctions
+
+Debt that an auction of collateral couldn't cover is bad debt: stablecoins without anything behind them. The ledger keeps the sum. Fees that the stablecoin earns are its surplus. Three things can be done with the two, by anybody, and only the fee payer signs:
+
+- **Settle** burns surplus against bad debt, as much as there is of both.
+- **A debt auction** mints protocol tokens for stablecoins, and burns the stablecoins against a lot of bad debt. It starts with few tokens for a stablecoin and gives more at every step, up to a cap. Starting one settles first.
+- **A surplus auction** sells a lot of surplus for protocol tokens, and burns those. It starts only without any bad debt, and when more surplus is there than the protocol keeps. It starts at a high price, which falls at every step to a floor.
+
+One auction of each kind is open at a time. Once its price has been at the limit for a whole step, anybody can **close** it: what is left goes back to the surplus or to the bad debt. Until somebody does, it still takes bids.
+
+`system` has `available`. It is `false`, with the `reason` `no_ledger`, in a deployment from before the ledger: such a one never gets it, and every call about it answers `no_system_auctions`. Everything else works there as before. Otherwise it has `badDebt`, `debtOnAuction`, `surplus` (with the fees that no transaction has minted yet; `surplusMinted` is without), `surplusOnAuction`, how many auctions of each kind there were (`surplusAuctions`, `debtAuctions`), and why each step would be refused now: `settleRefusals`, `startSurplusRefusals`, `startDebtRefusals`. A deployment may have no protocol token: then `auctionsAvailable` is `false`, the `reason` is `no_protocol_token`, and only settling works.
+
+`surplusAuction` and `debtAuction` are the latest of each kind, `null` before the first. Each has `auctionId`, `number`, `status` (`open`, `sold` or `covered`, `closed`), `left`, `price`, `nextPrice` and `nextPriceAt` (`null` at the limit, where no other comes), `schedule`, `closableFrom`, `closable` and `costOfRest`. Both prices are protocol tokens per stablecoin. `left` is stablecoins: for sale in one, to raise in the other. A surplus auction also has `lot`, `sold`, `protocolTokensBurned` and `returned`, a debt auction `debtToCover`, `debtCovered`, `protocolTokensMinted` and `returned`. Older ones can be read only on the chain.
+
+A bid that ends an auction of collateral short, and a liquidation with nothing to sell, report to the ledger. A transaction that doesn't name the ledger fails then. Who ends an auction is known only when it settles, so every bid and every liquidation names it where there is one.
 
 ### Previews and refusals
 
@@ -94,15 +114,24 @@ A preview has `accepted` and `refusals`, each a `code` and the program's own mes
 | This position | `position_not_found`, `position_healthy`, `invalid_reward_holding` |
 | A bid | `auction_over`, `nothing_offered`, `buys_nothing`, `below_minimum`, `insufficient_balance`, `invalid_bidder_holding`, `invalid_collateral_holding`, `invalid_change_holding` |
 | A claim | `auction_running`, `nothing_to_claim`, `invalid_collateral_holding` |
+| Settling | `no_bad_debt`, `no_surplus`, `liquidation_not_configured` |
+| Starting an auction | `bad_debt_first`, `auction_open`, `surplus_too_small`, `bad_debt_too_small`, `liquidation_not_configured`, `protocol_frozen` (surplus only) |
+| Closing one | `auction_over`, `auction_has_time` |
 | The price's upkeep | `recorded_already`, `too_few_records`, `record_first` |
 | The fee | `fee_payer_short`: the payer has less than what is held |
 | Anything the module does not know | `refused_by_program`, with the program's message |
 
 ### Bids
 
-A bid offers `pay` stablecoins and names the least collateral it accepts for all of them. The auction takes at most what is left of the debt, and the rest comes back as `change`. The minimum is a rate: when only part of `pay` is taken, the same part of the minimum applies.
+A bid offers `pay` and names the least it accepts for all of it. The auction takes at most what is left, and the rest comes back as `change`. The minimum is a rate: when only part of `pay` is taken, the same part of the minimum applies. What is paid is burned. The names of the fields are those of the collateral auction, and the program has one message for all three:
 
-If another bid lands first, there is less left. The bid then buys what is left at the same rate or better, with more change, or fails as a whole if the auction is over or the rate is under the minimum. A failed bid costs its fee and nothing else. The discount only grows, so waiting never breaks a minimum. `suggestedMinimum` is 0.1 % under the current rate, for rounding.
+| `kind` | `bidderId` pays, `changeToId` gets back | `collateralToId` gets `collateral` |
+| --- | --- | --- |
+| `collateral` | stablecoins | seized collateral |
+| `surplus` | protocol tokens | stablecoins of the surplus |
+| `debt` | stablecoins | newly minted protocol tokens |
+
+If another bid lands first, there is less left. The bid then buys what is left at the same rate or better, with more change, or fails as a whole if the auction is over or the rate is under the minimum. A failed bid costs its fee and nothing else. Every price only moves the bidder's way, so waiting never breaks a minimum. `suggestedMinimum` is 0.1 % under the current rate, for rounding.
 
 ### The price
 
@@ -117,19 +146,19 @@ Errors of their own: `price_window_missing` and `invalid_price_window` are about
 
 ### Sending
 
-The wallet must hold the fee payer and whoever signs: the bidder's holding for a bid, the position's owner for a claim. A liquidation needs only the payer. The deployed programs run in the wallet first, and a refused transaction is not sent: the reply has `error: "refused"` and the reasons.
+The wallet must hold the fee payer and whoever signs: the bidder's holding for a bid, the position's owner for a claim. A liquidation and the steps of the ledger need only the payer. The deployed programs run in the wallet first, and a refused transaction is not sent: the reply has `error: "refused"` and the reasons.
 
 `agreed` can have `auctionId`, `reward`, `collateral` and `maximumFee`, as they were in the preview the user saw. They are compared with the last run, right before the wallet is asked to send. If it would open another auction or give less, the reply is `preview_changed`, with the new preview. If the network now holds a higher fee than `maximumFee`, it is `fee_rose`. Nothing is sent in either case. The transaction is signed for `maximumFee` at the most, or for the `maximum` of that last run when none was agreed to, and the network can't take more than what was signed.
 
 `transactionId` means the wallet handed the transaction over, not that it is on the chain. `submission_unknown` means the transaction may or may not be on its way: no answer came from the wallet, or an error that can come after the sequencer took it. Ask `accountNonces` and `transactionStatus` before sending again. `wallet_submission_failed` means that it was not sent, and `reason` has the wallet's words. A payer that is short when it is submitted is `refused` with `fee_payer_short`, by the module or by the sequencer; the sequencer also says so when the fee price rose since the preview. A payer whose balance can't be read is `fee_payer_unread`, and nothing is sent.
 
-Other errors: `config_missing`, `invalid_start_block`, `sequencer_unknown`, `sequencer_not_configured`, `invalid_sequencer_url`, `sequencer_unreachable`, `sequencer_bad_reply`, `response_too_big`, `block_unavailable`, `start_block_ahead_of_chain`, `chain_moved_while_reading` (try again), `not_scanned_yet`, `not_initialized`, `auction_not_found`, `too_many_auctions`, `invalid_house_data`, `invalid_engine_data`, `invalid_clock`, `invalid_account_id`, `invalid_transaction_id`, `invalid_amount`, `bad_request`, `invalid_fee_payer`, `fee_payer_unread`, `minimum_missing`, `preview_changed`, `fee_rose`, `account_not_in_wallet`, `wallet_unavailable`, `dry_run_failed` and `backend_error`.
+Other errors: `config_missing`, `invalid_start_block`, `sequencer_unknown`, `sequencer_not_configured`, `invalid_sequencer_url`, `sequencer_unreachable`, `sequencer_bad_reply`, `response_too_big`, `block_unavailable`, `start_block_ahead_of_chain`, `chain_moved_while_reading` (try again), `not_scanned_yet`, `not_initialized`, `auction_not_found`, `no_system_auctions`, `no_protocol_token`, `collateral_auction_not_closable`, `nothing_to_claim_here`, `invalid_ledger_data`, `too_many_auctions`, `invalid_house_data`, `invalid_engine_data`, `invalid_clock`, `invalid_account_id`, `invalid_transaction_id`, `invalid_amount`, `bad_request`, `invalid_fee_payer`, `fee_payer_unread`, `minimum_missing`, `preview_changed`, `fee_rose`, `account_not_in_wallet`, `wallet_unavailable`, `dry_run_failed` and `backend_error`.
 
 ### Private accounts
 
 | Action | From a private account | What it does instead, and what is public |
 | --- | --- | --- |
-| Bid | Yes. `bidderId` is a private stablecoin holding, and it pays its own fee: `feePayerId` is the same account. | The auction, the amount, the minimum, the collateral bought, and the public accounts that get the collateral and the change. The bidder isn't named. |
+| Bid | Yes, at every kind of auction. `bidderId` is a private holding of what the bid pays with, and it pays its own fee: `feePayerId` is the same account. | The auction, the amount, the minimum, what was bought, and the public accounts that get that and the change. The bidder isn't named. |
 | Claim | The collateral can go to a private holding. The owner signs in public. | The loan and its owner are public from the start, so the owner stays named. So is the private account that receives, and the amount. What that account does later isn't public. Use a new one each time: two claims to the same account can be linked. |
 | Liquidate | Not in this module. The program allows it. | The payer and the account for the reward are public. |
 
@@ -148,13 +177,13 @@ Errors of their own: `wallet_busy`, `proof_not_found`, `holding_must_be_public`,
 
 ## Where the arithmetic comes from
 
-Fees, redemption price, collateral ratios, the discount, a bid's result and the opening price are the programs' own functions. Three things are private to the program binaries, so the module repeats them: the checks on the feed's price before it becomes an opening price, the order and conditions of the refusals, and the engine's last step that takes the collateral and clears the debt. `programs/integration_tests/tests/liquidation_ffi.rs` runs the module's plans on the real guests. It compares the amounts with the state afterwards, and submits the refused transactions to see them refused. The guests give those tests an exit code and not the reason, so a wrong reason for a right refusal would not show there.
+Fees, redemption price, collateral ratios, the discount, a bid's result and the opening price are the programs' own functions. Three things are private to the program binaries, so the module repeats them: the checks on the feed's price before it becomes an opening price, the order and conditions of the refusals, and the engine's last step that takes the collateral and clears the debt. `programs/integration_tests/tests/liquidation_ffi.rs` and `liquidation_ffi_system.rs` run the module's plans on the real guests. They compare the amounts with the state afterwards, and submit the refused transactions to see them refused. The guests give those tests an exit code and not the reason, so a wrong reason for a right refusal would not show there.
 
 ## Test
 
 ```bash
 RISC0_SKIP_BUILD=1 cargo test -p liquidation_ffi
-RISC0_DEV_MODE=1 cargo test -p integration_tests --test liquidation_ffi
+RISC0_DEV_MODE=1 cargo test -p integration_tests --test liquidation_ffi --test liquidation_ffi_system
 nix build -L .#liquidation-module-tests
 python3 -m unittest discover modules/liquidation/cli/tests
 python3 -m unittest discover modules/liquidation/bot/tests

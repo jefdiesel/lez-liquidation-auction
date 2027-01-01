@@ -3,11 +3,17 @@
 use borsh::BorshSerialize;
 use clock_core::clock_actor;
 use lee_core::account::{AccountId, Actor};
-use liquidation_core::{compute_house_pda, compute_proceeds_pda, Auction, Message};
+use liquidation_core::{
+    compute_house_pda, compute_ledger_pda, compute_proceeds_pda, Auction, AuctionTerms, Ledger,
+    Message,
+};
 use serde_json::{json, Value};
 use stablecoin_core::{compute_position_vault_pda, compute_surplus_holding_pda};
 
-use crate::{deployment::Deployment, ids::hex_id, LiquidationError, LiquidationResult};
+use crate::{
+    deployment::Deployment, ids::hex_id, sale::Sale, system::SystemAuction, LiquidationError,
+    LiquidationResult,
+};
 
 /// A signature attaches to an (account, program) pair, even when two actors share an account.
 pub(crate) struct Plan(Vec<(Actor, bool)>);
@@ -31,6 +37,17 @@ impl Plan {
             None => self.0.push((actor, signs)),
         }
         self
+    }
+
+    /// The ledger, where there is one. An auction reports to it when it ends, and a transaction that
+    /// doesn't declare it fails then. Whether this is the one that ends it is only known when it
+    /// settles: others can bid first, and the price moves.
+    fn reports(self, deployment: &Deployment) -> Self {
+        if deployment.ledger.is_some() {
+            self.reaches(deployment.own(compute_ledger_pda(deployment.program)))
+        } else {
+            self
+        }
     }
 
     fn message(self, message: &Message) -> LiquidationResult {
@@ -76,6 +93,8 @@ pub(crate) fn liquidate(
         .reaches(deployment.token(compute_position_vault_pda(host, position)))
         .reaches(deployment.token(reward_to))
         .reaches(house.price_feed())
+        // When nothing is left to sell.
+        .reports(deployment)
         .message(&Message::Liquidate {
             position,
             nonce,
@@ -92,17 +111,25 @@ pub(crate) struct BidPlan {
     pub change_to: AccountId,
 }
 
-/// The bidder's stablecoin holding signs, for its seat at the program and for the payment.
-pub(crate) fn bid(deployment: &Deployment, bid: &BidPlan) -> LiquidationResult {
-    Plan::root(deployment.own(bid.bidder), true)
+/// The holding that pays signs, for its seat at the program and for the payment.
+pub(crate) fn bid(deployment: &Deployment, sale: &Sale, bid: &BidPlan) -> LiquidationResult {
+    let plan = Plan::root(deployment.own(bid.bidder), true)
         .signs(deployment.token(bid.bidder))
         .reaches(deployment.token(compute_proceeds_pda(deployment.program, bid.auction)))
         .reaches(deployment.own(bid.auction))
         .reaches(clock_actor())
-        .reaches(deployment.token(deployment.house.stablecoin_definition_id))
-        .reaches(deployment.token(bid.auction))
-        .reaches(deployment.token(bid.collateral_to))
+        // The payment is burned.
+        .reaches(deployment.token(sale.takes(deployment)));
+    let plan = match sale {
+        Sale::Collateral(_) | Sale::Surplus(_) => plan.reaches(deployment.token(bid.auction)),
+        // The house is the protocol token's mint authority.
+        Sale::Debt(_) => plan
+            .reaches(deployment.token(compute_house_pda(deployment.program)))
+            .reaches(deployment.token(sale.sells(deployment))),
+    };
+    plan.reaches(deployment.token(bid.collateral_to))
         .reaches(deployment.token(bid.change_to))
+        .reports(deployment)
         .message(&Message::Bid {
             auction: bid.auction,
             token_program_id: deployment.house.token_program_id,
@@ -125,6 +152,57 @@ pub(crate) fn claim(
         .reaches(deployment.token(id))
         .reaches(deployment.token(to))
         .message(&Message::Claim { auction: id, to })
+}
+
+/// What the ledger reaches to have fees minted and surplus burned.
+fn settling(deployment: &Deployment, ledger: &Ledger) -> Plan {
+    let house = &deployment.house;
+    Plan::root(
+        deployment.own(compute_ledger_pda(deployment.program)),
+        false,
+    )
+    .reaches(house.host_engine())
+    .reaches(clock_actor())
+    .reaches(deployment.token(house.stablecoin_definition_id))
+    .reaches(ledger.terms.surplus_holding())
+    .reaches(deployment.own(compute_house_pda(deployment.program)))
+}
+
+/// Nobody signs but the fee payer, as for the next two.
+pub(crate) fn settle(deployment: &Deployment, ledger: &Ledger) -> LiquidationResult {
+    settling(deployment, ledger).message(&Message::Settle)
+}
+
+pub(crate) fn start(
+    deployment: &Deployment,
+    ledger: &Ledger,
+    terms: &AuctionTerms,
+    kind: SystemAuction,
+    auction: AccountId,
+) -> LiquidationResult {
+    let plan = settling(deployment, ledger)
+        .reaches(deployment.own(auction))
+        .reaches(deployment.token(compute_proceeds_pda(deployment.program, auction)));
+    match kind {
+        SystemAuction::Surplus => plan
+            .reaches(deployment.token(auction))
+            .reaches(deployment.token(terms.protocol_token_definition_id))
+            .message(&Message::StartSurplusAuction),
+        SystemAuction::Debt => plan.message(&Message::StartDebtAuction),
+    }
+}
+
+pub(crate) fn close(deployment: &Deployment, id: AccountId, sale: &Sale) -> LiquidationResult {
+    let plan = Plan::root(deployment.own(id), false)
+        .reaches(clock_actor())
+        .reports(deployment);
+    match sale {
+        Sale::Surplus(auction) => plan
+            .reaches(deployment.token(id))
+            .reaches(deployment.token(auction.surplus_holding_id)),
+        Sale::Collateral(_) | Sale::Debt(_) => plan,
+    }
+    .message(&Message::Close)
 }
 
 /// Takes the plan out of a preview, for the adapter to send.

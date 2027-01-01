@@ -9,14 +9,14 @@ use lee_core::{
     account::{Account, AccountId, Actor, ActorState},
     native_token::{self, NATIVE_TOKEN_PROGRAM_ID},
 };
-use liquidation_core::House;
+use liquidation_core::{House, Ledger};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use token_core::{Message, TokenState};
 
 use crate::{
     chain::{Chain, Rpc},
-    deployment::{read_house, Refusal},
+    deployment::{read_house_and_ledger, Refusal},
     ids::{parse_amount, parse_id, with_ids},
     plan::{attach, Plan},
     LiquidationError, LiquidationResult,
@@ -106,25 +106,41 @@ impl Chain for WithPrivate<'_> {
     }
 }
 
-/// What a holding or a transfer is of: one of the two tokens an auction trades, or the network's
-/// own, which pays the fees.
+/// What a holding or a transfer is of: one of the tokens the auctions trade, or the network's own,
+/// which pays the fees.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub enum Asset {
     Collateral,
     Stablecoins,
+    ProtocolTokens,
     Native,
 }
 
 impl Asset {
     /// Every account can hold the native token, which has no definition.
-    const fn definition(self, house: &House) -> Option<AccountId> {
+    ///
+    /// # Errors
+    /// `no_protocol_token` where the deployment has none.
+    fn definition(
+        self,
+        house: &House,
+        ledger: Option<&Ledger>,
+    ) -> LiquidationResult<Option<AccountId>> {
         match self {
-            Self::Collateral => Some(house.collateral_definition_id),
-            Self::Stablecoins => Some(house.stablecoin_definition_id),
-            Self::Native => None,
+            Self::Collateral => Ok(Some(house.collateral_definition_id)),
+            Self::Stablecoins => Ok(Some(house.stablecoin_definition_id)),
+            Self::ProtocolTokens => protocol_token(ledger)
+                .map(Some)
+                .ok_or(LiquidationError("no_protocol_token")),
+            Self::Native => Ok(None),
         }
     }
+}
+
+/// The token the system auctions trade for stablecoins, where there is one.
+pub(crate) fn protocol_token(ledger: Option<&Ledger>) -> Option<AccountId> {
+    Some(ledger?.terms.auctions?.protocol_token_definition_id)
 }
 
 fn token_state(
@@ -156,7 +172,7 @@ pub struct PrepareRequest {
     pub private_accounts: Vec<PrivateAccount>,
 }
 
-/// Previews an empty holding of one of the two tokens on an account of the wallet.
+/// Previews an empty holding of one of the tokens on an account of the wallet.
 pub fn preview_prepare(request: PrepareRequest) -> LiquidationResult {
     let rpc = Rpc::new(&request.sequencer)?;
     prepare(
@@ -174,9 +190,9 @@ pub fn prepare(
     account: AccountId,
     asset: Asset,
 ) -> LiquidationResult {
-    let house = read_house(chain, program)?;
+    let (house, ledger) = read_house_and_ledger(chain, program)?;
     let definition = asset
-        .definition(&house)
+        .definition(&house, ledger.as_ref())?
         .ok_or(LiquidationError("bad_request"))?;
     let found = token_state(chain, &house, account)?.map(|_| {
         Refusal(
@@ -236,8 +252,8 @@ pub fn move_tokens(
     asset: Asset,
     amount: u128,
 ) -> LiquidationResult {
-    let house = read_house(chain, program)?;
-    let definition = asset.definition(&house);
+    let (house, ledger) = read_house_and_ledger(chain, program)?;
+    let definition = asset.definition(&house, ledger.as_ref())?;
     // What an account holds of it; nothing if it couldn't receive any.
     let held = |id| -> LiquidationResult<Option<u128>> {
         let Some(definition) = definition else {

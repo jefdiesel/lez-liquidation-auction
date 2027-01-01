@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Lists, previews and sends liquidations, bids and claims through liquidation_module, and keeps
-the price going.
+"""Lists, previews and sends liquidations, bids and claims through liquidation_module, settles bad
+debt, starts and closes the surplus and debt auctions, and keeps the price going.
 
 It needs a running logoscore with lez_core (its wallet open) and liquidation_module loaded, and
 talks to it with logosctl. Amounts are whole numbers in the token's smallest unit.
@@ -30,15 +30,25 @@ RATIO_ONE = 1_000_000_000
 
 EXPLAIN = {
     "account_not_in_wallet": "The open wallet doesn't have that account.",
+    "auction_has_time": "The auction still has time. It can be closed once its price has stayed at the limit for a whole step.",
+    "auction_open": "There is one of these already, and only one at a time.",
     "auction_over": "The auction is over.",
     "auction_running": "The auction is still running. The owner can claim when it is over.",
-    "below_minimum": "It would buy less collateral than your minimum.",
+    "bad_debt_first": "There is bad debt, which comes before any sale of surplus.",
+    "bad_debt_too_small": "The bad debt that surplus can't settle is less than one lot.",
+    "below_minimum": "It would buy less than your minimum.",
     "change_holding_missing": "A private bid needs a public account for its change: --change-to.",
+    "collateral_auction_not_closable": "An auction of collateral ends by itself. Its owner can claim what is left.",
     "fee_payer_short": "The fee payer has less than the network holds for the fee.",
     "fee_rose": "The network's fee rose above the most you agreed to.",
     "holding_must_be_public": "The collateral and the change of a bid need public accounts.",
     "insufficient_balance": "The account has less than that.",
+    "no_bad_debt": "There is no bad debt.",
+    "no_protocol_token": "This deployment has no protocol token, so it has no surplus or debt auctions. Its bad debt can only be settled with surplus.",
+    "no_surplus": "There is no surplus to settle bad debt with.",
+    "no_system_auctions": "This deployment is from before the surplus and debt auctions: it has none, and can't get any.",
     "nothing_to_claim": "Nothing is left to claim.",
+    "nothing_to_claim_here": "Only an auction of collateral has something to claim. Others are closed.",
     "not_scanned_yet": "The blocks were not read yet. Run `list` first.",
     "other_chain": "The accounts are further back than when it was sent: this is another network.",
     "position_healthy": "This loan is not at risk.",
@@ -50,6 +60,7 @@ EXPLAIN = {
     "private_sync_failed": "The wallet couldn't read the newest blocks, and its private accounts may be out of date. Nothing was sent. Try again later.",
     "record_first": "The last record is too old to publish from. Record the price first.",
     "recorded_already": "The last record is too recent: another one now would change nothing.",
+    "surplus_too_small": "The surplus isn't enough for a lot above what the protocol keeps.",
     "too_few_records": "An average needs two records. Record the price first.",
     "wallet_busy": "The wallet is making a proof. Try again when it is done.",
     "wallet_unavailable": "The wallet isn't open, or has no accounts.",
@@ -189,6 +200,16 @@ def percent(value, one=10**27):
     return f"{int(value) * 10000 // one / 100:.2f} %"
 
 
+def rate(value):
+    """A price with 27 decimals, in units of one token for a unit of the other."""
+    whole, rest = divmod(int(value), 10**27)
+    return f"{whole}.{rest:027d}".rstrip("0").rstrip(".")
+
+
+def seconds_until(moment, now):
+    return max(0, int(moment) - int(now)) // 1000
+
+
 # ── Reading ─────────────────────────────────────────────────────────────────────
 
 
@@ -226,6 +247,50 @@ def list_all(module, options):
         say(f"  {auction['auctionId']}  {auction['status']}  collateral left"
             f" {auction['collateralLeft']}  debt left {auction['debtLeft']}"
             f"  discount {percent(auction['discount'])}")
+    show_system(view["system"], view["chainTime"])
+    return DONE
+
+
+def show_system(system, now):
+    """The ledger, and the latest auction of each kind."""
+    if not system["available"]:
+        say("Surplus and debt auctions: this deployment is from before them, and has none.")
+        return
+    say(f"Bad debt: {system['badDebt']}, and {system['debtOnAuction']} on auction. Surplus:"
+        f" {system['surplus']}, and {system['surplusOnAuction']} on auction.")
+    possible = [command for command, key in (("settle", "settleRefusals"),
+                                             ("start-auction surplus", "startSurplusRefusals"),
+                                             ("start-auction debt", "startDebtRefusals"))
+                if not system[key]]
+    if system["auctionsAvailable"]:
+        show_auction("Surplus", system["surplusAuction"], "stablecoins for sale", now)
+        show_auction("Debt", system["debtAuction"], "stablecoins to raise", now)
+    else:
+        say("Surplus and debt auctions: this deployment has no protocol token, and so has none.")
+    say(f"Anybody can now: {', '.join(possible) or 'nothing'}.")
+
+
+def show_auction(name, auction, left, now):
+    if auction is None:
+        say(f"{name} auction: none yet.")
+        return
+    say(f"{name} auction {auction['number']}: {auction['auctionId']}  {auction['status']}"
+        f"  {auction['left']} {left}")
+    if auction["status"] != "open":
+        return
+    moves = "and it stays there" if auction["nextPrice"] is None else (
+        f"then {rate(auction['nextPrice'])} in {seconds_until(auction['nextPriceAt'], now)} s")
+    say(f"  {rate(auction['price'])} protocol tokens for a stablecoin, {moves}")
+    if auction["closable"]:
+        say("  Nobody has to wait for it any more: anybody can `close` it.")
+
+
+def ledger(module, options):
+    view = module.read("system")
+    if options.json:
+        say(json.dumps(view))
+    else:
+        show_system(view["system"], view["chainTime"])
     return DONE
 
 
@@ -244,6 +309,9 @@ class Action:
                     "minimumCollateral": "minimum"},
             "claim": {"auctionId": "auction", "toId": "to"},
             "price": {"step": "step"},
+            "settle": {},
+            "start-auction": {"kind": "which"},
+            "close": {"auctionId": "auction"},
         }[kind]
         self.request = {key: str(getattr(options, name)) for key, name in given.items()
                         if getattr(options, name) is not None}
@@ -254,6 +322,9 @@ class Action:
             "bid": ("previewBid", "placeBid", ()),
             "claim": ("previewClaim", "claimCollateral", ("auctionId", "collateral")),
             "price": ("previewUpdatePrice", "updatePrice", ()),
+            "settle": ("previewSettle", "settle", ()),
+            "start-auction": ("previewStartAuction", "startAuction", ("auctionId",)),
+            "close": ("previewCloseAuction", "closeAuction", ("auctionId",)),
         }[kind]
 
     def signers(self, preview):
@@ -269,11 +340,42 @@ class Action:
             say(f"Seizes {preview['collateralSeized']} collateral for {preview['debtToCover']} debt.")
             say(f"You get {preview['reward']}. It opens auction {preview['auctionId']}.")
         elif self.kind == "bid":
-            say(f"Pays {preview['paid']} and buys {preview['collateral']} collateral at the price now.")
+            pays, buys, moves = {
+                "collateral": ("stablecoins", "collateral", "The price only falls."),
+                "surplus": ("protocol tokens", "stablecoins", "The price only falls."),
+                "debt": ("stablecoins", "new protocol tokens",
+                         "A stablecoin only gets more of them as time goes on."),
+            }[preview["kind"]]
+            say(f"Pays {preview['paid']} {pays} and buys {preview['collateral']} {buys} at the price"
+                " now.")
+            say("What you pay is burned."
+                + (" What you get is minted for it." if preview["kind"] == "debt" else ""))
             say(f"Comes back: {preview['change']}. The least you accept:"
                 f" {self.request.get('minimumCollateral') or preview['suggestedMinimum']}.")
-            say("The price only falls. If others bid first, you get what is left at no worse a rate,"
-                " or nothing happens.")
+            say(f"{moves} If others bid first, you get what is left at no worse a rate, or nothing"
+                " happens.")
+        elif self.kind == "settle":
+            say(f"Burns {preview['settled']} of the surplus against bad debt.")
+            say(f"Left: {preview['badDebtAfter']} bad debt, {preview['surplusAfter']} surplus."
+                " You get nothing for it.")
+        elif self.kind == "start-auction":
+            if preview["kind"] == "surplus":
+                say(f"Puts {preview['lot']} stablecoins of the surplus up for sale. The protocol tokens"
+                    " that are paid for them are burned.")
+            else:
+                if int(preview["settled"]):
+                    say(f"First burns {preview['settled']} of the surplus against bad debt.")
+                say(f"Mints protocol tokens for {preview['lot']} stablecoins, which are burned against"
+                    f" bad debt: {preview['protocolTokensAtMost']} at most.")
+            say(f"Starts at {rate(preview['price'])} protocol tokens for a stablecoin, in auction"
+                f" {preview['auctionId']}. You get nothing for it.")
+            for refusal in preview["laterRefusals"]:
+                say(f"It may be too late soon: {EXPLAIN.get(refusal['code'], refusal['message'])}")
+        elif self.kind == "close":
+            back = ("stablecoins go back to the surplus" if preview["kind"] == "surplus"
+                    else "of debt becomes bad debt again")
+            say(f"Ends auction {preview['auctionId']}. {preview['returned']} {back}."
+                " You get nothing for it.")
         elif self.kind == "price":
             age = int(preview["chainTime"]) - int(preview["publishedAt"])
             say(f"The price was published {age // 1000} s ago. It counts for"
@@ -575,33 +677,46 @@ def arguments():
     listing.add_argument("--at-risk", action="store_true", help="only loans that can be liquidated")
     listing.add_argument("--json", action="store_true")
 
+    books = commands.add_parser("ledger", help="bad debt, surplus, and the auctions of both")
+    books.add_argument("--json", action="store_true")
+
     def fields(into, kind, payer):
         if kind == "liquidate":
             into.add_argument("position")
             into.add_argument("--reward-to", required=True, help="a holding of the collateral token")
         elif kind == "bid":
             into.add_argument("auction")
-            into.add_argument("--pay", required=True, type=amount, help="stablecoins to offer")
+            into.add_argument("--pay", required=True, type=amount,
+                              help="stablecoins to offer, or protocol tokens in a surplus auction")
             into.add_argument("--from", dest="bidder", required=True, help="holding that pays")
-            into.add_argument("--collateral-to", required=True, help="public collateral holding")
-            into.add_argument("--change-to", help="public stablecoin holding; the bidder if left out")
-            into.add_argument("--minimum", type=amount, help="the least collateral for all of --pay")
+            into.add_argument("--to", "--collateral-to", dest="collateral_to", required=True,
+                              help="public holding for what is bought")
+            into.add_argument("--change-to", help="public holding for the change; the bidder if left out")
+            into.add_argument("--minimum", type=amount, help="the least to get for all of --pay")
         elif kind == "price":
             into.add_argument("step", choices=("record", "publish"),
                               help="add the live price to the records, or publish their average")
-        else:
+        elif kind == "start-auction":
+            into.add_argument("which", choices=("surplus", "debt"),
+                              help="sell surplus for protocol tokens, or mint those to cover bad debt")
+        elif kind == "close":
+            into.add_argument("auction", help="a surplus or debt auction that nobody buys from")
+        elif kind == "claim":
             into.add_argument("auction")
             into.add_argument("--to", required=True, help="holding that gets the collateral")
         into.add_argument("--payer", required=payer, help="the account that pays the network fee")
 
     preview = commands.add_parser("preview", help="what one of these would do, sending nothing")
     previews = preview.add_subparsers(dest="kind", required=True)
-    for kind in ("liquidate", "bid", "claim", "price"):
+    for kind in ("liquidate", "bid", "claim", "price", "settle", "start-auction", "close"):
         shown = previews.add_parser(kind)
         fields(shown, kind, False)
         shown.add_argument("--json", action="store_true")
         sender = commands.add_parser(kind, help={"liquidate": "open the auction of a risky loan",
-                                                 "bid": "buy collateral",
+                                                 "bid": "buy at an auction of any kind",
+                                                 "settle": "burn surplus against bad debt",
+                                                 "start-auction": "start a surplus or debt auction",
+                                                 "close": "end one that nobody buys from",
                                                  "claim": "send the owner what is left",
                                                  "price": "record the price, or publish it"}[kind])
         fields(sender, kind, True)
@@ -623,6 +738,8 @@ def main():
     try:
         if options.command == "list":
             return list_all(module, options)
+        if options.command == "ledger":
+            return ledger(module, options)
         if options.command == "status":
             return status_of(module, options)
         if options.command == "preview":

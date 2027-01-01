@@ -14,10 +14,10 @@ use token_core::{TokenHolding, TokenState};
 
 use crate::{
     chain::{readable_accounts, Chain, Rpc, UNREACHABLE},
-    deployment::read_house,
+    deployment::read_house_and_ledger,
     ids::parse_id,
     pins,
-    private::{PrivateAccount, WithPrivate},
+    private::{protocol_token, PrivateAccount, WithPrivate},
     LiquidationError, LiquidationResult,
 };
 
@@ -117,15 +117,17 @@ pub fn holdings(request: HoldingsRequest) -> LiquidationResult {
     )
 }
 
-/// Which of `ids` hold the deployment's collateral and its stablecoin, the largest first.
+/// Which of `ids` hold the deployment's collateral, its stablecoin and its protocol token, the
+/// largest first. `protocolTokens` is `null` where the deployment has no such token.
 /// `native` has what each account that could be read holds of the network's own token.
-/// `unreadAccounts` names those that couldn't be read; any other that is left out holds neither.
+/// `unreadAccounts` names those that couldn't be read; any other that is left out holds none.
 pub fn read_holdings(
     chain: &dyn Chain,
     program: AccountId,
     ids: &[AccountId],
 ) -> LiquidationResult {
-    let house = read_house(chain, program)?;
+    let (house, ledger) = read_house_and_ledger(chain, program)?;
+    let protocol = protocol_token(ledger.as_ref());
     let accounts = readable_accounts(chain, ids)?;
     let block = chain.last_block()?;
     let held: Vec<(AccountId, TokenHolding)> = ids
@@ -153,6 +155,7 @@ pub fn read_holdings(
     Ok(json!({
         "collateral": of(house.collateral_definition_id),
         "stablecoins": of(house.stablecoin_definition_id),
+        "protocolTokens": protocol.map(of),
         "native": ids
             .iter()
             .zip(&accounts)
@@ -168,6 +171,7 @@ pub fn read_holdings(
             .filter(|(_, holding)| {
                 holding.definition_id != house.collateral_definition_id
                     && holding.definition_id != house.stablecoin_definition_id
+                    && Some(holding.definition_id) != protocol
             })
             .map(|(id, _)| id.to_string())
             .collect::<Vec<_>>(),

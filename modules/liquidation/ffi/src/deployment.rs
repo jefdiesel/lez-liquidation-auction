@@ -6,7 +6,7 @@ use clock_core::{clock_actor, ClockAccountData};
 use lee_core::account::{Account, AccountId, Actor};
 use liquidation_core::{
     auction::{starting_price, QuoteDirection},
-    compute_house_pda, House, LiquidationState,
+    compute_house_pda, compute_ledger_pda, House, Ledger, LiquidationState,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -24,6 +24,7 @@ use twap_oracle_core::{OraclePrice, OracleState};
 use crate::{
     chain::{readable_accounts, Chain, Rpc, ACCOUNTS_PER_ROUND, UNREACHABLE},
     ids::{parse_id, with_ids},
+    overview::scaled,
     LiquidationError, LiquidationResult,
 };
 
@@ -146,18 +147,48 @@ impl Snapshot {
 
 /// The house never changes once it is initialized.
 pub(crate) fn read_house(chain: &dyn Chain, program: AccountId) -> LiquidationResult<House> {
-    let id = compute_house_pda(program);
-    let accounts = chain.accounts(&[id])?;
-    let state = accounts
-        .first()
+    let accounts = chain.accounts(&[compute_house_pda(program)])?;
+    decode_house(state_of(accounts.first(), program))
+}
+
+/// The house and the ledger beside it. A deployment from before the ledger has none, and never
+/// will: both are written by the same message, once.
+pub(crate) fn read_house_and_ledger(
+    chain: &dyn Chain,
+    program: AccountId,
+) -> LiquidationResult<(House, Option<Ledger>)> {
+    let accounts = chain.accounts(&[compute_house_pda(program), compute_ledger_pda(program)])?;
+    Ok((
+        decode_house(state_of(accounts.first(), program))?,
+        decode_ledger(state_of(accounts.get(1), program))?,
+    ))
+}
+
+fn state_of(account: Option<&Account>, program: AccountId) -> &[u8] {
+    account
         .map(|account| account.data.actor_state(program).as_ref())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn decode_house(state: &[u8]) -> LiquidationResult<House> {
     if state.is_empty() {
         return Err(LiquidationError("not_initialized"));
     }
     match borsh::from_slice(state) {
         Ok(LiquidationState::House(house)) => Ok(house),
         _ => Err(LiquidationError("invalid_house_data")),
+    }
+}
+
+/// One that can't be read is an error and not a missing one: a bid that ends short has to declare
+/// it.
+fn decode_ledger(state: &[u8]) -> LiquidationResult<Option<Ledger>> {
+    if state.is_empty() {
+        return Ok(None);
+    }
+    match borsh::from_slice(state) {
+        Ok(LiquidationState::Ledger(ledger)) => Ok(Some(ledger)),
+        _ => Err(LiquidationError("invalid_ledger_data")),
     }
 }
 
@@ -172,9 +203,15 @@ impl Refusal {
     }
 }
 
+pub(crate) fn refusals(list: &[Refusal]) -> Value {
+    list.iter().map(|refusal| refusal.json()).collect()
+}
+
 pub(crate) struct Deployment {
     pub program: AccountId,
     pub house: House,
+    /// `None` in a deployment from before the surplus and debt auctions.
+    pub ledger: Option<Ledger>,
     pub config: Option<LiquidationConfig>,
     pub engine: Engine,
     /// The chain's clock: the time of its last block.
@@ -188,8 +225,9 @@ pub(crate) struct Deployment {
 
 impl Deployment {
     /// The accounts [`Self::from_snapshot`] needs.
-    pub fn accounts(house: &House) -> [AccountId; 3] {
+    pub fn accounts(program: AccountId, house: &House) -> [AccountId; 4] {
         [
+            compute_ledger_pda(program),
             house.host_engine_id,
             house.price_feed_id,
             clock_actor().account_id,
@@ -212,9 +250,11 @@ impl Deployment {
             Ok(OracleState::Price(price)) => Some(price),
             _ => None,
         };
+        let ledger = Actor::new(compute_ledger_pda(program), program);
         Ok(Self {
             program,
             house,
+            ledger: decode_ledger(snapshot.state(ledger))?,
             config,
             engine,
             now: clock.timestamp,
@@ -247,6 +287,19 @@ impl Deployment {
             self.engine.fee.last_accrued_at,
             self.now,
         )
+    }
+
+    /// The fees a transaction that accrues at `accumulator` mints to the surplus holding:
+    /// `accrue_fees` of the engine.
+    pub fn fees_at(&self, accumulator: u128) -> u128 {
+        let fee = &self.engine.fee;
+        scaled(
+            fee.total_normalized_debt,
+            accumulator.saturating_sub(fee.accumulated_rate_at_last_accrual),
+            FIXED_POINT_ONE,
+        )
+        .try_into()
+        .unwrap_or(u128::MAX)
     }
 
     /// The highest accumulator a block until [`Self::later`] can find. The fee stops seven
@@ -417,7 +470,7 @@ pub fn deployment(request: DeploymentRequest) -> LiquidationResult {
     let chain = Rpc::new(&request.sequencer)?;
     let program = parse_id(&request.liquidation_program_id)?;
     let house = read_house(&chain, program)?;
-    let snapshot = Snapshot::read(&chain, &Deployment::accounts(&house))?;
+    let snapshot = Snapshot::read(&chain, &Deployment::accounts(program, &house))?;
     let deployment = Deployment::from_snapshot(program, house, &snapshot)?;
     Ok(json!({
         "block": snapshot.block,

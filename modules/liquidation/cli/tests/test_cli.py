@@ -21,13 +21,25 @@ def error(code, **fields):
 
 
 FEE = {"expected": "10", "held": "40", "maximum": "50", "enforced": True}
-BID = ok(accepted=True, refusals=[], paid="60", collateral="66", change="0",
+BID = ok(kind="collateral", accepted=True, refusals=[], paid="60", collateral="66", change="0",
          suggestedMinimum="65", fee=FEE)
 CLAIM = ok(accepted=True, refusals=[], collateral="7", ownerId="owner", auctionId="lot", fee=FEE)
 LIQUIDATION = ok(accepted=True, refusals=[], collateralSeized="100", reward="4", debtToCover="50",
                  auctionId="lot", fee=FEE)
 PRICE = ok(accepted=True, refusals=[], step="publish", chainTime="900000", publishedAt="300000",
            maximumPriceAgeMilliseconds="1200000", records="7", sourceUpdatedAt=None, fee=FEE)
+SETTLE = ok(accepted=True, refusals=[], settled="30", badDebtAfter="70", surplusAfter="0", fee=FEE)
+START = ok(accepted=True, refusals=[], kind="debt", lot="50", price=str(10**27 // 4), settled="30",
+           protocolTokensAtMost="200", auctionId="two", fee=FEE,
+           laterRefusals=[{"code": "bad_debt_too_small", "message": ""}])
+CLOSE = ok(accepted=True, refusals=[], kind="debt", returned="9", auctionId="two", fee=FEE)
+LEDGER = {"available": True, "auctionsAvailable": True, "badDebt": "100", "debtOnAuction": "50",
+          "surplus": "30", "surplusOnAuction": "0", "surplusAuction": None,
+          "debtAuction": {"number": "2", "auctionId": "two", "status": "open", "left": "40",
+                          "price": str(10**27 // 4), "nextPrice": str(3 * 10**26),
+                          "nextPriceAt": "907000", "closable": False},
+          "settleRefusals": [], "startSurplusRefusals": [{"code": "bad_debt_first"}],
+          "startDebtRefusals": [{"code": "auction_open"}]}
 APPLIED = ok(transactionStatus="applied", feePaid="9")
 PENDING = ok(transactionStatus="pending", feePaid=None)
 
@@ -82,10 +94,12 @@ class Cli(unittest.TestCase):
                    "discount": str(25 * 10**24)}
         self.answers({"sync": [ok(upToDate=False, **scan), ok(upToDate=True, **scan)],
                       "overview": [ok(coverage="debt_unlisted", unlistedDebt="3", loans=[loan, safe],
-                                      auctions=[auction], deployment={"blockers": []})]})
+                                      auctions=[auction], deployment={"blockers": []}, chainTime="1",
+                                      system={"available": False})]})
         shown = self.run_tool("list")
         self.assertIn("reading block 5 of 9", shown)
-        for text in ("debtor", "calm", "99.00 %", "CAN BE LIQUIDATED", "2.50 %", "debt_unlisted"):
+        for text in ("debtor", "calm", "99.00 %", "CAN BE LIQUIDATED", "2.50 %", "debt_unlisted",
+                     "from before them, and has none"):
             self.assertIn(text, shown)
         self.assertNotIn("calm", self.run_tool("list", "--at-risk"))
         self.assertEqual(len(self.calls("sync")), 3)
@@ -149,6 +163,78 @@ class Cli(unittest.TestCase):
         self.assertEqual(self.calls("updatePrice"), [])
         self.run_tool("price", "forget", "--payer", "payer", code=USAGE)
 
+    def test_the_ledger_and_its_auctions_are_shown(self):
+        self.answers({"system": [ok(system=LEDGER, chainTime="900000")]})
+        shown = self.run_tool("ledger")
+        for text in ("Bad debt: 100, and 50 on auction", "Surplus auction: none yet",
+                     "Debt auction 2: two  open  40 stablecoins to raise",
+                     "0.25 protocol tokens for a stablecoin, then 0.3 in 7 s",
+                     "Anybody can now: settle."):
+            self.assertIn(text, shown)
+        at_limit = {**LEDGER["debtAuction"], "nextPrice": None, "nextPriceAt": None, "closable": True}
+        self.answers({"system": [ok(system={**LEDGER, "debtAuction": at_limit}, chainTime="900000")]})
+        shown = self.run_tool("ledger")
+        self.assertIn("for a stablecoin, and it stays there", shown)
+        self.assertIn("anybody can `close` it", shown)
+        for system, text in (({"available": False}, "from before them"),
+                             ({**LEDGER, "auctionsAvailable": False}, "no protocol token")):
+            self.answers({"system": [ok(system=system, chainTime="900000")]})
+            shown = self.run_tool("ledger")
+            self.assertIn(text, shown)
+            self.assertNotIn("Debt auction", shown)
+        self.assertEqual(json.loads(self.run_tool("ledger", "--json"))["chainTime"], "900000")
+
+    def test_bad_debt_is_settled_and_auctions_start_and_close(self):
+        two = {"auctionId": "two"}
+        surplus = {**START, "kind": "surplus", "price": str(8 * 10**27), "laterRefusals": []}
+        for preview, method, answer, command, request, agreed, texts in (
+                ("previewSettle", "settle", SETTLE, ["settle"], {}, {},
+                 ("Burns 30 of the surplus", "Left: 70 bad debt, 0 surplus")),
+                ("previewStartAuction", "startAuction", START, ["start-auction", "debt"],
+                 {"kind": "debt"}, two,
+                 ("First burns 30", "for 50 stablecoins", "200 at most", "Starts at 0.25",
+                  "It may be too late soon")),
+                ("previewStartAuction", "startAuction", surplus, ["start-auction", "surplus"],
+                 {"kind": "surplus"}, two,
+                 ("Puts 50 stablecoins of the surplus up for sale", "are burned", "Starts at 8 ")),
+                ("previewCloseAuction", "closeAuction", CLOSE, ["close", "two"], two, two,
+                 ("9 of debt becomes bad debt again",)),
+                ("previewCloseAuction", "closeAuction", {**CLOSE, "kind": "surplus"}, ["close", "two"],
+                 two, two, ("9 stablecoins go back to the surplus",))):
+            self.answers({preview: [answer], "accountNonces": [nonces(payer="1")],
+                          method: [ok(transactionId="aa")], "transactionStatus": [APPLIED]})
+            shown = self.run_tool(*command, "--payer", "payer", "--yes")
+            for text in (*texts, "You get nothing for it", "Done: aa"):
+                self.assertIn(text, shown)
+            self.assertEqual(self.calls(method), [[method, {
+                **request, "feePayerId": "payer", "agreed": {**agreed, "maximumFee": "50"}}]])
+            # Nobody signs but the payer.
+            self.assertEqual(self.calls("accountNonces")[0][1], {"accountIds": ["payer"]})
+            self.answers({preview: [answer]})
+            self.run_tool("preview", *command)
+            self.assertEqual(self.calls(), [[preview, request]])
+        self.run_tool("start-auction", "collateral", "--payer", "payer", code=USAGE)
+
+    def test_why_there_is_no_such_auction(self):
+        for code, text in (("no_system_auctions", "from before the surplus and debt auctions"),
+                           ("no_protocol_token", "has no protocol token")):
+            self.answers({"previewStartAuction": [error(code)]})
+            shown = self.run_tool("start-auction", "debt", "--payer", "payer", "--yes", code=FAILED)
+            self.assertIn(text, shown)
+            self.assertEqual(self.calls("startAuction"), [])
+
+    def test_a_bid_says_what_is_paid_and_bought(self):
+        for kind, texts in (("surplus", ("Pays 60 protocol tokens and buys 66 stablecoins",
+                                         "What you pay is burned.")),
+                            ("debt", ("Pays 60 stablecoins and buys 66 new protocol tokens",
+                                      "minted", "only gets more of them"))):
+            self.answers({"previewBid": [{**BID, "kind": kind}]})
+            shown = self.run_tool("preview", "bid", "lot", "--pay", "60", "--from", "purse", "--to",
+                                  "chest")
+            for text in texts:
+                self.assertIn(text, shown)
+            self.assertEqual(self.calls()[0][1]["collateralToId"], "chest")
+
     def test_nothing_is_sent_without_a_yes(self):
         for answer in ("", "n\n", "\n"):
             self.answers({"previewBid": [BID]})
@@ -163,7 +249,7 @@ class Cli(unittest.TestCase):
         self.assertIn("The auction is over.", self.bid(code=FAILED))
         self.answers({"previewBid": [BID]})
         self.assertIn("fee_rose", self.bid("--maximum-fee", "39", code=FAILED))
-        self.answers({"previewBid": [ok(accepted=True, refusals=[], feeError="dry_run_failed",
+        self.answers({"previewBid": [ok(kind="collateral", accepted=True, refusals=[], feeError="dry_run_failed",
                                         paid="1", collateral="1", change="0", suggestedMinimum="1")]})
         self.assertIn("dry_run_failed", self.bid(code=FAILED))
         self.assertEqual(self.calls("placeBid"), [])
