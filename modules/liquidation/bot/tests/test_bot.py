@@ -269,6 +269,15 @@ class Bot(unittest.TestCase):
         # It doesn't hold up the liquidation.
         self.assertEqual(self.sends(), ["liquidate"])
 
+    def test_only_records_that_were_sent_count_as_tries(self):
+        view = overview(age=60)
+        for _ in range(4):
+            self.answers(view, previewUpdatePrice=price(recorded=600_001), updatePrice=error("wallet_submission_failed"))
+            self.assertIn("Not sent: record the price", self.send())
+            self.assertEqual(self.sends(), ["updatePrice"])
+        self.assertEqual(self.file("bot-ledger.json")["entries"], [])
+        self.assertIsNone(self.note())
+
     def test_a_dead_source_is_not_made_to_look_alive(self):
         for moved, text in ((None, "never moved"), (86_400_001, "hasn't moved for more than 86400 s")):
             self.answers(overview(age=99), previewUpdatePrice=price(99, recorded=10, moved=moved), updatePrice=SENT)
@@ -328,7 +337,7 @@ class Bot(unittest.TestCase):
         shown = self.send()
         self.assertIn("Not sent: liquidate first", shown)
         self.assertIn("Sent: liquidate second", shown)
-        self.assertEqual([entry["fee"] for entry in self.file("bot-ledger.json")["entries"]], ["50", "0", "50"])
+        self.assertEqual([entry["fee"] for entry in self.file("bot-ledger.json")["entries"]], ["50", "50"])
 
     def test_a_reward_must_be_worth_the_fee_and_the_margin(self):
         # 200 stablecoins, for a fee of 50 at most.

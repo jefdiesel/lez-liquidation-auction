@@ -65,10 +65,12 @@ A JSON file. Accounts are in base58. Amounts are whole numbers in the token's sm
 
 ## What it costs and what you can lose
 
-- **Fees**, of transactions that went through and of ones that didn't. A liquidation that somebody else wins first still costs its fee, and so does one whose borrower repays at the last moment. Choose a margin that pays for the races you lose: with one equal rival, that is about every second one. After a lost race the bot leaves that loan alone for a minute, then for two, four and so on, up to an hour. A record of the price can be for nothing too: two bots that record at the same time both pay, and one of the records does nothing.
+- **Fees**, of transactions that went through and of ones that didn't. A liquidation that somebody else wins first still costs its fee, and so does one whose borrower repays at the last moment. Choose a margin that pays for the races you lose: with one equal rival, that is about every second one. After a lost race the bot leaves that loan alone for a minute, then for two, four and so on, up to an hour. The price can be paid for twice too: two bots that record or publish at the same time both pay, for one result.
 - **Keeping the price going earns nothing.** It is the price of being able to liquidate. Each refresh takes at least two transactions, and the margin of a liquidation doesn't count them.
 - **Rewards are in collateral, and fees are in the network's own token.** The bot doesn't sell the one or buy the other, so the payer runs empty in time, also when the bot earns. It then says `fee_payer_short`. The bot takes the feed's price for the collateral, and an average is late when the price falls fast.
 - **Bids turn stablecoins into collateral.** If the collateral falls afterwards, or the feed was wrong, you lose the difference, up to the three limits for bids.
+
+What it took on a local sequencer on 2027-01-01, in the smallest unit of the network's token, with two bots that went for the same loan: publishing the price 2,988,248 and 2,988,512, one each; the liquidation that won 4,486,896; the one that lost 635,824. The public network can charge other amounts.
 
 The limits hold for the bot and its `--state` folder. They know nothing of what you send with other tools, and a new folder starts at zero. What is being sent counts at the most it can cost until its outcome is known, and stays there if that is never known. So the bot can stop early at a limit, not late. The fee limits hold on the chain as well: no transaction is signed for more.
 
@@ -79,7 +81,7 @@ The limits hold for the bot and its `--state` folder. They know nothing of what 
 - Go on when `reverts_before_stop` transactions in a row reverted and nothing explains it. It ends with exit code 1, and starts again only with `--clear-reverts`. A race it lost doesn't count: after a revert it previews the same thing again, and if that is refused now, or would open another auction, somebody was quicker.
 - Run twice with the same payer or bidder, or the same `--state`, on one computer and user. It can't see a bot on another computer: don't give two the same wallet.
 - Pay from a private account.
-- Refresh a price whose source stands still. The oracle dates an average by the moment it is published, not by how old the source is. Without this check a bot would keep a dead feed looking new, and loans would be liquidated on it. `maximum_source_age_seconds` is that check. A source that never moved since it was made counts as standing still, and that is how the testnet deployment's is.
+- Refresh a price whose source stands still. The oracle dates an average by the moment it is published, not by how old the source is. Without this check a bot would keep a dead feed looking new, and loans would be liquidated on it. `maximum_source_age_seconds` is that check. A source that never moved since it was made counts as standing still. That of the testnet deployment never had on 2027-01-01, so there the bot doesn't keep the price going unless you set this to 0.
 - Choose what to trust. It believes the module, the module believes the node, and the feed is the house's.
 
 It doesn't claim collateral for anybody. It doesn't send the stablecoin's `RefreshGlobals` either. After seven days without any use of the stablecoin, its fees and its redemption price stand still until somebody does something with it. The module has no method for that yet. Settling a shortfall and starting the auctions of surplus and debt aren't built yet. `DUTIES` in the program is the place for them.
