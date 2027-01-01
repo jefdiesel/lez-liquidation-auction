@@ -30,7 +30,7 @@ run_id="e2el$(date +%s)"
 # can be replaced, one that runs other code, and a liquidation program that is not initialized or
 # is set up for another stablecoin.
 before_configuring() {
-  local mutable other other_house reason
+  local mutable other other_house other_ledger reason
   echo "  deploying the liquidation program again, mutable..."
   mutable="$(spel_ deploy "$(program_binary liquidation)" --fee-payer "$FEE_PAYER" --no-save \
     2>"$log")" || { cat "$log" >&2; exit 1; }
@@ -45,6 +45,7 @@ before_configuring() {
 
   other="$(deploy liquidation "$(program_binary liquidation)")"
   other_house="$(field house "$(example liquidation_pdas "$other")")"
+  other_ledger="$(field ledger "$(example liquidation_pdas "$other")")"
   configure "REFUSED: configure a liquidation program that is not initialized" 1 \
     "$stablecoin" "$other"
   because "the house $other_house is not initialized"
@@ -52,13 +53,15 @@ before_configuring() {
   # Everything about the host is wrong, the two tokens only swapped. The program accepts it.
   tx "initialize that one for another stablecoin" 0 \
     --idl "$repo_root/artifacts/liquidation-idl.json" --program "$other" send --root "$other" \
-    --signer "$other" --no-auto-actors --actor "$other_house@$other" -- initialize \
+    --signer "$other" --no-auto-actors --actor "$other_house@$other" \
+    --actor "$other_ledger@$other" -- initialize \
     --host-engine-id "$surplus" --host-program-id "$token" --token-program-id "$stablecoin" \
     --collateral-definition-id "$definition" --stablecoin-definition-id "$usdc" \
     --price-feed-id "$feed" --price-feed-program-id "$twap_oracle" \
     --maximum-price-age-milliseconds "$MAXIMUM_PRICE_AGE_MS" \
     --initial-discount "$INITIAL_DISCOUNT" --discount-per-millisecond "$DISCOUNT_PER_MS" \
-    --maximum-discount "$MAXIMUM_DISCOUNT" --reward-ratio "$REWARD_RATIO"
+    --maximum-discount "$MAXIMUM_DISCOUNT" --reward-ratio "$REWARD_RATIO" \
+    "${NO_SYSTEM_AUCTIONS[@]}"
   configure "REFUSED: configure a liquidation program for another stablecoin" 1 \
     "$stablecoin" "$other"
   for reason in "host_engine_id is $surplus" "host_program_id is $token" \

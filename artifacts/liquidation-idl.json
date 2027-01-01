@@ -5,7 +5,7 @@
     {
       "name": "Initialize",
       "tag": 0,
-      "docs": "At the program account, signed by it, root only: create the house. Once.",
+      "docs": "At the program account, signed by it, root only: create the house and the ledger. Once.",
       "fields": [
         {
           "name": "host_engine_id",
@@ -54,13 +54,64 @@
         {
           "name": "reward_ratio",
           "type": "u128"
+        },
+        {
+          "name": "protocol_token_definition_id",
+          "type": {
+            "option": "account_id"
+          },
+          "docs": "`None`: no protocol token, so no surplus and no debt auction; the fields after it must\nthen be zero. See `AuctionTerms` and `PriceSchedule` for what they mean."
+        },
+        {
+          "name": "surplus_threshold",
+          "type": "u128"
+        },
+        {
+          "name": "surplus_lot",
+          "type": "u128"
+        },
+        {
+          "name": "surplus_initial_price",
+          "type": "u128"
+        },
+        {
+          "name": "surplus_step_ratio",
+          "type": "u128"
+        },
+        {
+          "name": "surplus_step_milliseconds",
+          "type": "u64"
+        },
+        {
+          "name": "surplus_price_floor",
+          "type": "u128"
+        },
+        {
+          "name": "debt_lot",
+          "type": "u128"
+        },
+        {
+          "name": "debt_initial_price",
+          "type": "u128"
+        },
+        {
+          "name": "debt_step_ratio",
+          "type": "u128"
+        },
+        {
+          "name": "debt_step_milliseconds",
+          "type": "u64"
+        },
+        {
+          "name": "debt_price_cap",
+          "type": "u128"
         }
       ]
     },
     {
       "name": "Liquidate",
       "tag": 1,
-      "docs": "At the house, from anyone, no signature: liquidate the host's `position` into the auction\n`compute_auction_pda(position, nonce)`, which must not exist yet, and pay the liquidator's\nreward to the collateral holding `reward_to`.",
+      "docs": "At the house, from anyone, no signature: liquidate the host's `position` into the auction\n`compute_auction_pda(position, nonce)`, which must not exist yet, and pay the liquidator's\nreward to the collateral holding `reward_to`. Touches the ledger too when nothing is left\nto sell after the reward.",
       "fields": [
         {
           "name": "position",
@@ -79,7 +130,7 @@
     {
       "name": "Bid",
       "tag": 2,
-      "docs": "At the bidder's stablecoin holding's account, authorized by it: pay up to `pay` for\ncollateral of `auction`. The part of `pay` the auction does not take goes to `change_to`,\nwhich may be the same holding.",
+      "docs": "At the account of the holding the bidder pays from, authorized by it: pay up to `pay` at\n`auction`, of any of the three kinds ([`Bid`] says what is paid and bought). The part of\n`pay` the auction does not take goes to `change_to`, which may be the same holding. The bid\nthat ends a surplus or a debt auction also reaches the ledger, and so does the one that\nends a collateral auction with a shortfall: a transaction has to declare it.",
       "fields": [
         {
           "name": "auction",
@@ -121,10 +172,88 @@
           "type": "account_id"
         }
       ]
+    },
+    {
+      "name": "Settle",
+      "tag": 4,
+      "docs": "At the ledger, from anyone, no signature: burn surplus against bad debt, as much as there\nis of both. Refused when there is none of one. This and the next two first have the host\nmint the fees that have accrued."
+    },
+    {
+      "name": "StartSurplusAuction",
+      "tag": 5,
+      "docs": "At the ledger, from anyone, no signature: sell one lot of surplus in the auction\n`compute_surplus_auction_pda(ledger.next_surplus_auction)`. Needs no bad debt, on auction\nor not, no other surplus auction, and a surplus of at least the threshold and the lot. The\nhost refuses it while it is frozen."
+    },
+    {
+      "name": "StartDebtAuction",
+      "tag": 6,
+      "docs": "At the ledger, from anyone, no signature: settle with all the surplus first, then raise one\nlot of what bad debt is left in the auction\n`compute_debt_auction_pda(ledger.next_debt_auction)`. Needs at least a lot of it, and no\nother debt auction."
+    },
+    {
+      "name": "Close",
+      "tag": 7,
+      "docs": "At a surplus or a debt auction, from anyone, no signature: end it once its price has been\nat the limit for a whole step. What is left goes back where it came from, and the ledger is\ntold."
     }
   ],
   "state_types": [
     "LiquidationState"
+  ],
+  "events": [
+    {
+      "name": "ShortfallReported",
+      "selector": "97911491b0853b98",
+      "type": {
+        "defined": "ShortfallReported"
+      }
+    },
+    {
+      "name": "BadDebtSettled",
+      "selector": "69ecfe51b94420f9",
+      "type": {
+        "defined": "BadDebtSettled"
+      }
+    },
+    {
+      "name": "SurplusAuctionOpened",
+      "selector": "33eab2be8b94e91e",
+      "type": {
+        "defined": "SurplusAuctionOpened"
+      }
+    },
+    {
+      "name": "SurplusSold",
+      "selector": "454c276cc9c1a167",
+      "type": {
+        "defined": "SurplusSold"
+      }
+    },
+    {
+      "name": "SurplusAuctionClosed",
+      "selector": "a05b51f2819371a1",
+      "type": {
+        "defined": "SurplusAuctionClosed"
+      }
+    },
+    {
+      "name": "DebtAuctionOpened",
+      "selector": "a1184e69a9fcdcfe",
+      "type": {
+        "defined": "DebtAuctionOpened"
+      }
+    },
+    {
+      "name": "DebtCovered",
+      "selector": "391c9c901d5140cb",
+      "type": {
+        "defined": "DebtCovered"
+      }
+    },
+    {
+      "name": "DebtAuctionClosed",
+      "selector": "da353e44b60a1cbe",
+      "type": {
+        "defined": "DebtAuctionClosed"
+      }
+    }
   ],
   "types": [
     {
@@ -209,6 +338,83 @@
       ]
     },
     {
+      "name": "AuctionStep",
+      "kind": "enum",
+      "variants": [
+        {
+          "name": "Open"
+        },
+        {
+          "name": "Bid",
+          "fields": [
+            {
+              "name": "0",
+              "type": {
+                "defined": "Bid"
+              }
+            }
+          ]
+        },
+        {
+          "name": "Close"
+        }
+      ]
+    },
+    {
+      "name": "AuctionTerms",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "protocol_token_definition_id",
+          "type": "account_id",
+          "docs": "The protocol token, of the same token program. `Message::Initialize` checks that the house\n(`compute_house_pda`) is its mint authority; this program never hands that on."
+        },
+        {
+          "name": "surplus_threshold",
+          "type": "u128",
+          "docs": "Stablecoin that stays in the surplus holding as a cushion."
+        },
+        {
+          "name": "surplus_lot",
+          "type": "u128",
+          "docs": "Stablecoin one surplus auction sells."
+        },
+        {
+          "name": "surplus_price",
+          "type": {
+            "defined": "PriceSchedule"
+          },
+          "docs": "Falls."
+        },
+        {
+          "name": "debt_lot",
+          "type": "u128",
+          "docs": "Stablecoin one debt auction raises."
+        },
+        {
+          "name": "debt_price",
+          "type": {
+            "defined": "PriceSchedule"
+          },
+          "docs": "Rises. Its limit is the most one stablecoin ever buys, however small the bid. So an auction\nmints at most `debt_lot × limit`, and only for a `debt_lot` that was paid and burned."
+        }
+      ]
+    },
+    {
+      "name": "BadDebtSettled",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "amount",
+          "type": "u128"
+        },
+        {
+          "name": "bad_debt",
+          "type": "u128"
+        }
+      ]
+    },
+    {
       "name": "Bid",
       "kind": "struct",
       "fields": [
@@ -231,6 +437,121 @@
           "name": "change_to",
           "type": "account_id",
           "docs": "The stablecoin holding that receives what is left of `pay`."
+        }
+      ]
+    },
+    {
+      "name": "DebtAuction",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "id",
+          "type": "u64"
+        },
+        {
+          "name": "token_program_id",
+          "type": "account_id"
+        },
+        {
+          "name": "protocol_token_definition_id",
+          "type": "account_id"
+        },
+        {
+          "name": "price",
+          "type": {
+            "defined": "PriceSchedule"
+          }
+        },
+        {
+          "name": "opened_at",
+          "type": "u64",
+          "docs": "The clock's time of the start, in Unix milliseconds."
+        },
+        {
+          "name": "debt_to_cover",
+          "type": "u128"
+        },
+        {
+          "name": "debt_covered",
+          "type": "u128",
+          "docs": "Stablecoin paid and burned."
+        },
+        {
+          "name": "minted",
+          "type": "u128",
+          "docs": "Protocol tokens minted to bidders."
+        },
+        {
+          "name": "debt_returned",
+          "type": "u128",
+          "docs": "Debt that went back to the ledger when it was closed."
+        },
+        {
+          "name": "pending",
+          "type": {
+            "option": {
+              "defined": "AuctionStep"
+            }
+          },
+          "docs": "What waits for the clock; `None` between transactions."
+        }
+      ]
+    },
+    {
+      "name": "DebtAuctionClosed",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "auction",
+          "type": "account_id"
+        },
+        {
+          "name": "debt_returned",
+          "type": "u128"
+        }
+      ]
+    },
+    {
+      "name": "DebtAuctionOpened",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "auction",
+          "type": "account_id"
+        },
+        {
+          "name": "id",
+          "type": "u64"
+        },
+        {
+          "name": "debt_to_cover",
+          "type": "u128"
+        },
+        {
+          "name": "opened_at",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "DebtCovered",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "auction",
+          "type": "account_id"
+        },
+        {
+          "name": "stablecoin_burned",
+          "type": "u128"
+        },
+        {
+          "name": "tokens_minted",
+          "type": "u128"
+        },
+        {
+          "name": "remaining",
+          "type": "u128"
         }
       ]
     },
@@ -309,6 +630,69 @@
       ]
     },
     {
+      "name": "Ledger",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "terms",
+          "type": {
+            "defined": "SystemTerms"
+          }
+        },
+        {
+          "name": "bad_debt",
+          "type": "u128",
+          "docs": "Stablecoin in circulation that nothing backs and no debt auction is raising."
+        },
+        {
+          "name": "debt_on_auction",
+          "type": "u128",
+          "docs": "What the open debt auction was started with, zero when none is open: one runs at a time. It\nincludes what its bids have burned, until the auction ends."
+        },
+        {
+          "name": "surplus_on_auction",
+          "type": "u128",
+          "docs": "The same for the surplus auction: the stablecoin it was started with."
+        },
+        {
+          "name": "next_surplus_auction",
+          "type": "u64",
+          "docs": "The id the next auction of each kind gets. They count up from 0, so every auction's\naddress can be computed; the one before is the latest."
+        },
+        {
+          "name": "next_debt_auction",
+          "type": "u64"
+        },
+        {
+          "name": "pending",
+          "type": {
+            "option": {
+              "defined": "LedgerStep"
+            }
+          },
+          "docs": "The step waiting for an answer of the token program; `None` between transactions."
+        }
+      ]
+    },
+    {
+      "name": "LedgerStep",
+      "kind": "enum",
+      "variants": [
+        {
+          "name": "CheckProtocolToken"
+        },
+        {
+          "name": "Settle"
+        },
+        {
+          "name": "StartSurplusAuction"
+        },
+        {
+          "name": "StartDebtAuction"
+        }
+      ]
+    },
+    {
       "name": "LiquidationState",
       "kind": "enum",
       "variants": [
@@ -341,6 +725,39 @@
               "name": "0",
               "type": {
                 "defined": "Auction"
+              }
+            }
+          ]
+        },
+        {
+          "name": "Ledger",
+          "fields": [
+            {
+              "name": "0",
+              "type": {
+                "defined": "Ledger"
+              }
+            }
+          ]
+        },
+        {
+          "name": "SurplusAuction",
+          "fields": [
+            {
+              "name": "0",
+              "type": {
+                "defined": "SurplusAuction"
+              }
+            }
+          ]
+        },
+        {
+          "name": "DebtAuction",
+          "fields": [
+            {
+              "name": "0",
+              "type": {
+                "defined": "DebtAuction"
               }
             }
           ]
@@ -382,6 +799,31 @@
       ]
     },
     {
+      "name": "PriceSchedule",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "initial_price",
+          "type": "u128",
+          "docs": "What every auction starts at. It should be far on the seller's side of any price the token\nmay reach in the program's life."
+        },
+        {
+          "name": "step_ratio",
+          "type": "u128",
+          "docs": "After every step the price is multiplied by this, scaled by [`ONE`]."
+        },
+        {
+          "name": "step_milliseconds",
+          "type": "u64"
+        },
+        {
+          "name": "limit",
+          "type": "u128",
+          "docs": "The price stops here: a floor when it falls, a cap when it rises. Never zero."
+        }
+      ]
+    },
+    {
       "name": "Seizure",
       "kind": "struct",
       "fields": [
@@ -399,6 +841,182 @@
           "name": "at",
           "type": "u64",
           "docs": "The clock's time of the liquidation, in Unix milliseconds."
+        }
+      ]
+    },
+    {
+      "name": "ShortfallReported",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "auction",
+          "type": "account_id"
+        },
+        {
+          "name": "shortfall",
+          "type": "u128"
+        },
+        {
+          "name": "bad_debt",
+          "type": "u128",
+          "docs": "The ledger's bad debt after it."
+        }
+      ]
+    },
+    {
+      "name": "SurplusAuction",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "id",
+          "type": "u64"
+        },
+        {
+          "name": "token_program_id",
+          "type": "account_id"
+        },
+        {
+          "name": "protocol_token_definition_id",
+          "type": "account_id"
+        },
+        {
+          "name": "surplus_holding_id",
+          "type": "account_id",
+          "docs": "Where an unsold rest goes back to."
+        },
+        {
+          "name": "price",
+          "type": {
+            "defined": "PriceSchedule"
+          }
+        },
+        {
+          "name": "opened_at",
+          "type": "u64",
+          "docs": "The clock's time of the start, in Unix milliseconds."
+        },
+        {
+          "name": "lot",
+          "type": "u128",
+          "docs": "Stablecoin it started with."
+        },
+        {
+          "name": "sold",
+          "type": "u128"
+        },
+        {
+          "name": "raised",
+          "type": "u128",
+          "docs": "Protocol tokens paid and burned."
+        },
+        {
+          "name": "returned",
+          "type": "u128",
+          "docs": "Stablecoin that went back to the surplus when it was closed."
+        },
+        {
+          "name": "pending",
+          "type": {
+            "option": {
+              "defined": "AuctionStep"
+            }
+          },
+          "docs": "What waits for the clock; `None` between transactions."
+        }
+      ]
+    },
+    {
+      "name": "SurplusAuctionClosed",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "auction",
+          "type": "account_id"
+        },
+        {
+          "name": "stablecoin_returned",
+          "type": "u128"
+        }
+      ]
+    },
+    {
+      "name": "SurplusAuctionOpened",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "auction",
+          "type": "account_id"
+        },
+        {
+          "name": "id",
+          "type": "u64"
+        },
+        {
+          "name": "lot",
+          "type": "u128"
+        },
+        {
+          "name": "opened_at",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "SurplusSold",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "auction",
+          "type": "account_id"
+        },
+        {
+          "name": "stablecoin_sold",
+          "type": "u128"
+        },
+        {
+          "name": "tokens_burned",
+          "type": "u128"
+        },
+        {
+          "name": "remaining",
+          "type": "u128"
+        }
+      ]
+    },
+    {
+      "name": "SystemTerms",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "host_engine_id",
+          "type": "account_id",
+          "docs": "The host's engine, asked to mint the fees that have accrued before the surplus is read."
+        },
+        {
+          "name": "host_program_id",
+          "type": "account_id"
+        },
+        {
+          "name": "token_program_id",
+          "type": "account_id"
+        },
+        {
+          "name": "stablecoin_definition_id",
+          "type": "account_id"
+        },
+        {
+          "name": "surplus_holding_id",
+          "type": "account_id",
+          "docs": "The host's holding that its fees are minted to."
+        },
+        {
+          "name": "auctions",
+          "type": {
+            "option": {
+              "defined": "AuctionTerms"
+            }
+          },
+          "docs": "`None`: no protocol token, so no surplus and no debt auction. Bad debt then waits for fees."
         }
       ]
     }

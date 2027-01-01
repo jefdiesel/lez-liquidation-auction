@@ -250,9 +250,14 @@ pub(crate) fn assert_opened(input: &ReceiveInput) -> Response {
 fn opening_state(input: &ReceiveInput) -> Opening {
     match LiquidationState::decode(&input.pre_state) {
         Some(LiquidationState::Opening(opening)) => opening,
-        Some(LiquidationState::House(_) | LiquidationState::Auction(_)) | None => {
-            revert!(INVALID_INPUT, "this auction is not waiting for a seizure")
-        }
+        Some(
+            LiquidationState::House(_)
+            | LiquidationState::Auction(_)
+            | LiquidationState::Ledger(_)
+            | LiquidationState::SurplusAuction(_)
+            | LiquidationState::DebtAuction(_),
+        )
+        | None => revert!(INVALID_INPUT, "this auction is not waiting for a seizure"),
     }
 }
 

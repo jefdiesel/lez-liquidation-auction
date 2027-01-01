@@ -1,6 +1,6 @@
 # Plan: surplus auctions, debt auctions and the bot
 
-This is a plan. None of it is built. It says what each part does, what the stablecoin program has to offer for it, and in which order to build them. RFP-014 asks for the two auctions in items 03 to 05 and for the bot in item 12.
+This is the plan as it was written first. The two auctions are now being built, and [DECISIONS.md](../../programs/liquidation/DECISIONS.md), sections 10 to 13, says where they differ from it: the starting price, the cap on minting, the reply, the freeze and the balance formula. Where the two disagree, DECISIONS.md holds. It says what each part does, what the stablecoin program has to offer for it, and in which order to build them. RFP-014 asks for the two auctions in items 03 to 05 and for the bot in item 12.
 
 ## What is there now
 

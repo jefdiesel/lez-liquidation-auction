@@ -184,6 +184,27 @@ impl StablecoinEvent for LiquidationConfigured {
     const NAME: &'static str = "LiquidationConfigured";
 }
 
+/// Emitted by the engine when the liquidation actor burns surplus against bad debt.
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct BadDebtCancelled {
+    pub amount: u128,
+}
+
+impl StablecoinEvent for BadDebtCancelled {
+    const NAME: &'static str = "BadDebtCancelled";
+}
+
+/// Emitted by the engine when the liquidation actor takes surplus out.
+#[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct SurplusReleased {
+    pub to: AccountId,
+    pub amount: u128,
+}
+
+impl StablecoinEvent for SurplusReleased {
+    const NAME: &'static str = "SurplusReleased";
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +241,8 @@ mod tests {
             FrozenChanged::NAME,
             PositionLiquidated::NAME,
             LiquidationConfigured::NAME,
+            BadDebtCancelled::NAME,
+            SurplusReleased::NAME,
         ];
         let selectors: std::collections::HashSet<_> = names.iter().map(|n| selector(n)).collect();
         assert_eq!(selectors.len(), names.len());

@@ -87,7 +87,12 @@ fn judge(kind: Kind, state: &[u8]) -> Fate {
                     auction.remaining_debt().max(auction.remaining_collateral()),
                 )),
             },
-            Ok(LiquidationState::House(_)) => Fate::Other,
+            Ok(
+                LiquidationState::House(_)
+                | LiquidationState::Ledger(_)
+                | LiquidationState::SurplusAuction(_)
+                | LiquidationState::DebtAuction(_),
+            ) => Fate::Other,
             _ => Fate::Empty,
         },
     }

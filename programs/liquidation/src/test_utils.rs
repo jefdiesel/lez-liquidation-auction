@@ -8,7 +8,8 @@ pub(crate) use lee_core::{
 };
 use liquidation_core::{
     auction::{DiscountSchedule, ONE},
-    compute_auction_pda, compute_house_pda, compute_proceeds_pda,
+    compute_auction_pda, compute_house_pda, compute_ledger_pda, compute_proceeds_pda, AuctionTerms,
+    Ledger, PriceSchedule, SystemTerms,
 };
 pub(crate) use liquidation_core::{
     Auction, Bid, House, Internal, LiquidationState, Message, Opening,
@@ -28,6 +29,7 @@ pub(crate) const COLLATERAL_DEFINITION: AccountId = AccountId::new([4; 32]);
 pub(crate) const STABLECOIN_DEFINITION: AccountId = AccountId::new([5; 32]);
 pub(crate) const FEED: AccountId = AccountId::new([6; 32]);
 pub(crate) const HOST_ENGINE: AccountId = AccountId::new([7; 32]);
+pub(crate) const PROTOCOL_TOKEN: AccountId = AccountId::new([8; 32]);
 pub(crate) const NONCE: u64 = 9;
 
 /// The liquidation program's actor on `account_id`.
@@ -41,6 +43,10 @@ pub(crate) fn token(account_id: AccountId) -> Actor {
 
 pub(crate) fn house_actor() -> Actor {
     own(compute_house_pda(LIQUIDATION))
+}
+
+pub(crate) fn ledger_actor() -> Actor {
+    own(compute_ledger_pda(LIQUIDATION))
 }
 
 pub(crate) fn auction_id() -> AccountId {
@@ -80,6 +86,52 @@ pub(crate) fn house() -> House {
             maximum_discount: ONE / 10,
         },
         reward_ratio: ONE / 20,
+    }
+}
+
+/// Lots of 100 and 50 stablecoin. A surplus auction starts at 8 protocol tokens for each and halves
+/// every second down to 1; a debt auction starts at 1 and doubles every second up to 8.
+pub(crate) fn auction_terms() -> AuctionTerms {
+    AuctionTerms {
+        protocol_token_definition_id: PROTOCOL_TOKEN,
+        surplus_threshold: 1_000,
+        surplus_lot: 100,
+        surplus_price: PriceSchedule {
+            initial_price: 8 * ONE,
+            step_ratio: ONE / 2,
+            step_milliseconds: 1_000,
+            limit: ONE,
+        },
+        debt_lot: 50,
+        debt_price: PriceSchedule {
+            initial_price: ONE,
+            step_ratio: 2 * ONE,
+            step_milliseconds: 1_000,
+            limit: 8 * ONE,
+        },
+    }
+}
+
+pub(crate) fn system_terms() -> SystemTerms {
+    SystemTerms {
+        host_engine_id: HOST_ENGINE,
+        host_program_id: HOST,
+        token_program_id: TOKEN,
+        stablecoin_definition_id: STABLECOIN_DEFINITION,
+        surplus_holding_id: stablecoin_core::compute_surplus_holding_pda(HOST),
+        auctions: Some(auction_terms()),
+    }
+}
+
+pub(crate) fn ledger() -> Ledger {
+    Ledger {
+        terms: system_terms(),
+        bad_debt: 0,
+        debt_on_auction: 0,
+        surplus_on_auction: 0,
+        next_surplus_auction: 0,
+        next_debt_auction: 0,
+        pending: None,
     }
 }
 

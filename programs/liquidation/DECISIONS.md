@@ -188,3 +188,77 @@ Fees the sequencer charged in the `RISC0_DEV_MODE=0` run of the official files, 
 
 - `spel` refuses a healthy position in simulation, for free. A liquidation signed while the position is unhealthy and sent after the owner repaid reverts on chain: nothing moves, but the keeper pays the fee.
 - The suites set the liquidation ratio just under the borrowing ratio and the highest stability fee, so a loan turns unhealthy in about three minutes. These are test values.
+
+## 10. System auctions: one price that moves, not rising bids
+
+*Sections 10 to 13 decide the surplus auction, the debt auction and the ledger. Their messages and states exist; the code behind them is being written, and nothing here counts as tested until this line is gone.*
+
+**Context.** RFP-014 items 03 and 04 ask for both auctions "as in RAI / GEB". There, bidders outbid each other: in the surplus auction they offer more and more protocol tokens for a fixed lot of stablecoin, and in the debt auction they accept fewer and fewer protocol tokens for a fixed amount of stablecoin. The highest bid waits a while, and the winner comes back to settle.
+
+**Options.** (a) Rising bids, as in RAI and GEB. (b) One price that moves until somebody buys, as in the collateral auction here and in newer liquidation systems.
+
+**Choice: (b).** In the surplus auction the protocol tokens asked for one stablecoin fall. In the debt auction the protocol tokens offered for one stablecoin rise. What is sold, what is paid and what is burned or minted are the same as in RAI and GEB; only the way the price is found differs.
+
+- A bid from a private account takes minutes to prove (436 s in section 9). In (a) anybody with a public account can outbid it in that time. In (b) the price only gets better for the bidder while the proof is made.
+- In (a) whoever is outbid gets a refund. A refund to a private account does not arrive by itself, so it needs a second proof. A refund pushed to an account that cannot take it would block every later bid.
+- In (b) a bid is one transaction. No money waits, and nobody has to come back.
+- Partial bids work as they already do in the collateral auction.
+
+**Trade-off.**
+- It differs from the letter of the RFP. A reviewer who wants rising bids has to say so before this is deployed.
+- The first buyer who finds the price good gets it. With few bidders watching, the lot goes later and cheaper than competing bids might have made it.
+- Rising bids stay possible later as another auction program: the ledger starts an auction and hears how it ended, and does not know how it sells.
+
+**Where the price starts.** Every auction of a kind starts at the same configured price, far on the protocol's side, and moves by a fixed share each step. The plan started at the last sale's average. That lets one small purchase, or one sale nobody watched, move every auction after it. A start that is a thousand times off costs 142 steps at 5 % a step, and no money.
+
+**Where it ends.** The surplus price stops at a floor and the debt price at a cap. Once it has been there for a whole step, anybody can close the auction: surplus that is left goes back to the surplus holding, and debt that is left is bad debt again. Until somebody closes it, it still takes bids at that price.
+
+**The limits are set once.** If the protocol token's price leaves the range between start and limit, auctions stop selling (too cheap for a debt auction's cap, too dear for a surplus auction's start) until there is a new deployment. The range should be wide.
+
+## 11. What limits minting
+
+One stablecoin never buys more protocol tokens than the cap, whatever the size of the bid, and tokens are minted only for stablecoin that is burned in the same transaction. So an auction mints at most `debt_lot × cap`, and only if the whole lot was paid. There is no separate limit per auction that a tiny bid could use up.
+
+One debt auction runs at a time and each starts from the beginning. So the cap is reached at most once per schedule, which is also the limit over time: at most `debt_lot × cap` in the time the price takes to rise there.
+
+There is no minimum bid. A tiny bid gets a tiny amount, rounded down, and its sender pays the fee.
+
+The program checks at initialization that the house is the mint authority of the protocol token. It never passes that on, so no key can mint.
+
+## 12. Bad debt and surplus
+
+- The ledger keeps bad debt and the debt on auction apart. `Settle` only touches the first, so it cannot take away what an open auction is raising.
+- `Settle` and both starts first have the stablecoin mint the fees that have accrued, then ask the surplus holding for its balance.
+- Starting a debt auction settles first, in the same transaction. Fees that accrue in between, or a unit a stranger sends to the surplus holding, cannot block it: they are burned against the debt. A stranger can push the debt below one lot only by paying for it.
+- No surplus auction starts while there is bad debt, on auction or not, or while another surplus auction is open.
+- **While the stablecoin is frozen**, no surplus is released and so no surplus auction starts. Bad debt can still be cancelled, debt auctions can start, and bids on open auctions go on: they only take stablecoin out of circulation.
+- The stablecoin accepts both messages only from its configured liquidation actor, the house. The house passes them on only for its own ledger.
+
+**What the books say.** At every moment between transactions:
+
+- supply ≤ debt owed + debt left in collateral auctions + bad debt + debt left in the open debt auction. "Debt owed" is at the rate of the last accrual, because later fees are not minted yet. Without anyone burning their own tokens the difference is rounding only: every rounding goes against the borrower, so it can only grow.
+- supply = what people hold + the surplus holding + unsold stablecoin in the open surplus auction + whatever strangers sent to an auction's holding.
+
+The plan had "circulation = debt owed + debt in auctions + bad debt + surplus". That counts the fees twice: they are already in the debt owed.
+
+## 13. An outside review of the plan
+
+| Finding | Decision |
+|---|---|
+| One unit could buy a debt auction's whole mint cap, again and again | Accepted. The cap is now on the price, and one auction runs at a time. No separate limit over time and no minimum bid (section 11). |
+| `bad_debt` and the debt on auction overlapped, and `Settle` could break an open auction | Accepted: kept apart. |
+| `CancelBadDebt` needs accrual, the balance and a reply | The need is accepted, the place is not: the ledger has the fees minted and reads the balance itself. The stablecoin's messages stay as small as they can be. |
+| The stablecoin hears the house, not the ledger | Accepted: the ledger's requests go through the house. |
+| Put the ledger into the house | Refused. Each liquidation would then decode it, and the house's layout would change for the app that reads it today. |
+| `ReleaseSurplus` to the surplus holding itself | Accepted: refused. |
+| `ReleaseSurplus` while frozen | Accepted: refused. |
+| One unit of surplus blocks a debt auction | Accepted: the start settles first. |
+| Starting price moved by past sales; cooldown, clamps and a minimum share sold | The problem is accepted, and solved by a fixed start. Nothing is left for the clamps to guard. |
+| Several auctions of a kind at once | Accepted: one of each kind. |
+| An optional feed for the protocol token | Refused for this version: one more thing to trust, and the auctions work without it. |
+| No surplus auction while the collateral's feed is stale | Refused. The threshold is the cushion for losses nobody has recorded yet. A stale feed would otherwise also stop the sale of fees that bidders need (section 8). |
+| A few unsold units hide a collateral auction's shortfall | Known since section 8, and it matters more now, because surplus can be sold meanwhile. Not changed: buying the last units costs their price and a fee, and anybody can do it. |
+| A liquidation that leaves nothing to sell never reports its shortfall | Accepted: it reports too. |
+| Check the settings in the program | Accepted, with the mint authority. |
+| A surplus below threshold and lot can still leave too little in circulation | Accepted as a limit: keep threshold plus lot small against the supply. |
+| The balance formula is wrong | Accepted (section 12). |

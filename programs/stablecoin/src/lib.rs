@@ -37,6 +37,7 @@ mod open_position;
 mod oracle;
 mod refresh_globals;
 mod repay_debt;
+mod surplus;
 #[cfg(test)]
 mod test_utils;
 mod update_redemption_rate;
@@ -307,6 +308,8 @@ fn handle_public(input: &ReceiveInput) -> Response {
             position,
             collateral_to,
         } => liquidate::liquidate(input, position, collateral_to),
+        Message::CancelBadDebt { amount } => surplus::cancel_bad_debt(input, amount),
+        Message::ReleaseSurplus { to, amount } => surplus::release(input, to, amount),
     }
 }
 

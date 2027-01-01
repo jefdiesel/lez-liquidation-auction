@@ -119,14 +119,7 @@ pub(crate) fn liquidate(
     collateral_to: AccountId,
 ) -> Response {
     let engine = engine_state(input);
-    require!(
-        INVALID_INPUT,
-        input.from.is_some()
-            && input.from
-                == StablecoinState::liquidation_config(&input.pre_state)
-                    .map(|config| config.actor()),
-        "only the liquidation actor may send this"
-    );
+    assert_from_liquidation_actor(input);
     require!(
         INVALID_INPUT,
         !engine.parameters.is_frozen,
@@ -136,6 +129,20 @@ pub(crate) fn liquidate(
         stablecoin_actor(input, position),
         &Internal::LiquidationQuery { collateral_to },
     )
+}
+
+/// # Failures
+/// - `"only the liquidation actor may send this"` when the sender is anyone else, or none is
+///   configured.
+pub(crate) fn assert_from_liquidation_actor(input: &ReceiveInput) {
+    require!(
+        INVALID_INPUT,
+        input.from.is_some()
+            && input.from
+                == StablecoinState::liquidation_config(&input.pre_state)
+                    .map(|config| config.actor()),
+        "only the liquidation actor may send this"
+    );
 }
 
 /// At the owner's actor, from the engine: report the position. It is not changed in this run.

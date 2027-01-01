@@ -7,6 +7,10 @@
 //!   from;
 //! - an auction, on a PDA of the position and a nonce the caller picks. The account is also the
 //!   collateral holding of its lot, under the token program, so each lot is held apart;
+//! - the ledger, on one PDA: the bad debt the auctions leave, and the terms of the two system
+//!   auctions ([`ledger`]);
+//! - a surplus auction ([`surplus_auction`]) and a debt auction ([`debt_auction`]), each on a PDA
+//!   of its number;
 //! - a seat, on a bidder's or an owner's own account: it holds nothing and only passes a signed
 //!   message on.
 //!
@@ -26,10 +30,23 @@ use risc0_zkvm::sha::{Impl, Sha256 as _};
 use serde::{Deserialize, Serialize};
 
 pub mod auction;
+pub mod debt_auction;
+pub mod event;
+pub mod ledger;
+pub mod price;
+pub mod surplus_auction;
+
+pub use debt_auction::DebtAuction;
+pub use ledger::{AuctionTerms, Ledger, LedgerStep, SystemTerms};
+pub use price::PriceSchedule;
+pub use surplus_auction::SurplusAuction;
 
 const HOUSE_PDA_DOMAIN: &[u8] = b"LIQUIDATION__HOUSE______________";
 const PROCEEDS_PDA_DOMAIN: &[u8] = b"LIQUIDATION__PROCEEDS___________";
 const AUCTION_PDA_DOMAIN: &[u8] = b"LIQUIDATION__AUCTION____________";
+const LEDGER_PDA_DOMAIN: &[u8] = b"LIQUIDATION__LEDGER_____________";
+const SURPLUS_AUCTION_PDA_DOMAIN: &[u8] = b"LIQUIDATION__SURPLUS_AUCTION____";
+const DEBT_AUCTION_PDA_DOMAIN: &[u8] = b"LIQUIDATION__DEBT_AUCTION_______";
 
 /// The liquidation program's state on one account. Empty bytes mean "nothing here yet".
 #[cfg_attr(feature = "idl", spel_attrs::state)]
@@ -39,6 +56,9 @@ pub enum LiquidationState {
     /// An auction whose liquidation is still running; never left behind by a transaction.
     Opening(Opening),
     Auction(Auction),
+    Ledger(Ledger),
+    SurplusAuction(SurplusAuction),
+    DebtAuction(DebtAuction),
 }
 
 impl LiquidationState {
@@ -185,7 +205,24 @@ impl Auction {
     }
 }
 
-/// A bid, its payment already in the proceeds holding.
+/// What a surplus or a debt auction does once it knows the time.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, BorshSerialize, BorshDeserialize,
+)]
+pub enum AuctionStep {
+    Open,
+    Bid(Bid),
+    Close,
+}
+
+/// A bid, its payment already in the proceeds holding. The names are the collateral auction's; the
+/// system auctions take the same bid:
+///
+/// | Auction | `pay` is | `minimum_collateral` and `collateral_to` are of |
+/// | --- | --- | --- |
+/// | collateral | stablecoin | the collateral |
+/// | surplus | protocol tokens | the stablecoin |
+/// | debt | stablecoin | the protocol token |
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, BorshSerialize, BorshDeserialize,
 )]
@@ -203,8 +240,12 @@ pub struct Bid {
 /// Messages anyone may send.
 #[cfg_attr(feature = "idl", spel_attrs::message)]
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "decoded once per transaction; `Initialize` is flat so that `spel` can send it"
+)]
 pub enum Message {
-    /// At the program account, signed by it, root only: create the house. Once.
+    /// At the program account, signed by it, root only: create the house and the ledger. Once.
     Initialize {
         host_engine_id: AccountId,
         host_program_id: AccountId,
@@ -218,18 +259,35 @@ pub enum Message {
         discount_per_millisecond: u128,
         maximum_discount: u128,
         reward_ratio: u128,
+        /// `None`: no protocol token, so no surplus and no debt auction; the fields after it must
+        /// then be zero. See `AuctionTerms` and `PriceSchedule` for what they mean.
+        protocol_token_definition_id: Option<AccountId>,
+        surplus_threshold: u128,
+        surplus_lot: u128,
+        surplus_initial_price: u128,
+        surplus_step_ratio: u128,
+        surplus_step_milliseconds: u64,
+        surplus_price_floor: u128,
+        debt_lot: u128,
+        debt_initial_price: u128,
+        debt_step_ratio: u128,
+        debt_step_milliseconds: u64,
+        debt_price_cap: u128,
     },
     /// At the house, from anyone, no signature: liquidate the host's `position` into the auction
     /// `compute_auction_pda(position, nonce)`, which must not exist yet, and pay the liquidator's
-    /// reward to the collateral holding `reward_to`.
+    /// reward to the collateral holding `reward_to`. Touches the ledger too when nothing is left
+    /// to sell after the reward.
     Liquidate {
         position: AccountId,
         nonce: u64,
         reward_to: AccountId,
     },
-    /// At the bidder's stablecoin holding's account, authorized by it: pay up to `pay` for
-    /// collateral of `auction`. The part of `pay` the auction does not take goes to `change_to`,
-    /// which may be the same holding.
+    /// At the account of the holding the bidder pays from, authorized by it: pay up to `pay` at
+    /// `auction`, of any of the three kinds ([`Bid`] says what is paid and bought). The part of
+    /// `pay` the auction does not take goes to `change_to`, which may be the same holding. The bid
+    /// that ends a surplus or a debt auction also reaches the ledger, and so does the one that
+    /// ends a collateral auction with a shortfall: a transaction has to declare it.
     Bid {
         auction: AccountId,
         token_program_id: AccountId,
@@ -241,6 +299,24 @@ pub enum Message {
     /// At the position's account, authorized by it: send the collateral left in `auction`, whose
     /// debt is covered, to the collateral holding `to`.
     Claim { auction: AccountId, to: AccountId },
+    /// At the ledger, from anyone, no signature: burn surplus against bad debt, as much as there
+    /// is of both. Refused when there is none of one. This and the next two first have the host
+    /// mint the fees that have accrued.
+    Settle,
+    /// At the ledger, from anyone, no signature: sell one lot of surplus in the auction
+    /// `compute_surplus_auction_pda(ledger.next_surplus_auction)`. Needs no bad debt, on auction
+    /// or not, no other surplus auction, and a surplus of at least the threshold and the lot. The
+    /// host refuses it while it is frozen.
+    StartSurplusAuction,
+    /// At the ledger, from anyone, no signature: settle with all the surplus first, then raise one
+    /// lot of what bad debt is left in the auction
+    /// `compute_debt_auction_pda(ledger.next_debt_auction)`. Needs at least a lot of it, and no
+    /// other debt auction.
+    StartDebtAuction,
+    /// At a surplus or a debt auction, from anyone, no signature: end it once its price has been
+    /// at the limit for a whole step. What is left goes back where it came from, and the ledger is
+    /// told.
+    Close,
 }
 
 /// Messages only this program's actors send each other.
@@ -264,6 +340,27 @@ pub enum Internal {
     },
     /// An owner's seat to auction.
     Claim { to: AccountId },
+    /// Program account to ledger.
+    InitializeLedger(SystemTerms),
+    /// A collateral auction to the ledger, once, when it ends without covering its debt. The
+    /// ledger knows the auction by `compute_auction_pda(position, nonce)`.
+    ReportShortfall {
+        position: AccountId,
+        nonce: u64,
+        shortfall: u128,
+    },
+    /// Ledger to house, the only actor the host listens to: pass it on to the host's engine.
+    CancelBadDebt { amount: u128 },
+    /// The same.
+    ReleaseSurplus { to: AccountId, amount: u128 },
+    /// Ledger to a new auction, with `opened_at` still zero.
+    OpenSurplusAuction(SurplusAuction),
+    /// The same.
+    OpenDebtAuction(DebtAuction),
+    /// A surplus auction to the ledger, once, when it ends.
+    SurplusAuctionEnded { id: u64 },
+    /// A debt auction to the ledger, once, when it ends: `debt_returned` is bad debt again.
+    DebtAuctionEnded { id: u64, debt_returned: u128 },
 }
 
 #[must_use]
@@ -305,6 +402,38 @@ pub fn compute_auction_pda_seed(position: AccountId, nonce: u64) -> PdaSeed {
 #[must_use]
 pub fn compute_auction_pda(program_id: AccountId, position: AccountId, nonce: u64) -> AccountId {
     AccountId::for_public_pda(&program_id, &compute_auction_pda_seed(position, nonce))
+}
+
+#[must_use]
+pub fn compute_ledger_pda_seed() -> PdaSeed {
+    hash_seed(&[LEDGER_PDA_DOMAIN])
+}
+
+#[must_use]
+pub fn compute_ledger_pda(program_id: AccountId) -> AccountId {
+    AccountId::for_public_pda(&program_id, &compute_ledger_pda_seed())
+}
+
+/// Hash input: domain (32 bytes) || id (8 bytes, little-endian).
+#[must_use]
+pub fn compute_surplus_auction_pda_seed(id: u64) -> PdaSeed {
+    hash_seed(&[SURPLUS_AUCTION_PDA_DOMAIN, &id.to_le_bytes()])
+}
+
+#[must_use]
+pub fn compute_surplus_auction_pda(program_id: AccountId, id: u64) -> AccountId {
+    AccountId::for_public_pda(&program_id, &compute_surplus_auction_pda_seed(id))
+}
+
+/// Hash input: domain (32 bytes) || id (8 bytes, little-endian).
+#[must_use]
+pub fn compute_debt_auction_pda_seed(id: u64) -> PdaSeed {
+    hash_seed(&[DEBT_AUCTION_PDA_DOMAIN, &id.to_le_bytes()])
+}
+
+#[must_use]
+pub fn compute_debt_auction_pda(program_id: AccountId, id: u64) -> AccountId {
+    AccountId::for_public_pda(&program_id, &compute_debt_auction_pda_seed(id))
 }
 
 fn hash_seed(parts: &[&[u8]]) -> PdaSeed {

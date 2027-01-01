@@ -226,6 +226,20 @@ pub enum Message {
         position: AccountId,
         collateral_to: AccountId,
     },
+
+    // At the engine, from the configured liquidation actor. Both act on the surplus holding,
+    // which fails for more than it has. Nothing replies: a sender that needs the balance asks the
+    // holding (`token_core::Message::ReadState`), after `AccrueStabilityFee` if fees are due.
+    //
+    // Burn `amount` of surplus against debt that no position owes any more. Also while frozen.
+    CancelBadDebt {
+        amount: u128,
+    },
+    // Send `amount` of surplus to the stablecoin holding `to`. Not while frozen.
+    ReleaseSurplus {
+        to: AccountId,
+        amount: u128,
+    },
 }
 
 /// The engine's reply to `Message::Liquidate`, once the collateral has moved.

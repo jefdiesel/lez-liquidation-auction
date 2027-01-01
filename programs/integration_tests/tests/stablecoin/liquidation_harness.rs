@@ -10,8 +10,8 @@ use lee_core::{
     program::TransactionEvent,
 };
 use liquidation_core::{
-    auction::ONE, compute_auction_pda, compute_house_pda, compute_proceeds_pda, Auction,
-    LiquidationState, Message as LiquidationMessage,
+    auction::ONE, compute_auction_pda, compute_house_pda, compute_ledger_pda, compute_proceeds_pda,
+    Auction, LiquidationState, Message as LiquidationMessage,
 };
 use liquidation_methods::LIQUIDATION_ELF;
 use stablecoin_core::{Message, FIXED_POINT_ONE};
@@ -47,6 +47,10 @@ pub fn liquidation_id() -> AccountId {
 
 pub fn house(program: AccountId) -> Actor {
     Actor::new(compute_house_pda(program), program)
+}
+
+pub fn ledger(program: AccountId) -> Actor {
+    Actor::new(compute_ledger_pda(program), program)
 }
 
 /// The keeper's collateral holding, where rewards go. Its key signs nothing.
@@ -103,7 +107,7 @@ pub fn initialize_liquidation(
     submit(
         &mut world.state,
         root,
-        &[root, house(id)],
+        &[root, house(id), ledger(id)],
         &[program],
         message,
     )
@@ -128,6 +132,18 @@ pub fn initialize_message(
         discount_per_millisecond: DISCOUNT_PER_MILLISECOND,
         maximum_discount: MAXIMUM_DISCOUNT,
         reward_ratio: REWARD_RATIO,
+        protocol_token_definition_id: None,
+        surplus_threshold: 0,
+        surplus_lot: 0,
+        surplus_initial_price: 0,
+        surplus_step_ratio: 0,
+        surplus_step_milliseconds: 0,
+        surplus_price_floor: 0,
+        debt_lot: 0,
+        debt_initial_price: 0,
+        debt_step_ratio: 0,
+        debt_step_milliseconds: 0,
+        debt_price_cap: 0,
     }
 }
 

@@ -23,6 +23,11 @@ INITIAL_DISCOUNT=20000000000000000000000000
 DISCOUNT_PER_MS=200000000000000000000
 MAXIMUM_DISCOUNT=100000000000000000000000000
 REWARD_RATIO=50000000000000000000000000
+# No protocol token: no surplus and no debt auction.
+NO_SYSTEM_AUCTIONS=(--protocol-token-definition-id none --surplus-threshold 0 --surplus-lot 0
+  --surplus-initial-price 0 --surplus-step-ratio 0
+  --surplus-step-milliseconds 0 --surplus-price-floor 0 --debt-lot 0 --debt-initial-price 0
+  --debt-step-ratio 0 --debt-step-milliseconds 0 --debt-price-cap 0)
 WINDOW_MS=16384000
 
 DEBT_CEILING=1000000000000
@@ -112,7 +117,7 @@ liquidation_setup() {
   observations="$(field price_observations "$pdas")"
   feed="$(field oracle_price_account "$pdas")"
   pdas="$(example liquidation_pdas "$liquidation" "$dan_id" 0)"
-  house="$(field house "$pdas")" auction="$(field auction "$pdas")"
+  house="$(field house "$pdas")" ledger="$(field ledger "$pdas")" auction="$(field auction "$pdas")"
   proceeds="$(field proceeds "$pdas")"
   echo "  accounts $run_id-*"
   echo "  auction $auction"
@@ -146,13 +151,15 @@ liquidation_setup() {
     --initial-redemption-price "$FIXED_POINT_ONE" --stablecoin-name "Liquidation test" \
     --minimum-debt-amount 10 --debt-ceiling "$DEBT_CEILING"
   tx "initialize the liquidation program" 0 --program liquidation send --root "$liquidation" \
-    --signer "$liquidation" --no-auto-actors --actor "$house@liquidation" -- initialize \
+    --signer "$liquidation" --no-auto-actors --actor "$house@liquidation" \
+    --actor "$ledger@liquidation" -- initialize \
     --host-engine-id "$engine" --host-program-id "$stablecoin" --token-program-id "$token" \
     --collateral-definition-id "$usdc" --stablecoin-definition-id "$definition" \
     --price-feed-id "$feed" --price-feed-program-id "$twap_oracle" \
     --maximum-price-age-milliseconds "$MAXIMUM_PRICE_AGE_MS" \
     --initial-discount "$INITIAL_DISCOUNT" --discount-per-millisecond "$DISCOUNT_PER_MS" \
-    --maximum-discount "$MAXIMUM_DISCOUNT" --reward-ratio "$REWARD_RATIO"
+    --maximum-discount "$MAXIMUM_DISCOUNT" --reward-ratio "$REWARD_RATIO" \
+    "${NO_SYSTEM_AUCTIONS[@]}"
   # A suite can define this to test what the configuration refuses.
   if declare -F before_configuring >/dev/null; then before_configuring; fi
   configure "configure the liquidation, before the first loan" 0 "$stablecoin" "$liquidation" \

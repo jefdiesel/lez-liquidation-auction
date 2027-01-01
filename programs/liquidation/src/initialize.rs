@@ -4,10 +4,14 @@ use lee_core::{
     account::AccountId,
     program::{ReceiveInput, Response, SyncMessage},
 };
-use liquidation_core::{auction::ONE, compute_house_pda_seed, House, Internal, LiquidationState};
+use liquidation_core::{
+    auction::ONE, compute_house_pda_seed, compute_ledger_pda_seed, AuctionTerms, House, Internal,
+    LiquidationState, PriceSchedule, SystemTerms,
+};
 use program_revert::{require, INVALID_INPUT};
+use stablecoin_core::compute_surplus_holding_pda;
 
-use crate::{house_actor, own_actor, program_id};
+use crate::{house_actor, ledger_actor, own_actor, program_id};
 
 /// At the program account, signed by it as a root message.
 ///
@@ -19,7 +23,16 @@ use crate::{house_actor, own_actor, program_id};
 /// - `"the discount must grow and stay below 100 %"`.
 /// - `"the reward must be below 100 %"`.
 /// - `"a price must be allowed some age"`: the clock may be a block ahead of any feed.
-pub(crate) fn initialize(input: &ReceiveInput, house: House) -> Response {
+/// - The refusals of [`assert_usable`].
+/// - `"auction terms need a protocol token"`: a forgotten token must not silently switch both
+///   auctions off for good.
+/// - The ledger's, when the house isn't the protocol token's mint authority.
+pub(crate) fn initialize(
+    input: &ReceiveInput,
+    house: House,
+    protocol_token: Option<AccountId>,
+    auctions: AuctionTerms,
+) -> Response {
     let program = program_id(input);
     require!(
         INVALID_INPUT,
@@ -54,10 +67,88 @@ pub(crate) fn initialize(input: &ReceiveInput, house: House) -> Response {
         house.maximum_price_age_milliseconds > 0,
         "a price must be allowed some age"
     );
-    Response::keep_state().send(
-        SyncMessage::new(house_actor(input), &Internal::InitializeHouse(house))
-            .with_pda_seeds([compute_house_pda_seed()]),
-    )
+    if protocol_token.is_some() {
+        assert_usable(&house, &auctions);
+    } else {
+        require!(
+            INVALID_INPUT,
+            auctions == NO_AUCTIONS,
+            "auction terms need a protocol token"
+        );
+    }
+    let ledger = SystemTerms {
+        host_engine_id: house.host_engine_id,
+        host_program_id: house.host_program_id,
+        token_program_id: house.token_program_id,
+        stablecoin_definition_id: house.stablecoin_definition_id,
+        surplus_holding_id: compute_surplus_holding_pda(house.host_program_id),
+        auctions: protocol_token.map(|_| auctions),
+    };
+    Response::keep_state()
+        .send(
+            SyncMessage::new(house_actor(input), &Internal::InitializeHouse(house))
+                .with_pda_seeds([compute_house_pda_seed()]),
+        )
+        .send(
+            SyncMessage::new(ledger_actor(input), &Internal::InitializeLedger(ledger))
+                .with_pda_seeds([compute_ledger_pda_seed()]),
+        )
+}
+
+const NO_SCHEDULE: PriceSchedule = PriceSchedule {
+    initial_price: 0,
+    step_ratio: 0,
+    step_milliseconds: 0,
+    limit: 0,
+};
+
+const NO_AUCTIONS: AuctionTerms = AuctionTerms {
+    protocol_token_definition_id: AccountId::new([0; 32]),
+    surplus_threshold: 0,
+    surplus_lot: 0,
+    surplus_price: NO_SCHEDULE,
+    debt_lot: 0,
+    debt_price: NO_SCHEDULE,
+};
+
+/// # Failures
+/// - `"the protocol token must be a third token"`.
+/// - `"a lot must hold something"`.
+/// - `"the surplus must leave room for the threshold and a lot"`: their sum would not fit.
+/// - `"the surplus price must fall to a floor above zero"`.
+/// - `"the debt auction's offer must rise to a cap"`.
+fn assert_usable(house: &House, terms: &AuctionTerms) {
+    let token = terms.protocol_token_definition_id;
+    require!(
+        INVALID_INPUT,
+        token != house.collateral_definition_id
+            && token != house.stablecoin_definition_id
+            && token != AccountId::new([0; 32]),
+        "the protocol token must be a third token"
+    );
+    require!(
+        INVALID_INPUT,
+        terms.surplus_lot > 0 && terms.debt_lot > 0,
+        "a lot must hold something"
+    );
+    require!(
+        INVALID_INPUT,
+        terms
+            .surplus_threshold
+            .checked_add(terms.surplus_lot)
+            .is_some(),
+        "the surplus must leave room for the threshold and a lot"
+    );
+    require!(
+        INVALID_INPUT,
+        terms.surplus_price.is_falling(),
+        "the surplus price must fall to a floor above zero"
+    );
+    require!(
+        INVALID_INPUT,
+        terms.debt_price.is_rising(),
+        "the debt auction's offer must rise to a cap"
+    );
 }
 
 /// At the house, from the program account.
@@ -84,7 +175,8 @@ pub(crate) fn initialize_house(input: &ReceiveInput, house: House) -> Response {
 mod tests {
     use crate::test_utils::*;
 
-    fn message(house: House) -> Message {
+    fn message(house: House, auctions: Option<AuctionTerms>) -> Message {
+        let terms = auctions.unwrap_or(super::NO_AUCTIONS);
         Message::Initialize {
             host_engine_id: house.host_engine_id,
             host_program_id: house.host_program_id,
@@ -98,28 +190,178 @@ mod tests {
             discount_per_millisecond: house.discount.discount_per_millisecond,
             maximum_discount: house.discount.maximum_discount,
             reward_ratio: house.reward_ratio,
+            protocol_token_definition_id: auctions.map(|terms| terms.protocol_token_definition_id),
+            surplus_threshold: terms.surplus_threshold,
+            surplus_lot: terms.surplus_lot,
+            surplus_initial_price: terms.surplus_price.initial_price,
+            surplus_step_ratio: terms.surplus_price.step_ratio,
+            surplus_step_milliseconds: terms.surplus_price.step_milliseconds,
+            surplus_price_floor: terms.surplus_price.limit,
+            debt_lot: terms.debt_lot,
+            debt_initial_price: terms.debt_price.initial_price,
+            debt_step_ratio: terms.debt_price.step_ratio,
+            debt_step_milliseconds: terms.debt_price.step_milliseconds,
+            debt_price_cap: terms.debt_price.limit,
         }
     }
 
     fn initialize(house: House) -> Response {
-        run(own(LIQUIDATION), None, true, None, &message(house))
+        initialize_with(house, Some(auction_terms()))
+    }
+
+    fn initialize_with(house: House, auctions: Option<AuctionTerms>) -> Response {
+        run(
+            own(LIQUIDATION),
+            None,
+            true,
+            None,
+            &message(house, auctions),
+        )
     }
 
     #[test]
-    fn the_program_account_creates_the_house() {
+    fn the_program_account_creates_the_house_and_the_ledger() {
+        for auctions in [Some(auction_terms()), None] {
+            assert_eq!(
+                initialize_with(house(), auctions),
+                Response::keep_state()
+                    .send(
+                        SyncMessage::new(house_actor(), &Internal::InitializeHouse(house()))
+                            .with_pda_seeds([compute_house_pda_seed()]),
+                    )
+                    .send(
+                        SyncMessage::new(
+                            ledger_actor(),
+                            &Internal::InitializeLedger(SystemTerms {
+                                auctions,
+                                ..system_terms()
+                            })
+                        )
+                        .with_pda_seeds([compute_ledger_pda_seed()]),
+                    )
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "auction terms need a protocol token")]
+    fn auction_terms_without_a_token_panic() {
+        let mut message = message(house(), Some(auction_terms()));
+        if let Message::Initialize {
+            protocol_token_definition_id,
+            ..
+        } = &mut message
+        {
+            *protocol_token_definition_id = None;
+        }
+        let _ = run(own(LIQUIDATION), None, true, None, &message);
+    }
+
+    #[test]
+    #[should_panic(expected = "the protocol token must be a third token")]
+    fn the_stablecoin_as_protocol_token_panics() {
+        let _ = initialize_with(
+            house(),
+            Some(AuctionTerms {
+                protocol_token_definition_id: STABLECOIN_DEFINITION,
+                ..auction_terms()
+            }),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "a lot must hold something")]
+    fn an_empty_lot_panics() {
+        let _ = initialize_with(
+            house(),
+            Some(AuctionTerms {
+                debt_lot: 0,
+                ..auction_terms()
+            }),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the surplus must leave room for the threshold and a lot")]
+    fn a_threshold_no_surplus_can_reach_panics() {
+        let _ = initialize_with(
+            house(),
+            Some(AuctionTerms {
+                surplus_threshold: u128::MAX,
+                ..auction_terms()
+            }),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the surplus price must fall to a floor above zero")]
+    fn a_surplus_price_that_rises_panics() {
+        let terms = auction_terms();
+        let _ = initialize_with(
+            house(),
+            Some(AuctionTerms {
+                surplus_price: terms.debt_price,
+                ..terms
+            }),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the debt auction's offer must rise to a cap")]
+    fn a_debt_offer_that_falls_panics() {
+        let terms = auction_terms();
+        let _ = initialize_with(
+            house(),
+            Some(AuctionTerms {
+                debt_price: terms.surplus_price,
+                ..terms
+            }),
+        );
+    }
+
+    #[test]
+    fn the_ledger_starts_empty() {
+        let response = run(
+            ledger_actor(),
+            Some(own(LIQUIDATION)),
+            true,
+            None,
+            &Internal::InitializeLedger(system_terms()),
+        );
         assert_eq!(
-            initialize(house()),
-            Response::keep_state().send(
-                SyncMessage::new(house_actor(), &Internal::InitializeHouse(house()))
-                    .with_pda_seeds([compute_house_pda_seed()]),
-            )
+            response,
+            Response::set_state(LiquidationState::Ledger(ledger()).encode())
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the ledger is already initialized")]
+    fn a_second_ledger_panics() {
+        let _ = run(
+            ledger_actor(),
+            Some(own(LIQUIDATION)),
+            true,
+            Some(&LiquidationState::Ledger(ledger())),
+            &Internal::InitializeLedger(system_terms()),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "only the program account may send this")]
+    fn a_ledger_from_a_seat_panics() {
+        let _ = run(
+            ledger_actor(),
+            Some(own(BIDDER)),
+            true,
+            None,
+            &Internal::InitializeLedger(system_terms()),
         );
     }
 
     #[test]
     #[should_panic(expected = "only the program's own account may initialize it")]
     fn an_unsigned_initialize_panics() {
-        let _ = run(own(LIQUIDATION), None, false, None, &message(house()));
+        let _ = run(own(LIQUIDATION), None, false, None, &message(house(), None));
     }
 
     #[test]
@@ -181,5 +423,7 @@ mod tests {
         );
     }
 
-    use liquidation_core::{auction::ONE, compute_house_pda_seed};
+    use liquidation_core::{
+        auction::ONE, compute_house_pda_seed, compute_ledger_pda_seed, AuctionTerms, SystemTerms,
+    };
 }

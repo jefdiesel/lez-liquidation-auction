@@ -29,15 +29,18 @@ use lee_core::{
 };
 pub use liquidation_core as core;
 use liquidation_core::{
-    auction::DiscountSchedule, compute_house_pda, Auction, House, Internal, LiquidationState,
-    Message, Opening,
+    auction::DiscountSchedule, compute_house_pda, compute_ledger_pda, Auction, AuctionTerms, House,
+    Internal, Ledger, LedgerStep, LiquidationState, Message, Opening, PriceSchedule,
 };
 use program_revert::{revert, UnwrapOrRevert as _, INVALID_INPUT};
 
 mod bid;
 mod claim;
+mod debt_auction;
 mod initialize;
+mod ledger;
 mod liquidate;
+mod surplus_auction;
 #[cfg(test)]
 mod test_utils;
 
@@ -61,6 +64,23 @@ pub fn handle_message(input: &ReceiveInput) -> Response {
         {
             return bid::on_clock(input, auction.clone());
         }
+        Some(LiquidationState::SurplusAuction(auction))
+            if input.from == Some(clock_core::clock_actor()) =>
+        {
+            return surplus_auction::on_clock(input, auction.clone());
+        }
+        Some(LiquidationState::DebtAuction(auction))
+            if input.from == Some(clock_core::clock_actor()) =>
+        {
+            return debt_auction::on_clock(input, auction.clone());
+        }
+        Some(LiquidationState::Ledger(ledger))
+            if input
+                .from
+                .is_some_and(|from| from.program_account_id == ledger.terms.token_program_id) =>
+        {
+            return ledger::on_token_reply(input, ledger.clone());
+        }
         _ => {}
     }
     let message: Message = borsh::from_slice(&input.message)
@@ -79,6 +99,18 @@ pub fn handle_message(input: &ReceiveInput) -> Response {
             discount_per_millisecond,
             maximum_discount,
             reward_ratio,
+            protocol_token_definition_id,
+            surplus_threshold,
+            surplus_lot,
+            surplus_initial_price,
+            surplus_step_ratio,
+            surplus_step_milliseconds,
+            surplus_price_floor,
+            debt_lot,
+            debt_initial_price,
+            debt_step_ratio,
+            debt_step_milliseconds,
+            debt_price_cap,
         } => initialize::initialize(
             input,
             House {
@@ -96,6 +128,25 @@ pub fn handle_message(input: &ReceiveInput) -> Response {
                     maximum_discount,
                 },
                 reward_ratio,
+            },
+            protocol_token_definition_id,
+            AuctionTerms {
+                protocol_token_definition_id: protocol_token_definition_id.unwrap_or_default(),
+                surplus_threshold,
+                surplus_lot,
+                surplus_price: PriceSchedule {
+                    initial_price: surplus_initial_price,
+                    step_ratio: surplus_step_ratio,
+                    step_milliseconds: surplus_step_milliseconds,
+                    limit: surplus_price_floor,
+                },
+                debt_lot,
+                debt_price: PriceSchedule {
+                    initial_price: debt_initial_price,
+                    step_ratio: debt_step_ratio,
+                    step_milliseconds: debt_step_milliseconds,
+                    limit: debt_price_cap,
+                },
             },
         ),
         Message::Liquidate {
@@ -127,6 +178,26 @@ pub fn handle_message(input: &ReceiveInput) -> Response {
             },
         ),
         Message::Claim { auction, to } => claim::claim(input, auction, to),
+        Message::Settle => ledger::begin(input, ledger_state(input), LedgerStep::Settle),
+        Message::StartSurplusAuction => {
+            ledger::begin(input, ledger_state(input), LedgerStep::StartSurplusAuction)
+        }
+        Message::StartDebtAuction => {
+            ledger::begin(input, ledger_state(input), LedgerStep::StartDebtAuction)
+        }
+        Message::Close => match state {
+            Some(LiquidationState::SurplusAuction(auction)) => {
+                surplus_auction::close(input, auction)
+            }
+            Some(LiquidationState::DebtAuction(auction)) => debt_auction::close(input, auction),
+            Some(
+                LiquidationState::House(_)
+                | LiquidationState::Opening(_)
+                | LiquidationState::Auction(_)
+                | LiquidationState::Ledger(_),
+            )
+            | None => revert!(INVALID_INPUT, "this account has no surplus or debt auction"),
+        },
     }
 }
 
@@ -142,8 +213,32 @@ fn handle_internal(input: &ReceiveInput) -> Response {
         Internal::Bid {
             token_program_id,
             bid,
-        } => bid::bid(input, token_program_id, bid),
+        } => match LiquidationState::decode(&input.pre_state) {
+            Some(LiquidationState::SurplusAuction(auction)) => {
+                surplus_auction::bid(input, auction, token_program_id, bid)
+            }
+            Some(LiquidationState::DebtAuction(auction)) => {
+                debt_auction::bid(input, auction, token_program_id, bid)
+            }
+            Some(
+                LiquidationState::House(_)
+                | LiquidationState::Opening(_)
+                | LiquidationState::Auction(_)
+                | LiquidationState::Ledger(_),
+            )
+            | None => bid::bid(input, token_program_id, bid),
+        },
         Internal::Claim { to } => claim::claimed(input, to),
+        Internal::InitializeLedger(terms) => ledger::initialize_ledger(input, terms),
+        Internal::OpenSurplusAuction(auction) => surplus_auction::open(input, auction),
+        Internal::OpenDebtAuction(auction) => debt_auction::open(input, auction),
+        Internal::ReportShortfall { .. }
+        | Internal::CancelBadDebt { .. }
+        | Internal::ReleaseSurplus { .. }
+        | Internal::SurplusAuctionEnded { .. }
+        | Internal::DebtAuctionEnded { .. } => {
+            revert!(INVALID_INPUT, "the ledger is not built yet")
+        }
     }
 }
 
@@ -161,16 +256,41 @@ fn house_actor(input: &ReceiveInput) -> Actor {
     own_actor(input, compute_house_pda(program_id(input)))
 }
 
-/// The receiver's open or ended auction.
+fn ledger_actor(input: &ReceiveInput) -> Actor {
+    own_actor(input, compute_ledger_pda(program_id(input)))
+}
+
+/// # Failures
+/// - `"this actor is not the ledger"`.
+fn ledger_state(input: &ReceiveInput) -> Ledger {
+    match LiquidationState::decode(&input.pre_state) {
+        Some(LiquidationState::Ledger(ledger)) => ledger,
+        Some(
+            LiquidationState::House(_)
+            | LiquidationState::Opening(_)
+            | LiquidationState::Auction(_)
+            | LiquidationState::SurplusAuction(_)
+            | LiquidationState::DebtAuction(_),
+        )
+        | None => revert!(INVALID_INPUT, "this actor is not the ledger"),
+    }
+}
+
+/// The receiver's open or ended collateral auction.
 ///
 /// # Failures
 /// - `"this account has no auction"` for any other state, one still opening included.
 fn auction_state(input: &ReceiveInput) -> Auction {
     match LiquidationState::decode(&input.pre_state) {
         Some(LiquidationState::Auction(auction)) => auction,
-        Some(LiquidationState::House(_) | LiquidationState::Opening(_)) | None => {
-            revert!(INVALID_INPUT, "this account has no auction")
-        }
+        Some(
+            LiquidationState::House(_)
+            | LiquidationState::Opening(_)
+            | LiquidationState::Ledger(_)
+            | LiquidationState::SurplusAuction(_)
+            | LiquidationState::DebtAuction(_),
+        )
+        | None => revert!(INVALID_INPUT, "this account has no auction"),
     }
 }
 

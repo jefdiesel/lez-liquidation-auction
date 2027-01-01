@@ -303,6 +303,30 @@
           "type": "account_id"
         }
       ]
+    },
+    {
+      "name": "CancelBadDebt",
+      "tag": 23,
+      "fields": [
+        {
+          "name": "amount",
+          "type": "u128"
+        }
+      ]
+    },
+    {
+      "name": "ReleaseSurplus",
+      "tag": 24,
+      "fields": [
+        {
+          "name": "to",
+          "type": "account_id"
+        },
+        {
+          "name": "amount",
+          "type": "u128"
+        }
+      ]
     }
   ],
   "state_types": [
@@ -399,9 +423,33 @@
       "type": {
         "defined": "LiquidationConfigured"
       }
+    },
+    {
+      "name": "BadDebtCancelled",
+      "selector": "0d67d2b55951e255",
+      "type": {
+        "defined": "BadDebtCancelled"
+      }
+    },
+    {
+      "name": "SurplusReleased",
+      "selector": "1ccc811e25699107",
+      "type": {
+        "defined": "SurplusReleased"
+      }
     }
   ],
   "types": [
+    {
+      "name": "BadDebtCancelled",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "amount",
+          "type": "u128"
+        }
+      ]
+    },
     {
       "name": "CollateralDeposited",
       "kind": "struct",
@@ -1029,6 +1077,20 @@
               }
             }
           ]
+        }
+      ]
+    },
+    {
+      "name": "SurplusReleased",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "to",
+          "type": "account_id"
+        },
+        {
+          "name": "amount",
+          "type": "u128"
         }
       ]
     }
