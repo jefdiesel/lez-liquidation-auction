@@ -509,7 +509,7 @@ fn random_histories_keep_the_books() {
                 }
                 (12, _) => start_surplus_auction(&mut world),
                 (13, _) if sale.is_some() => {
-                    bid_for_surplus(&mut world, sale.unwrap(), trader, pay / 30 + 1, 0)
+                    bid_for_surplus(&mut world, sale.unwrap(), trader, pay / 10 + 1, 0)
                 }
                 (14, _) if sale.is_some() => {
                     if random(0, 2) == 0 {
