@@ -233,7 +233,7 @@ function settledText(entry) {
 
 // How long that takes, before it starts.
 function proofTime() {
-    return qsTr("Making the proof takes this computer several minutes, and a slow one much longer.")
+    return qsTr("Making the proof takes this computer several minutes, and a slow one much longer. It can use up to 10 GB of memory, so close what you don't need.")
 }
 
 // The accounts to choose from, private ones that can hold the token last.
@@ -291,7 +291,7 @@ function explain(code, reason) {
     case "nothing_to_claim": return qsTr("There is nothing left to claim here.")
     // The fee and the wallet.
     case "fee_payer_short":
-        return qsTr("The account that pays the network fee doesn't hold enough for it, or the fee went up after the app asked for it. The network sets aside more than the fee comes to, and gives the rest back. Add network tokens to that account. A private bid pays its own fee; for anything else you can choose another fee payer in the wallet menu.")
+        return qsTr("The account you chose to pay the network fee doesn't hold enough for it, or the fee went up after the app asked for it. The network sets aside more than the fee comes to, and gives the rest back. Add network tokens to that account. A private bid pays its own fee; for anything else you can choose another fee payer in the wallet menu. Press it there also when the menu already names it: the app doesn't pay from an account you didn't choose.")
     case "fee_payer_required":
         return qsTr("No public account in this wallet can pay the network fee. Fund one, then choose it as the fee payer in the wallet menu.")
     case "fee_payer_unread":

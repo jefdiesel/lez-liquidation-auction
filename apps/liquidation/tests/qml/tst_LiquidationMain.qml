@@ -877,6 +877,9 @@ Item {
             compare(T.standing({ health: "1000001000" }), "Just above the line")
             verify(T.explain("fee_payer_short").indexOf("doesn't hold enough") > 0 && T.explain("fee_payer_short").indexOf("went up") > 0)
             compare(T.standing({ health: null }), "No ratio to compare")
+            // The wallet menu then names another account, which nobody chose.
+            verify(T.explain("fee_payer_short").indexOf("already names it") > 0)
+            verify(T.proofTime().indexOf("memory") > 0)
             verify(T.explain("not_sent:fee_payer_short").indexOf("Nothing was sent") === 0)
         }
     }
