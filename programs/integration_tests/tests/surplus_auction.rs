@@ -337,14 +337,14 @@ fn strangers_tokens_change_nothing() {
 /// Every wrong account a bid can name.
 #[test]
 fn a_bid_has_to_pay_with_the_protocol_token_and_take_the_stablecoin() {
-    let (mut world, [alice, _]) = open_auction();
+    let (mut world, [alice, bob]) = open_auction();
     let (stable, tokens) = (alice.stable_id(), alice.protocol_id());
     let before = snapshot_of(&world, 0, &alice);
     let lot = lot_id(0);
     for (bought_to, change_to, reason) in [
         (lot, tokens, "the stablecoin cannot go to the auction"),
         (stable, proceeds_id(0), "the change cannot stay there"),
-        (tokens, tokens, "a holding of another token"),
+        (tokens, tokens, "the holding that pays"),
     ] {
         let message = bid_message(&world, lot, 8_000, 0, bought_to, change_to);
         let result = send_bid(&mut world, 0, &alice, &message);
@@ -353,7 +353,7 @@ fn a_bid_has_to_pay_with_the_protocol_token_and_take_the_stablecoin() {
     }
 
     // Paid in stablecoin, which the proceeds holding does not take.
-    let message = bid_message(&world, lot, 8_000, 0, stable, stable);
+    let message = bid_message(&world, lot, 8_000, 0, bob.stable_id(), tokens);
     let mut actors = vec![token(&world, stable)];
     actors.extend(bid_actors(&world, 0));
     let seat = Actor::new(stable, liquidation_id());

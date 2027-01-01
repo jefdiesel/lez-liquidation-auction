@@ -303,12 +303,12 @@ fn an_auction_covers_the_debt_and_the_owner_claims_the_rest() {
     assert_eq!(holding_balance(&world, bob.collateral_id()), second);
 
     // 8 % after 60: alice offers more than what is left of the debt, and gets the rest back. Her
-    // minimum is for the whole offer, and holds at its rate.
+    // minimum is for the whole offer, and holds at its rate. Two units are room for rounding.
     wait(&mut world, 20);
     let last = debt - 80_000_000;
     assert!(last < 40_000_000);
     let third = bought(last, price, 80);
-    let minimum = bought(40_000_000, price, 80);
+    let minimum = bought(40_000_000, price, 80) - 2;
     bid(&mut world, &user, &alice, 40_000_000, minimum).expect("alice covers the debt");
     let ended = assert_accounted(&world, &user);
     assert_eq!(
