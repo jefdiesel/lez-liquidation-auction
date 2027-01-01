@@ -1,6 +1,6 @@
 # Plan: surplus auctions, debt auctions and the bot
 
-This is a plan. None of it is built. It says what each part does, what the stablecoin program has to offer for it, and in which order to build them. RFP-014 asks for the two auctions in items 03 to 05 and for the bot in item 12.
+This is a plan. The bot of section 6 is built: [its README](../../modules/liquidation/bot/README.md). The two auctions are not. It says what each part does, what the stablecoin program has to offer for it, and in which order to build them. RFP-014 asks for the two auctions in items 03 to 05 and for the bot in item 12.
 
 ## What is there now
 
@@ -92,10 +92,10 @@ A headless program over the core module, not another client of the chain. It nee
 **What it does, in a loop:**
 
 1. `sync` and `overview`. It does nothing while `coverage` isn't `complete`, unless told that a partial list is fine, and nothing while a transaction is unsettled.
-2. Keeps the price going. The feed only averages well if somebody records often, and a loan can't be liquidated on a stale price. The bot sends `RecordTick` and publishes the price when the last one is older than a set part of its maximum age. **This is the one thing the core module can't do yet:** it needs a new method for the oracle program that the house names.
+2. Keeps the price going. The feed only averages well if somebody records often, and a loan can't be liquidated on a stale price. The bot sends `RecordTick` and publishes the price when the last one is older than a set part of its maximum age. The core module's `updatePrice` does both, at the oracle program that the house names.
 3. For the riskiest loans first: `previewLiquidate`. It sends only if the reward, at the feed's price, is above the fee's maximum plus a margin. A liquidation that somebody else wins still costs its fee.
 4. If bidding is switched on: bids on open auctions when the discount is above a set percentage, up to a set amount in total. Off by default: it's trading, not upkeep.
-5. When the two auctions exist: `Settle`, and starting them when they are due.
+5. When the two auctions exist: `Settle`, and starting them when they are due. Not built: the bot has a marked place for them.
 
 **What keeps its money safe:** a limit for each transaction and for each day, in the fee token and in stablecoin; the same note about the last transaction as the command line tool, so a restart never sends twice; `agreed` values on every send; one instance to a wallet, by a lock; a dry-run mode that only writes what it would do. After several reverted transactions in a row it stops and says so.
 
