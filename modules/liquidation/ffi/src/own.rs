@@ -1,4 +1,5 @@
-//! Every auction of some positions, the finished ones too: what a person's own liquidations came to.
+//! Every auction of some positions, the finished ones too: what a person's own liquidations came
+//! to.
 
 use std::{
     collections::{BTreeMap, BTreeSet},

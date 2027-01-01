@@ -277,8 +277,8 @@ impl Cursor {
         ids.into_iter().filter_map(|id| parse_id(id).ok()).collect()
     }
 
-    /// Every account known as an auction, or that could be one, but for the finished ones whose state
-    /// is here. The likely ones first.
+    /// Every account known as an auction, or that could be one, but for the finished ones whose
+    /// state is here. The likely ones first.
     pub(crate) fn auctions_to_read(&self) -> Vec<AccountId> {
         let at = Kind::Auction.index();
         self.auctions
