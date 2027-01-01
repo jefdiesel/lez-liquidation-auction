@@ -212,3 +212,13 @@ pub(crate) fn saved_auction(response: &Response) -> Auction {
         other => panic!("expected an auction, got {other:?}"),
     }
 }
+
+/// What `act` is refused with. A literal text panics as `&str`, a formatted one as `String`.
+pub(crate) fn refusal(act: impl Fn() -> Response) -> String {
+    let refused =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(act)).expect_err("it is refused");
+    match refused.downcast::<String>() {
+        Ok(text) => *text,
+        Err(other) => (*other.downcast::<&str>().expect("a refusal has a text")).to_owned(),
+    }
+}
