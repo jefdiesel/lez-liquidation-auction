@@ -209,8 +209,8 @@ fn read_sale(
 }
 
 /// A bid at an auction of any kind. The names are the collateral auction's, as in the program's own
-/// message: in a surplus auction `pay` is protocol tokens, and `collateral` is stablecoins; in a debt
-/// auction `collateral` is protocol tokens.
+/// message: in a surplus auction `pay` is protocol tokens, and `collateral` is stablecoins; in a
+/// debt auction `collateral` is protocol tokens.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BidRequest {
@@ -294,9 +294,10 @@ fn outcome(sale: &Sale, pay: u128, fill: Result<Fill, BidRefusal>) -> Value {
     }
 }
 
-/// A minimum that waiting can't break, since every auction's price only moves the bidder's way. It is 0.1 % under `fill`, for
-/// the rounding of a bid that someone else's leaves the last collateral to: that one pays up to a
-/// unit of stablecoin too much, so it can still be refused when it is for less than 1,000 units.
+/// A minimum that waiting can't break, since every auction's price only moves the bidder's way. It
+/// is 0.1 % under `fill`, for the rounding of a bid that someone else's leaves the last collateral
+/// to: that one pays up to a unit of stablecoin too much, so it can still be refused when it is for
+/// less than 1,000 units.
 fn suggested_minimum(fill: Fill, pay: u128) -> u128 {
     if fill.paid == 0 {
         return 0;

@@ -39,9 +39,9 @@ impl Plan {
         self
     }
 
-    /// The ledger, where there is one. An auction reports to it when it ends, and a transaction that
-    /// doesn't declare it fails then. Whether this is the one that ends it is only known when it
-    /// settles: others can bid first, and the price moves.
+    /// The ledger, where there is one. An auction reports to it when it ends, and a transaction
+    /// that doesn't declare it fails then. Whether this is the one that ends it is only known when
+    /// it settles: others can bid first, and the price moves.
     fn reports(self, deployment: &Deployment) -> Self {
         if deployment.ledger.is_some() {
             self.reaches(deployment.own(compute_ledger_pda(deployment.program)))

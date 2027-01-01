@@ -1,6 +1,6 @@
 # Decisions: liquidation, first version (RFP-014)
 
-One collateral auction, from the liquidation to the owner's claim. This is a first version. It is not audited and not for real funds. Sections 1 to 9 are about that auction, sections 10 to 14 about the surplus auction, the debt auction and the ledger ([plan](../../docs/liquidation/next-auctions-and-bot.md)). The [core module](../../modules/liquidation), its [command line tool](../../modules/liquidation/cli) and the [app](../../apps/liquidation) are. "Tested" means through the real guests in dev mode, in `programs/integration_tests/tests/stablecoin_auction.rs` and `stablecoin_liquidation.rs`; anything else says so. To run them all, with the checks of the compute limit:
+One collateral auction, from the liquidation to the owner's claim. This is a first version. It is not audited and not for real funds. Sections 1 to 9 are about that auction, sections 10 to 14 about the surplus auction, the debt auction and the ledger ([plan](../../docs/liquidation/next-auctions-and-bot.md)). The [core module](../../modules/liquidation), its [command line tool](../../modules/liquidation/cli), the [bot](../../modules/liquidation/bot) and the [app](../../apps/liquidation) are built on it. "Tested" means through the real guests in dev mode, in `programs/integration_tests/tests/stablecoin_auction.rs` and `stablecoin_liquidation.rs`; anything else says so. To run them all, with the checks of the compute limit:
 
 ```sh
 RISC0_DEV_MODE=1 cargo test -p integration_tests --test stablecoin_auction \

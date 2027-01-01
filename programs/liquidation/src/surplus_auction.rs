@@ -990,9 +990,6 @@ mod tests {
             assert_eq!(books.bought + books.surplus, lot);
         }
         println!("{AUCTIONS} auctions, {bids} bids, {sold_out} sold out, {closed} closed");
-        assert!(
-            sold_out > 1_000 && closed > 1_000,
-            "both ends are reached"
-        );
+        assert!(sold_out > 1_000 && closed > 1_000, "both ends are reached");
     }
 }
