@@ -65,10 +65,12 @@ A JSON file. Accounts are in base58. Amounts are whole numbers in the token's sm
 
 ## What it costs and what you can lose
 
-- **Fees**, of transactions that went through and of ones that didn't. A liquidation that somebody else wins first still costs its fee, and so does one whose borrower repays at the last moment. Choose a margin that pays for the races you lose: with one equal rival, that is about every second one. After a lost race the bot leaves that loan alone for a minute, then for two, four and so on, up to an hour. A record of the price can be for nothing too: two bots that record at the same time both pay, and one of the records does nothing.
+- **Fees**, of transactions that went through and of ones that didn't. A liquidation that somebody else wins first still costs its fee, and so does one whose borrower repays at the last moment. Choose a margin that pays for the races you lose: with one equal rival, that is about every second one. After a lost race the bot leaves that loan alone for a minute, then for two, four and so on, up to an hour. The price can be paid for twice too: two bots that record or publish at the same time both pay, for one result.
 - **Keeping the price going earns nothing.** It is the price of being able to liquidate. Each refresh takes at least two transactions, and the margin of a liquidation doesn't count them.
 - **Rewards are in collateral, and fees are in the network's own token.** The bot doesn't sell the one or buy the other, so the payer runs empty in time, also when the bot earns. It then says `fee_payer_short`. The bot takes the feed's price for the collateral, and an average is late when the price falls fast.
 - **Bids turn stablecoins into collateral.** If the collateral falls afterwards, or the feed was wrong, you lose the difference, up to the three limits for bids.
+
+What it took on a local sequencer on 2027-01-01, in the smallest unit of the network's token, with two bots that went for the same loan: publishing the price 2,988,248 and 2,988,512, one each; the liquidation that won 4,486,896; the one that lost 635,824. The public network can charge other amounts.
 
 The limits hold for the bot and its `--state` folder. They know nothing of what you send with other tools, and a new folder starts at zero. What is being sent counts at the most it can cost until its outcome is known, and stays there if that is never known. So the bot can stop early at a limit, not late. The fee limits hold on the chain as well: no transaction is signed for more.
 
