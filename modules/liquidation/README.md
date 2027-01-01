@@ -187,7 +187,7 @@ RISC0_DEV_MODE=1 cargo test -p integration_tests --test liquidation_ffi --test l
 nix build -L .#liquidation-module-tests
 python3 -m unittest discover modules/liquidation/cli/tests
 python3 -m unittest discover modules/liquidation/bot/tests
-LEZ_DIR=<LEZ checkout> e2e/run.sh liquidation-module liquidation-module-bot
+LEZ_DIR=<LEZ checkout> e2e/run.sh liquidation-module liquidation-module-system liquidation-module-bot liquidation-module-bot-system
 ```
 
 The last one runs the module, and the bot, in a headless `logoscore` against a local sequencer: [`e2e/README.md`](../../e2e/README.md).

@@ -1,6 +1,6 @@
 # The liquidator bot
 
-`liquidation-bot` watches the loans of one stablecoin, opens the auction of those that can be liquidated, and earns the reward for it. It also keeps the price going, because on an old price no loan can be liquidated. It can bid in the auctions, which is off unless you switch it on.
+`liquidation-bot` watches the loans of one stablecoin, opens the auction of those that can be liquidated, and earns the reward for it. It also keeps the price going, because on an old price no loan can be liquidated. It can bid in all three kinds of auction, and it can settle bad debt and start and close the auctions of debt and surplus. Both are off unless you switch them on.
 
 **A first version: not audited, not for real funds.** It is reference software: run it as it is, or change it. It has no right that others don't have. Anybody can liquidate with the [command line tool](../cli/README.md), an app or a bot of their own, and nothing depends on this one.
 
@@ -34,7 +34,9 @@ Ctrl-C or `SIGTERM` stops it after the step it is in. `--once` does one round an
 2. **The price.** When the price has used up half of the time it counts for, the bot records the live price, and publishes the average in a later round. This needs no list of loans, so nothing that holds up the list holds it up.
 3. It reads new blocks for some seconds, and then the list of loans. A list that lacks some loans is good enough for the ones in it: each was read from the chain and is previewed again. Only the list of a node that fell behind isn't used.
 4. **Liquidations**, the riskiest loan first. It sends only if the reward is worth more than the most the fee can be, and your margin.
-5. **Bids**, if switched on: the best discount first, and only with a gain over the feed's price of that moment.
+5. **Bids** for collateral, if switched on: the best discount first, and only with a gain over the feed's price of that moment.
+6. **Bids for debt and for surplus**, each if switched on: once the price is good enough by what you say a protocol token is worth.
+7. **The ledger**, if switched on. It closes an auction of debt or surplus that nobody buys from, starts a debt auction when there is a lot of bad debt, settles bad debt with surplus, and starts a surplus auction when there is enough of it. It starts no debt auction that new fees could make too small before it is in.
 
 It sends at most one transaction a round, and each only after a preview that ran the programs in the wallet.
 
@@ -57,8 +59,16 @@ A JSON file. Accounts are in base58. Amounts are whole numbers in the token's sm
 | `maximum_source_age_seconds` | 86400 | Don't publish when the price's source hasn't moved for this long. 0: don't look. |
 | `bid` | `false` | |
 | `bidder`, `collateral_to`, `change_to` | the first two required to bid | The public stablecoin account that pays, the one for the collateral, and the one for the change: the bidder if left out. |
-| `minimum_discount_percent` | required to bid | Such as `"5"`. |
-| `pay_per_transaction`, `pay_per_day`, `pay_in_total` | required to bid | The most stablecoins in one bid, in any 24 hours, and ever, counted in the `--state` folder. |
+| `minimum_discount_percent` | required for every kind of bid | Such as `"5"`: what it pays is worth that much less than what it gets. |
+| `pay_per_transaction`, `pay_per_day`, `pay_in_total` | required to bid with stablecoins | The most stablecoins in one bid, in any 24 hours, and ever, counted in the `--state` folder. Bids for collateral and for debt share them. |
+| `bid_for_debt` | `false` | Pay stablecoins from `bidder` in debt auctions, and get new protocol tokens. |
+| `bid_for_surplus` | `false` | Pay protocol tokens in surplus auctions, and get stablecoins in `bidder`. |
+| `protocol_account` | required for both | The public account of protocol tokens that gets them, or pays them. |
+| `protocol_token_value` | required for both | What one smallest unit of the protocol token is worth to you, in smallest units of the stablecoin. Nothing on the chain says it, and the bot can't tell when it is wrong. |
+| `protocol_tokens_per_transaction`, `protocol_tokens_per_day`, `protocol_tokens_in_total` | required for `bid_for_surplus` | The same limits for protocol tokens. |
+| `keep_ledger` | `false` | Settle, start and close. |
+| `settle_at_least` | required for `keep_ledger` | Settle only this many stablecoins or more, or what ends the bad debt. Fees come in all the time, and each bit of them isn't worth a transaction. |
+| `ledger_fee_per_day` | a quarter of `fee_per_day` | How much of `fee_per_day` settling, starting and closing may use. |
 | `seconds_between_rounds` | 15 | |
 | `reverts_before_stop` | 3 | How many reverts in a row that nothing explains stop the bot. |
 | `patience_seconds`, `patience_blocks` | 900, 10 | How long a transaction without any trace is waited for: both. |
@@ -68,7 +78,9 @@ A JSON file. Accounts are in base58. Amounts are whole numbers in the token's sm
 - **Fees**, of transactions that went through and of ones that didn't. A liquidation that somebody else wins first still costs its fee, and so does one whose borrower repays at the last moment. Choose a margin that pays for the races you lose: with one equal rival, that is about every second one. After a lost race the bot leaves that loan alone for a minute, then for two, four and so on, up to an hour. The price can be paid for twice too: two bots that record or publish at the same time both pay, for one result.
 - **Keeping the price going earns nothing.** It is the price of being able to liquidate. Each refresh takes at least two transactions, and the margin of a liquidation doesn't count them.
 - **Rewards are in collateral, and fees are in the network's own token.** The bot doesn't sell the one or buy the other, so the payer runs empty in time, also when the bot earns. It then says `fee_payer_short`. The bot takes the feed's price for the collateral, and an average is late when the price falls fast.
-- **Bids turn stablecoins into collateral.** If the collateral falls afterwards, or the feed was wrong, you lose the difference, up to the three limits for bids.
+- **Keeping the ledger earns nothing either.** If nobody buys at any price, the bot closes the auction and starts the next, again and again, up to `ledger_fee_per_day`.
+- **Bids for debt and surplus are as good as your `protocol_token_value`.** When the market changes, change the number: until then the bot goes on with the old one.
+- **Bids for collateral turn stablecoins into it.** If the collateral falls afterwards, or the feed was wrong, you lose the difference, up to the limits for bids.
 
 What it took on a local sequencer on 2027-01-01, in the smallest unit of the network's token, with two bots that went for the same loan: publishing the price 2,988,248 and 2,988,512, one each; the liquidation that won 4,486,896; the one that lost 635,824. The public network can charge other amounts.
 
@@ -84,7 +96,7 @@ The limits hold for the bot and its `--state` folder. They know nothing of what 
 - Refresh a price whose source stands still. The oracle dates an average by the moment it is published, not by how old the source is. Without this check a bot would keep a dead feed looking new, and loans would be liquidated on it. `maximum_source_age_seconds` is that check. A source that never moved since it was made counts as standing still. That of the testnet deployment never had on 2027-01-01, so there the bot doesn't keep the price going unless you set this to 0.
 - Choose what to trust. It believes the module, the module believes the node, and the feed is the house's.
 
-It doesn't claim collateral for anybody. It doesn't send the stablecoin's `RefreshGlobals` either. After seven days without any use of the stablecoin, its fees and its redemption price stand still until somebody does something with it. The module has no method for that yet. Settling a shortfall and starting the auctions of surplus and debt aren't built yet. `DUTIES` in the program is the place for them.
+It doesn't claim collateral for anybody. It doesn't send the stablecoin's `RefreshGlobals` either. After seven days without any use of the stablecoin, its fees and its redemption price stand still until somebody does something with it. The module has no method for that yet. `DUTIES` in the program is the place for more.
 
 ## When it stops or does nothing
 
@@ -103,7 +115,7 @@ Exit codes: 0 told to stop, or `--once` is done; 1 it stopped itself, or the rou
 
 ```bash
 python3 -m unittest discover modules/liquidation/bot/tests
-LEZ_DIR=<LEZ checkout> e2e/run.sh liquidation-module-bot
+LEZ_DIR=<LEZ checkout> e2e/run.sh liquidation-module-bot liquidation-module-bot-system
 ```
 
-The first tests every decision against a stand-in for the module. The second runs the bot against a local sequencer with three loans, of which one goes bad: [`e2e/README.md`](../../../e2e/README.md).
+The first tests every decision against a stand-in for the module. The others run the bot against a local sequencer: with three loans, of which one goes bad, and with a shortfall that it has covered, settles, and follows with a surplus auction: [`e2e/README.md`](../../../e2e/README.md).

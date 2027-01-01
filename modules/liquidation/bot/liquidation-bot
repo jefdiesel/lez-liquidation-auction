@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Watches the loans of one stablecoin and opens the auction of those that can be liquidated.
 
-Each round it reads the list of loans, keeps the price going, liquidates, and bids if that is
-switched on. It sends at most one transaction a round, and none while the last one isn't settled.
+Each round it reads the list of loans, keeps the price going, and liquidates. If that is switched
+on it also bids, settles bad debt with surplus, and starts and closes the auctions of both. It sends
+at most one transaction a round, and none while the last one isn't settled.
 Without --send it only says what it would do.
 
 It works through liquidation_module in a running logoscore, like the command line tool, and uses
@@ -105,6 +106,13 @@ def decimal(value):
     raise ValueError('a decimal number in quotes, such as "0.25"')
 
 
+def above_zero(value):
+    # A token that is worth nothing would be a good price for everything.
+    if decimal(value) == 0:
+        raise ValueError('a decimal number above 0 in quotes, such as "0.25"')
+    return Fraction(value)
+
+
 def switch(value):
     if isinstance(value, bool):
         return value
@@ -134,13 +142,31 @@ SETTINGS = {
     "pay_per_transaction": (amount, None),
     "pay_per_day": (amount, None),
     "pay_in_total": (amount, None),
+    "bid_for_debt": (switch, False),
+    "bid_for_surplus": (switch, False),
+    "protocol_account": (account, None),
+    # Nothing on the chain prices the protocol token either.
+    "protocol_token_value": (above_zero, None),
+    "protocol_tokens_per_transaction": (amount, None),
+    "protocol_tokens_per_day": (amount, None),
+    "protocol_tokens_in_total": (amount, None),
+    "keep_ledger": (switch, False),
+    "settle_at_least": (amount, None),
+    "ledger_fee_per_day": (amount, None),
     "seconds_between_rounds": (positive, 15),
     "reverts_before_stop": (positive, 3),
     "patience_seconds": (positive, 900),
     "patience_blocks": (positive, 10),
 }
-NEEDED_TO_BID = ("bidder", "collateral_to", "minimum_discount_percent", "pay_per_transaction",
-                 "pay_per_day", "pay_in_total")
+PAY_LIMITS = ("pay_per_transaction", "pay_per_day", "pay_in_total")
+TOKEN_LIMITS = ("protocol_tokens_per_transaction", "protocol_tokens_per_day", "protocol_tokens_in_total")
+IN_SYSTEM = ("bidder", "protocol_account", "protocol_token_value", "minimum_discount_percent")
+NEEDED = {"bid": ("bidder", "collateral_to", "minimum_discount_percent", *PAY_LIMITS),
+          "bid_for_debt": (*IN_SYSTEM, *PAY_LIMITS),
+          "bid_for_surplus": (*IN_SYSTEM, *TOKEN_LIMITS),
+          "keep_ledger": ("settle_at_least",)}
+# What earns nothing may not use up the fees that a liquidation needs: each has a share of the day's.
+FEE_SHARES = {"price_fee_per_day": ("price",), "ledger_fee_per_day": ("settle", "start-auction", "close")}
 
 
 def read_settings(path):
@@ -170,11 +196,12 @@ def read_settings(path):
             raise ValueError(f"{name} must be {problem}") from None
     if values["liquidate"] and values["reward_to"] is None:
         raise ValueError("reward_to is missing: the collateral account that gets the rewards")
-    if values["price_fee_per_day"] is None:
-        # Upkeep earns nothing. It may not use up what a liquidation needs.
-        values["price_fee_per_day"] = values["fee_per_day"] // 2
-    if values["bid"] and (missing := [name for name in NEEDED_TO_BID if values[name] is None]):
-        raise ValueError(f"bidding needs {', '.join(missing)}")
+    for name, part in (("price_fee_per_day", 2), ("ledger_fee_per_day", 4)):
+        if values[name] is None:
+            values[name] = values["fee_per_day"] // part
+    for on, needed in NEEDED.items():
+        if values[on] and (missing := [name for name in needed if values[name] is None]):
+            raise ValueError(f"{on} needs {', '.join(missing)}")
     return SimpleNamespace(**values)
 
 
@@ -182,7 +209,8 @@ def read_settings(path):
 
 
 class Ledger:
-    """What the last day cost, the sum of all bids, and the reverts in a row.
+    """What the last day cost, the sums of all bids, and the reverts in a row. Bids in stablecoins
+    are `pay`, those in protocol tokens `tokens`.
 
     Everything is entered at the most it can cost before it is sent, and corrected once its outcome
     is known. If that never happens, it stays at the most.
@@ -190,13 +218,16 @@ class Ledger:
 
     def __init__(self, folder):
         self.path = os.path.join(folder, "bot-ledger.json")
-        self.entries, self.paid, self.reverts = [], 0, 0
+        self.entries, self.paid, self.reverts = [], {"pay": 0, "tokens": 0}, 0
         try:
             with open(self.path, encoding="utf-8") as file:
                 stored = json.load(file)
+            # The tokens are missing in a file from before there were bids in them.
             self.entries = [{**entry, "fee": amount(entry["fee"]), "pay": amount(entry["pay"]),
-                             "at": float(entry["at"])} for entry in stored["entries"]]
-            self.paid, self.reverts = amount(stored["paid"]), number(stored["reverts"])
+                             "tokens": amount(entry.get("tokens", "0")), "at": float(entry["at"])}
+                            for entry in stored["entries"]]
+            self.paid = {"pay": amount(stored["paid"]), "tokens": amount(stored.get("paidTokens", "0"))}
+            self.reverts = number(stored["reverts"])
         except FileNotFoundError:
             pass
         except (AttributeError, KeyError, TypeError, ValueError):
@@ -211,41 +242,50 @@ class Ledger:
         handle, name = tempfile.mkstemp(dir=folder)
         with os.fdopen(handle, "w", encoding="utf-8") as file:
             # Amounts in quotes, like everywhere else.
-            entries = [{**entry, "fee": str(entry["fee"]), "pay": str(entry["pay"])}
+            entries = [{**entry, **{key: str(entry[key]) for key in ("fee", "pay", "tokens")}}
                        for entry in self.entries]
-            json.dump({"entries": entries, "paid": str(self.paid), "reverts": self.reverts}, file)
+            json.dump({"entries": entries, "paid": str(self.paid["pay"]),
+                       "paidTokens": str(self.paid["tokens"]), "reverts": self.reverts}, file)
             file.flush()
             os.fsync(file.fileno())
         os.replace(name, self.path)
 
-    def today(self, what, kind=None):
+    def today(self, what, kinds=None):
         return sum(entry[what] for entry in self.entries
-                   if time.time() - entry["at"] < DAY and kind in (None, entry["kind"]))
+                   if time.time() - entry["at"] < DAY and (kinds is None or entry["kind"] in kinds))
 
     def paused(self, about):
         """Whether what this is about was lost to others too recently to try again."""
         lost = [entry["at"] for entry in self.entries if entry.get("lost") and entry.get("about") == about]
         return bool(lost) and time.time() - max(lost) < min(LONGEST_PAUSE, 60 * 2 ** (len(lost) - 1))
 
-    def reserve(self, number_, kind, fee, pay, **more):
-        self.entries.append({"id": number_, "at": time.time(), "kind": kind, "fee": fee, "pay": pay, **more})
-        self.paid += pay
+    def reserve(self, number_, kind, fee, pay, tokens, **more):
+        self.entries.append({"id": number_, "at": time.time(), "kind": kind, "fee": fee, "pay": pay,
+                             "tokens": tokens, **more})
+        self.paid["pay"] += pay
+        self.paid["tokens"] += tokens
         self.save()
 
-    def correct(self, number_, fee=None, pay=None, **more):
+    def give_back(self, entry):
+        for what in self.paid:
+            self.paid[what] -= entry[what]
+            entry[what] = 0
+
+    def correct(self, number_, fee=None, reverted=False, **more):
         for entry in self.entries:
             if entry["id"] == number_:
                 entry.update(more)
                 if fee is not None:
                     entry["fee"] = min(entry["fee"], fee)
-                if pay is not None:
-                    self.paid -= entry["pay"] - pay
-                    entry["pay"] = pay
+                if reverted:
+                    self.give_back(entry)
         self.save()
 
     def drop(self, number_):
         """Takes back what was never sent."""
-        self.paid -= sum(entry["pay"] for entry in self.entries if entry["id"] == number_)
+        for entry in self.entries:
+            if entry["id"] == number_:
+                self.give_back(entry)
         self.entries = [entry for entry in self.entries if entry["id"] != number_]
         self.save()
 
@@ -256,11 +296,11 @@ class Ledger:
 class Plan:
     """One transaction that a duty proposes, with its preview."""
 
-    def __init__(self, action, preview, text, pay=0, worth=None, **entry):
+    def __init__(self, action, preview, text, pay=0, tokens=0, worth=None, **entry):
         self.action, self.preview, self.text = action, preview, text
-        # The most stablecoins it can take, and what it brings in, in stablecoins. None: it is
-        # upkeep, and only the limits count.
-        self.pay, self.worth = pay, worth
+        # The most stablecoins and protocol tokens it can take, and what it brings in, in stablecoins.
+        # None: it is upkeep, and only the limits count.
+        self.pay, self.tokens, self.worth = pay, tokens, worth
         self.entry = entry
 
 
@@ -353,7 +393,7 @@ class Bot:
         elif known == "reverted":
             lost = self.was_lost(note)
             self.ledger.reverts += not lost
-            self.ledger.correct(note["id"], fee, pay=0, lost=lost)
+            self.ledger.correct(note["id"], fee, reverted=True, lost=lost)
             self.say(f"Reverted: {name}. Only the fee is gone: {fee}. "
                      + ("It can't be done any more: somebody was quicker." if lost
                         else f"Nothing explains it. That makes {self.ledger.reverts} in a row."))
@@ -393,7 +433,7 @@ class Bot:
     def preview(self, kind, name, **fields):
         """The action and its preview, or None for it when it is refused."""
         given = dict.fromkeys(("position", "reward_to", "auction", "bidder", "pay", "collateral_to",
-                               "change_to", "minimum", "to", "step"))
+                               "change_to", "minimum", "to", "step", "which"))
         action = cli.Action(kind, SimpleNamespace(**{**given, **fields, "payer": self.settings.payer}))
         try:
             return action, cli.preview_of(self.module, action)
@@ -476,9 +516,7 @@ class Bot:
                      and Fraction(int(auction["discount"]) * 100, ONE) >= settings.minimum_discount_percent]
         if not open_ones:
             return
-        held = self.module.read("tokenHoldings", {"accountIds": [settings.bidder]})["stablecoins"]
-        rest = min(settings.pay_per_transaction, settings.pay_per_day - self.ledger.today("pay"),
-                   settings.pay_in_total - self.ledger.paid, int(held[0]["balance"]) if held else 0)
+        rest = self.may_pay("pay", PAY_LIMITS, settings.bidder, "stablecoins")
         if rest <= 0:
             self.say("No bids: the bidder has no stablecoins, or a limit for bids is reached.")
             return
@@ -494,6 +532,89 @@ class Bot:
             value = Fraction(int(preview["collateral"]) * ONE, int(view["deployment"]["startingPrice"]))
             yield Plan(action, preview, f"bid {pay} in {auction['auctionId']} for {preview['collateral']} collateral",
                        pay=pay, worth=value - int(preview["paid"]))
+
+    def may_pay(self, what, limits, holder, token):
+        """What a bid can have at the most, by the limits and by what its account holds."""
+        once, day, total = (getattr(self.settings, name) for name in limits)
+        held = self.module.read("tokenHoldings", {"accountIds": [holder]})[token]
+        return min(once, day - self.ledger.today(what), total - self.ledger.paid[what],
+                   int(held[0]["balance"]) if held else 0)
+
+    def bid_in_system(self, view):
+        """Bids in the auctions of bad debt and of surplus. The collateral's price has no part in them."""
+        settings, system = self.settings, view.get("system") or {}
+        value = settings.protocol_token_value
+        for kind, wanted in (("debt", settings.bid_for_debt), ("surplus", settings.bid_for_surplus)):
+            auction = system.get(f"{kind}Auction")
+            if not wanted or not auction or auction["status"] != "open":
+                continue
+            # What the protocol tokens for one stablecoin are worth, in stablecoins.
+            each = Fraction(int(auction["price"]), ONE) * value
+            paid, got = (1, each) if kind == "debt" else (each, 1)
+            if (got - paid) * 100 < settings.minimum_discount_percent * got:
+                continue
+            if kind == "debt":
+                what, limits, pays, buys = "pay", PAY_LIMITS, "stablecoins", "protocol tokens"
+                fields = {"bidder": settings.bidder, "collateral_to": settings.protocol_account,
+                          "change_to": settings.change_to}
+                rest = self.may_pay(what, limits, settings.bidder, "stablecoins")
+            else:
+                what, limits, pays, buys = "tokens", TOKEN_LIMITS, "protocol tokens", "stablecoins"
+                fields = {"bidder": settings.protocol_account, "collateral_to": settings.bidder}
+                rest = self.may_pay(what, limits, settings.protocol_account, "protocolTokens")
+            if rest <= 0:
+                self.say(f"No bids for {kind}: the account has no {pays}, or a limit for bids is reached.")
+                continue
+            pay, name = min(rest, int(auction["costOfRest"]["pay"])), f"bidding in {auction['auctionId']}"
+            action, preview = self.preview("bid", name, auction=auction["auctionId"], pay=pay, **fields)
+            if not preview:
+                continue
+            action.request["minimumCollateral"] = preview["suggestedMinimum"]
+            paid, got = int(preview["paid"]), int(preview["collateral"])
+            worth = got * value - paid if kind == "debt" else got - paid * value
+            yield Plan(action, preview, f"bid {pay} {pays} in {kind} auction {auction['auctionId']}"
+                       f" for {got} {buys}", worth=worth, **{what: pay})
+
+    def keep_ledger(self, view):
+        """Closes what nobody buys, starts what can start, and settles. It earns nothing."""
+        settings, system = self.settings, view.get("system") or {}
+        if not settings.keep_ledger:
+            return
+        if not system.get("available"):
+            self.say("This stablecoin has no ledger: nothing to settle, and no auctions of debt or surplus.")
+            return
+        for kind in ("debt", "surplus"):
+            auction = system[f"{kind}Auction"]
+            if auction and auction["status"] == "open" and auction["closable"]:
+                yield from self.step("close", f"close {kind} auction {auction['auctionId']}",
+                                     auction=auction["auctionId"])
+        if not system["startDebtRefusals"]:
+            yield from self.step("start-auction", "start a debt auction", which="debt")
+        if not system["settleRefusals"]:
+            yield from self.step("settle", "settle bad debt with surplus")
+        if not system["startSurplusRefusals"]:
+            yield from self.step("start-auction", "start a surplus auction", which="surplus")
+
+    def step(self, kind, text, **fields):
+        """The plan for one step of the ledger, if it can be and is worth a fee."""
+        if self.ledger.paused(text):
+            self.say(f"Lost the last race to {text}, and leaves it alone for a while.")
+            return
+        about = text
+        action, preview = self.preview(kind, text, **fields)
+        if not preview:
+            return
+        if preview.get("laterRefusals"):
+            # Close to one lot, the fees of some minutes can settle too much of the debt.
+            self.say(f"Not now: {text}. It could be refused by the time it is in.")
+            return
+        if kind == "settle":
+            if int(preview["settled"]) < self.settings.settle_at_least and int(preview["badDebtAfter"]):
+                # Fees come in all the time. Each bit of them isn't worth a transaction.
+                self.say("Not now: settling. It would be less than settle_at_least, and leave bad debt.")
+                return
+            text = f"{text}: {preview['settled']}, which leaves {preview['badDebtAfter']}"
+        yield Plan(action, preview, text, about=about)
 
     def may_sell(self, view):
         """Whether the feed has a price that counts and the engine goes on."""
@@ -518,8 +639,9 @@ class Bot:
             self.say(f"Not now: {plan.text}. The bot pays from public accounts only.")
             return False
         left = settings.fee_per_day - self.ledger.today("fee")
-        if plan.action.kind == "price":
-            left = min(left, settings.price_fee_per_day - self.ledger.today("fee", "price"))
+        for limit, kinds in FEE_SHARES.items():
+            if plan.action.kind in kinds:
+                left = min(left, getattr(settings, limit) - self.ledger.today("fee", kinds))
         most = min(self.most(fee), left)
         if int(fee["held"]) > most:
             self.say(f"Over a limit: {plan.text}. The network holds {fee['held']} for its fee. The limit is"
@@ -540,7 +662,7 @@ class Bot:
             self.say(f"Not now: {plan.text}. {' '.join(cli.reasons(failure))}")
             return False
         # Before the note: what was sent is never missing from the sum, whenever the bot is stopped.
-        self.ledger.reserve(note["id"], plan.action.kind, most, plan.pay, **plan.entry)
+        self.ledger.reserve(note["id"], plan.action.kind, most, plan.pay, plan.tokens, **plan.entry)
         if not self.notes.claim(note):
             self.ledger.drop(note["id"])
             self.say("The command line tool is sending. The bot waits.")
@@ -556,9 +678,8 @@ class Bot:
         return True
 
 
-# What a round looks at, in this order. Settling an auction's shortfall and starting the auctions of
-# surplus and debt belong here too, once programs and module have them: each is a method like these.
-DUTIES = (Bot.keep_price, Bot.liquidate, Bot.bid)
+# What a round looks at, in this order. A bid comes before the closing of the same auction.
+DUTIES = (Bot.keep_price, Bot.liquidate, Bot.bid, Bot.bid_in_system, Bot.keep_ledger)
 
 
 # ── Running ─────────────────────────────────────────────────────────────────────
@@ -597,7 +718,11 @@ def main():
         settings = read_settings(options.config)
     except ValueError as problem:
         return cli.usage(str(problem))
-    signers = {settings.payer, settings.bidder} if settings.bid else {settings.payer}
+    signers = {settings.payer}
+    if settings.bid or settings.bid_for_debt:
+        signers.add(settings.bidder)
+    if settings.bid_for_surplus:
+        signers.add(settings.protocol_account)
     held = lock(options.state, sorted(signers)) if options.send else []
     if held is None:
         return cli.usage("Another bot runs with this wallet or this --state.")

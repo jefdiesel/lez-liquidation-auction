@@ -37,6 +37,7 @@ suite, `<program>-module`, drives a Logos core module and `lez_core` through a h
 | `liquidation-module` | `liquidation_module`: finds two loans by reading the blocks, liquidates one, two bids, the second for more than the debt left, the claim; refusals before sending |
 | `liquidation-module-system` | `liquidation_module`: a bid that ends short and leaves bad debt, a debt auction bought in two parts, settling, a surplus auction paid for with protocol tokens and closed with a rest; refusals before sending |
 | `liquidation-module-system-private` | one private account bids for debt, another for surplus; what they get, what is minted and burned, and that the transactions don't name them |
+| `liquidation-module-bot-system` | the same bot after a shortfall: it starts a debt auction, covers it in two bids, leaves less than a lot alone, settles, starts a surplus auction, buys up to its limit and closes it on the rest |
 | `liquidation-module-bot` | the [liquidator bot](../modules/liquidation/bot/README.md): a stale price brought back, a stop in the middle of a send, two bots and one bad loan out of three, bids up to a limit, the day's fee limit |
 
 ## Versions

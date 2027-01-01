@@ -17,7 +17,8 @@ DONE, FAILED, USAGE = 0, 1, 2
 PAYER, CHEST, PURSE, OTHER = (
     "6YMEjhBqVTMaSRWcmVkLrnHZ22FWEDJEpTeonAg8GKSy", "6cGXszer5keoaWm8Co5G9f4KGBThuGz4NsKTqYij1emg",
     "6URwbPipuA4MJLG7LCRRZuWnms3JZ9cRG3z9indXWz8G", "6gBq2J7rg3x2ic1de6QBSXq5WLfuaLfswGz7tvmKkz6P")
-SENDS = ("liquidate", "placeBid", "updatePrice", "claimCollateral", "moveTokens", "prepareHolding")
+SENDS = ("liquidate", "placeBid", "updatePrice", "claimCollateral", "moveTokens", "prepareHolding",
+         "settle", "startAuction", "closeAuction")
 
 
 def ok(**fields):
@@ -48,6 +49,9 @@ APPLIED = ok(transactionStatus="applied", feePaid="9")
 REVERTED = ok(transactionStatus="reverted", feePaid="9")
 PENDING = ok(transactionStatus="pending", feePaid=None)
 SENT = ok(transactionId="aa")
+SETTLING = ok(accepted=True, refusals=[], settled="300", badDebtAfter="100", fee=FEE)
+STARTING = ok(accepted=True, refusals=[], laterRefusals=[], auctionId="next", fee=FEE)
+CLOSING = ok(accepted=True, refusals=[], auctionId="old", fee=FEE)
 
 
 def loan(name, liquidatable=True, reward="250"):
@@ -58,9 +62,22 @@ def auction(name, percent, debt="600", status="open"):
     return {"auctionId": name, "status": status, "discount": str(percent * ONE // 100), "debtLeft": debt}
 
 
-def overview(loans=(), auctions=(), age=0, coverage="complete", blockers=()):
+def sale(name, price, rest="600", status="open", closable=False):
+    """A debt or a surplus auction, at a price in hundredths of a protocol token for a stablecoin."""
+    return {"auctionId": name, "status": status, "closable": closable, "price": str(price * ONE // 100),
+            "costOfRest": {"pay": rest, "collateral": "1"}}
+
+
+def books(debt=None, surplus=None, can=()):
+    """The ledger. `can`: which of settle, startDebt and startSurplus nothing stands against."""
+    refusals = {f"{step}Refusals": [] if step in can else [{"code": "auction_open", "message": ""}]
+                for step in ("settle", "startDebt", "startSurplus")}
+    return {"available": True, "debtAuction": debt, "surplusAuction": surplus, **refusals}
+
+
+def overview(loans=(), auctions=(), age=0, coverage="complete", blockers=(), system=None):
     """Ages in parts of a hundred of the price's 1,000,000 ms."""
-    return ok(coverage=coverage, unlistedDebt="0", loans=list(loans), auctions=list(auctions),
+    return ok(coverage=coverage, unlistedDebt="0", loans=list(loans), auctions=list(auctions), system=system,
               chainTime=str(NOW), deployment={
                   "blockers": [{"code": code, "message": ""} for code in blockers],
                   "startingPrice": str(ONE * 5 // 4), "maximumPriceAgeMilliseconds": "1000000",
@@ -181,7 +198,11 @@ class Bot(unittest.TestCase):
                             ({"bid": "no"}, "bid must be true or false"),
                             ({"reverts_before_stop": 0}, "reverts_before_stop must be"),
                             ({"refresh_price_at_percent": 100}, "refresh_price_at_percent must be"),
-                            ({"bid": True, "bidder": PURSE}, "bidding needs collateral_to, minimum_discount")):
+                            ({"bid_for_debt": True, "bidder": PURSE}, "bid_for_debt needs protocol_account, prot"),
+                            ({"bid_for_surplus": True, "bidder": PURSE}, "bid_for_surplus needs protocol_account"),
+                            ({"keep_ledger": True}, "keep_ledger needs settle_at_least"),
+                            ({"protocol_token_value": "0"}, "protocol_token_value must be a decimal number above 0"),
+                            ({"bid": True, "bidder": PURSE}, "bid needs collateral_to, minimum_discount")):
             self.settings(**wrong)
             self.assertIn(text, self.run_tool(code=USAGE))
         with open(self.config, "w", encoding="utf-8") as file:
@@ -505,6 +526,190 @@ class Bot(unittest.TestCase):
         self.send()
         ledger = self.file("bot-ledger.json")
         self.assertEqual((ledger["paid"], ledger["entries"][0]["pay"], ledger["entries"][0]["fee"]), ("0", "0", "9"))
+
+    # ── The auctions of debt and surplus ──
+
+    HELD = ok(stablecoins=[{"id": PURSE, "balance": "5000"}], protocolTokens=[{"id": CHEST, "balance": "5000"}])
+
+    def in_system(self, **more):
+        """A protocol token is worth half a stablecoin here."""
+        self.settings(bidder=PURSE, protocol_account=CHEST, protocol_token_value="0.5", minimum_discount_percent="20",
+                      pay_per_transaction="700", pay_per_day="1000", pay_in_total="1500",
+                      protocol_tokens_per_transaction="800", protocol_tokens_per_day="900",
+                      protocol_tokens_in_total="2000", settle_at_least="200", reward_to=OTHER, **more)
+
+    def forget(self):
+        os.unlink(os.path.join(self.state, "last-transaction.json"))
+
+    def test_the_ledger_and_its_auctions_are_left_alone_until_switched_on(self):
+        self.answers(overview(system=books(sale("d", 9_000), sale("s", 1, closable=True),
+                                           can=("settle", "startDebt", "startSurplus"))))
+        self.send()
+        self.assertEqual(self.calls("previewBid", "tokenHoldings", "previewSettle", "previewStartAuction",
+                                    "previewCloseAuction"), [])
+
+    def test_a_deployment_without_a_ledger_has_none_of_it(self):
+        self.in_system(bid_for_debt=True, bid_for_surplus=True, keep_ledger=True)
+        for system in (None, {"available": False, "reason": "no_ledger"}):
+            self.answers(overview([loan("debtor")], system=system), previewLiquidate=LIQUIDATION, liquidate=SENT)
+            self.send()
+            self.assertEqual(self.sends(), ["liquidate"])
+            self.forget()
+            self.answers(overview(system=system))
+            self.assertIn("has no ledger", self.send())
+            self.assertEqual(self.sends(), [])
+
+    def test_bad_debt_is_covered_when_the_new_tokens_are_worth_enough_more(self):
+        self.in_system(bid_for_debt=True)
+        # 2.5 tokens are worth 1.25: what is paid is 20 % less. A stale feed has no part in it.
+        for price, sent in ((249, []), (250, ["placeBid"])):
+            self.answers(overview(system=books(debt=sale("d", price, rest="9999")), blockers=["price_stale"]),
+                         previewBid={**BID, "paid": "700", "collateral": "1750"}, placeBid=SENT, tokenHoldings=self.HELD)
+            shown = self.send()
+            self.assertEqual(self.sends(), sent, shown)
+        self.assertIn("Sent: bid 700 stablecoins in debt auction d for 1750 protocol tokens", shown)
+        self.assertEqual(self.calls("placeBid"), [["placeBid", {
+            "auctionId": "d", "bidderId": PURSE, "pay": "700", "collateralToId": CHEST, "feePayerId": PAYER,
+            "minimumCollateral": "999", "agreed": {"maximumFee": "50"}}]])
+        ledger = self.file("bot-ledger.json")
+        self.assertEqual((ledger["paid"], ledger["paidTokens"]), ("700", "0"))
+
+    def test_surplus_is_bought_with_protocol_tokens_and_their_own_limits(self):
+        # 1.6 tokens cost 0.8 stablecoins. What was paid in stablecoins doesn't count here.
+        for spent, total, rest, pay in (("0", "0", "600", "600"), ("0", "0", "9999", "800"),
+                                        ("500", "500", "9999", "400"), ("0", "1900", "9999", "100")):
+            self.in_system(bid_for_surplus=True)
+            self.ledger(entries=[self.spent(pay="1000", tokens=spent)], paid="1500", paidTokens=total)
+            self.answers(overview(system=books(surplus=sale("s", 160, rest=rest))), placeBid=SENT,
+                         previewBid={**BID, "paid": "100", "collateral": "1000"}, tokenHoldings=self.HELD)
+            shown = self.send()
+            self.assertEqual(self.calls("placeBid"), [["placeBid", {
+                "auctionId": "s", "bidderId": CHEST, "pay": pay, "collateralToId": PURSE, "feePayerId": PAYER,
+                "minimumCollateral": "999", "agreed": {"maximumFee": "50"}}]], shown)
+            ledger = self.file("bot-ledger.json")
+            self.assertEqual((ledger["paid"], ledger["paidTokens"]), ("1500", str(int(total) + int(pay))))
+            # A revert gives them back.
+            self.answers(transactionStatus=REVERTED)
+            self.send()
+            ledger = self.file("bot-ledger.json")
+            self.assertEqual((ledger["paid"], ledger["paidTokens"]), ("1500", total))
+        self.answers(overview(system=books(surplus=sale("s", 161))), tokenHoldings=self.HELD)
+        self.send()
+        self.assertEqual(self.calls("previewBid"), [])
+
+    def test_no_system_bid_without_a_gain_money_or_a_limit_left(self):
+        self.in_system(bid_for_debt=True, bid_for_surplus=True)
+        # A gain of 60 pays for the fee of 50 and the margin of 10.
+        for kind, got, sent in (("debt", "1320", 1), ("debt", "1319", 0), ("surplus", "360", 1), ("surplus", "359", 0)):
+            self.ledger()
+            view = overview(system=books(**{kind: sale("x", 9_000 if kind == "debt" else 1)}))
+            self.answers(view, previewBid={**BID, "paid": "600", "collateral": got}, placeBid=SENT,
+                         tokenHoldings=self.HELD)
+            shown = self.send()
+            self.assertEqual(len(self.sends()), sent, shown)
+            if sent:
+                self.forget()
+        both = overview(system=books(sale("d", 9_000), sale("s", 1)))
+        for spent, holdings in ((self.spent(pay="1000", tokens="900"), self.HELD),
+                                (self.spent(), ok(stablecoins=[], protocolTokens=[]))):
+            self.ledger(entries=[spent])
+            self.answers(both, previewBid=BID, placeBid=SENT, tokenHoldings=holdings)
+            shown = self.send()
+            self.assertIn("No bids for debt: the account has no stablecoins", shown)
+            self.assertIn("No bids for surplus: the account has no protocol tokens", shown)
+            self.assertEqual(self.sends(), [])
+
+    def test_an_auction_that_is_over_gets_no_bid_and_is_not_closed(self):
+        self.in_system(bid_for_debt=True, bid_for_surplus=True, keep_ledger=True)
+        self.answers(overview(system=books(sale("d", 9_000, status="covered"), sale("s", 1, status="closed"))),
+                     tokenHoldings=self.HELD)
+        self.send()
+        self.assertEqual(self.calls("previewBid", "previewCloseAuction"), [])
+
+    def test_the_ledger_is_kept_in_order(self):
+        self.in_system(keep_ledger=True)
+        everything = ("settle", "startDebt", "startSurplus")
+        for system, method, request, text in (
+                (books(sale("old", 400, closable=True), can=everything), "closeAuction",
+                 {"auctionId": "old", "agreed": {"auctionId": "old", "maximumFee": "50"}}, "close debt auction old"),
+                (books(can=everything), "startAuction",
+                 {"kind": "debt", "agreed": {"auctionId": "next", "maximumFee": "50"}}, "start a debt auction"),
+                (books(can=("settle", "startSurplus")), "settle",
+                 {"agreed": {"maximumFee": "50"}}, "settle bad debt with surplus: 300, which leaves 100"),
+                (books(can=("startSurplus",)), "startAuction",
+                 {"kind": "surplus", "agreed": {"auctionId": "next", "maximumFee": "50"}}, "start a surplus auction")):
+            self.answers(overview(system=system), previewSettle=SETTLING, previewStartAuction=STARTING,
+                         previewCloseAuction=CLOSING, settle=SENT, startAuction=SENT, closeAuction=SENT)
+            self.assertIn(f"Sent: {text}", self.send())
+            self.assertEqual(self.calls(*SENDS), [[method, {"feePayerId": PAYER, **request}]])
+            self.forget()
+
+    def test_a_dry_run_says_the_steps_of_the_ledger_and_sends_none(self):
+        self.in_system(keep_ledger=True, bid_for_debt=True)
+        self.answers(overview(system=books(sale("d", 400, closable=True), can=("settle",))), previewSettle=SETTLING,
+                     previewCloseAuction=CLOSING, previewBid={**BID, "collateral": "2400"}, tokenHoldings=self.HELD)
+        shown = self.run_tool()
+        for text in ("Would bid 600 stablecoins in debt auction d", "Would close debt auction d",
+                     "Would settle bad debt with surplus: 300"):
+            self.assertIn(text, shown)
+        self.assertEqual(self.sends(), [])
+        self.assertFalse(os.path.exists(self.state))
+
+    def test_crumbs_are_not_settled_unless_they_end_the_bad_debt(self):
+        self.in_system(keep_ledger=True)
+        for settled, after, sent in (("199", "1", 0), ("200", "1", 1), ("1", "0", 1)):
+            self.answers(overview(system=books(can=("settle",))), settle=SENT,
+                         previewSettle={**SETTLING, "settled": settled, "badDebtAfter": after})
+            shown = self.send()
+            self.assertEqual(len(self.sends()), sent, shown)
+            if sent:
+                self.forget()
+
+    def test_an_auction_that_may_be_refused_soon_is_not_started(self):
+        self.in_system(keep_ledger=True)
+        late = {**STARTING, "laterRefusals": [{"code": "too_little_bad_debt", "message": ""}]}
+        self.answers(overview(system=books(can=("startDebt", "settle"))), previewStartAuction=late, startAuction=SENT,
+                     previewSettle=SETTLING, settle=SENT)
+        self.assertIn("It could be refused by the time it is in", self.send())
+        self.assertEqual(self.sends(), ["settle"])
+
+    def test_the_ledger_has_its_own_share_of_the_fees(self):
+        # A quarter of 1000. What the price took is not in it, and a liquidation still goes.
+        self.in_system(keep_ledger=True)
+        view = overview([loan("debtor")], system=books(can=("settle",)))
+        for spent, liquidating, sent in (("200", False, ["settle"]), ("211", False, []), ("211", True, ["liquidate"])):
+            self.ledger(entries=[self.spent(fee=spent, kind="start-auction"), self.spent(fee="400", kind="price")])
+            self.answers(view, previewLiquidate=LIQUIDATION if liquidating else refused("position_healthy"),
+                         previewSettle=SETTLING, settle=SENT, liquidate=SENT)
+            shown = self.send()
+            self.assertEqual(self.sends(), sent, shown)
+            if sent:
+                self.forget()
+            else:
+                self.assertIn("Over a limit: settle", shown)
+
+    def test_a_race_for_a_step_is_lost_without_counting_as_a_revert(self):
+        self.in_system(keep_ledger=True)
+        view = overview(system=books(can=("startDebt",)))
+        for now in (refused("auction_open"), {**STARTING, "auctionId": "after"}):
+            self.ledger()
+            self.answers(view, previewStartAuction=STARTING, startAuction=SENT)
+            self.send()
+            self.answers(view, transactionStatus=REVERTED, previewStartAuction=now)
+            self.assertIn("somebody was quicker", self.send())
+            self.assertEqual(self.file("bot-ledger.json")["reverts"], 0)
+            self.answers(view, previewStartAuction=STARTING, startAuction=SENT)
+            self.assertIn("leaves it alone for a while", self.send())
+            self.assertEqual(self.sends(), [])
+
+    def test_what_an_older_bot_wrote_down_still_counts(self):
+        self.in_system(bid_for_surplus=True)
+        self.ledger(entries=[self.spent(pay="5")], paid="5")
+        self.answers(overview(system=books(surplus=sale("s", 1))), previewBid={**BID, "paid": "600"}, placeBid=SENT,
+                     tokenHoldings=self.HELD)
+        self.send()
+        ledger = self.file("bot-ledger.json")
+        self.assertEqual((ledger["paid"], ledger["paidTokens"], len(ledger["entries"])), ("5", "600", 2))
 
     # ── Never twice ──
 
