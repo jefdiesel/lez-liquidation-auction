@@ -6,6 +6,7 @@
 //   testnet-auction.mjs <app> bid <loan> <amount|rest>
 //   testnet-auction.mjs <app> claim <loan>
 //   testnet-auction.mjs <app> private-account <loan>          creates one and makes it able to hold the token
+//   testnet-auction.mjs <app> private-look <loan>             only what that step would cost; sends nothing
 //   testnet-auction.mjs <app> private-in|private-out <loan> <amount> [native]
 //   testnet-auction.mjs <app> private-bid <loan> <amount>
 //   testnet-auction.mjs <app> private-claim <loan>
@@ -260,6 +261,15 @@ const steps = {
     await app.holds("liqPrivateSendButton", "enabled", 700000);
     await send("liqPrivateSendButton", { proof: true });
     await shot("3-done");
+  },
+  // Only the wallet's own run of it: what it would cost, or why it is refused. Nothing is pressed
+  // that proves or sends.
+  async "private-look"() {
+    await openPrivate();
+    await app.shown("liqPrivatePrepare", 60000);
+    await app.holds("liqPrivateSendButton", "enabled", 300000);
+    await asExpected("liqPrivateSendButton");
+    await shot("private");
   },
   async "private-in"() { await move(true); },
   async "private-out"() { await move(false); },
