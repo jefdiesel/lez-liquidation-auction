@@ -245,6 +245,7 @@ fn handle_internal(input: &ReceiveInput) -> Response {
         Internal::DebtAuctionEnded { id, debt_returned } => {
             ledger::debt_auction_ended(input, ledger_state(input), id, debt_returned)
         }
+        Internal::AssertTokenChecked => ledger::assert_token_checked(input, &ledger_state(input)),
     }
 }
 

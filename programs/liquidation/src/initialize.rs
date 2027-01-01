@@ -95,6 +95,9 @@ pub(crate) fn initialize(
         )
 }
 
+/// In milliseconds.
+const ONE_YEAR: u64 = 365 * 24 * 60 * 60 * 1_000;
+
 const NO_SCHEDULE: PriceSchedule = PriceSchedule {
     initial_price: 0,
     step_ratio: 0,
@@ -117,6 +120,8 @@ const NO_AUCTIONS: AuctionTerms = AuctionTerms {
 /// - `"the surplus must leave room for the threshold and a lot"`: their sum would not fit.
 /// - `"the surplus price must fall to a floor above zero"`.
 /// - `"the debt auction's offer must rise to a cap"`.
+/// - `"an auction's price must reach its limit within a year"`: until then nobody can close it, and
+///   only one of each kind is open.
 /// - `"the tokens for a whole debt auction must fit"`.
 fn assert_usable(house: &House, terms: &AuctionTerms) {
     let token = terms.protocol_token_definition_id;
@@ -152,6 +157,11 @@ fn assert_usable(house: &House, terms: &AuctionTerms) {
     );
     require!(
         INVALID_INPUT,
+        terms.surplus_price.is_exhausted(ONE_YEAR) && terms.debt_price.is_exhausted(ONE_YEAR),
+        "an auction's price must reach its limit within a year"
+    );
+    require!(
+        INVALID_INPUT,
         terms.debt_price.at_limit(terms.debt_lot).is_some(),
         "the tokens for a whole debt auction must fit"
     );
@@ -179,6 +189,7 @@ pub(crate) fn initialize_house(input: &ReceiveInput, house: House) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use super::PriceSchedule;
     use crate::test_utils::*;
 
     fn message(house: House, auctions: Option<AuctionTerms>) -> Message {
@@ -323,6 +334,41 @@ mod tests {
                 ..terms
             }),
         );
+    }
+
+    /// A debt offer that hardly moves, and a surplus price that is at its floor after one step of
+    /// half a year and may be closed a step later: after a year exactly, or a moment too late.
+    #[test]
+    fn a_price_must_reach_its_limit_within_a_year() {
+        let terms = auction_terms();
+        let slow = AuctionTerms {
+            debt_price: PriceSchedule {
+                step_ratio: ONE + 1,
+                ..terms.debt_price
+            },
+            ..terms
+        };
+        let one_step = |step_milliseconds| {
+            let price = terms.surplus_price;
+            let limit = price.price_at(price.step_milliseconds);
+            AuctionTerms {
+                surplus_price: PriceSchedule {
+                    step_milliseconds,
+                    limit,
+                    ..price
+                },
+                ..terms
+            }
+        };
+        let half_a_year = 15_768_000_000;
+        let _ = initialize_with(house(), Some(one_step(half_a_year)));
+        for bad in [slow, one_step(half_a_year + 1)] {
+            let said = refusal(|| initialize_with(house(), Some(bad)));
+            assert!(
+                said.contains("must reach its limit within a year"),
+                "{said}"
+            );
+        }
     }
 
     #[test]

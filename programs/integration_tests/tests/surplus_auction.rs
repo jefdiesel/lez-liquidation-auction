@@ -188,7 +188,8 @@ fn a_lot_of_fees_is_sold_and_the_payment_is_burned() {
             INVALID_INPUT,
             "a minimum above the price",
         );
-        bid(&mut world, 0, trader, pay, whole).expect("the bid passes");
+        // The last bid is cut short, and then a minimum without any room is refused for rounding.
+        bid(&mut world, 0, trader, pay, whole - whole / 1_000).expect("the bid passes");
         burned += paid;
         sold += bought;
         assert_eq!(holding_balance(&world, trader.protocol_id()), had - paid);

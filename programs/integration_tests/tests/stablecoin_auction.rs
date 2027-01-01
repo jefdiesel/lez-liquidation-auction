@@ -1372,6 +1372,78 @@ fn receive(world: &mut World, holder: &mut PrivateAccount, definition: AccountId
     );
 }
 
+/// Nothing tells a private bidder that its credit can't land: the bid settles, the payment is
+/// burned, and the message waits for ever. So the program refuses the two cases it can see.
+#[test]
+fn a_private_payout_cannot_go_where_it_would_be_lost() {
+    let (mut world, user, [alice, _]) = open_auction();
+    let stable = definition_id(&world);
+    let collateral = world.collateral_definition;
+    let programs = catalog(&world);
+    let mut bidder = private_holder(&mut world, 100, stable);
+    PrivateCall::to(
+        token(&world, alice.stable_id()),
+        &token_core::Message::Transfer {
+            to: bidder.id(),
+            amount: 50_000_000,
+        },
+    )
+    .signer(&alice.stable)
+    .public(token(&world, alice.stable_id()))
+    .recover(&bidder)
+    .submit(&mut world.state, &programs)
+    .expect("alice funds the private bidder");
+    receive(&mut world, &mut bidder, stable, 50_000_000);
+    let good = private_holder(&mut world, 110, collateral);
+    let bad = private_holder(&mut world, 120, stable);
+    let lot = lot_id(&user);
+
+    for (what, recipient, change_to, passes) in [
+        ("its own paying account", &bidder, alice.stable_id(), false),
+        ("the account of the change", &good, good.id(), false),
+        (
+            "another account with stablecoin",
+            &bad,
+            alice.stable_id(),
+            true,
+        ),
+        (
+            "a holding of the collateral",
+            &good,
+            alice.stable_id(),
+            true,
+        ),
+    ] {
+        let state = world.state.clone();
+        let supply = total_supply(&world, stable);
+        let message = bid_message(&world, lot, 40_000_000, 0, recipient.id(), change_to);
+        let mut call = PrivateCall::to(Actor::new(bidder.id(), liquidation_id()), &message)
+            .authorized(&bidder)
+            .recover(recipient);
+        for actor in bid_actors(&world, lot) {
+            call = call.public(actor);
+        }
+        let result = call.submit(&mut world.state, &programs);
+        println!("to {what}: {result:?}");
+        let burned = supply - total_supply(&world, stable);
+        println!("burned {burned}");
+        let waiting = Pending::from(&world.state, 0)
+            .into_iter()
+            .rev()
+            .find(|message| message.is_for(recipient) && result.is_ok());
+        if let Some(waiting) = waiting {
+            let received = waiting
+                .receive(&world.state, recipient)
+                .submit(&mut world.state, &programs);
+            println!("received: {received:?}");
+            assert_eq!(received.is_ok(), what.starts_with("a holding"));
+        }
+        assert_eq!(result.is_ok(), passes, "to {what}");
+        assert_eq!(burned, if passes { 40_000_000 } else { 0 });
+        world.state = state;
+    }
+}
+
 /// A private bidder pays from a private holding, and the collateral goes to a private holding. No
 /// public actor answers it, so its proof predicts nothing the clock could change: it settles 0, 12
 /// and 60 seconds after it is proven, at the discount of the moment it settles.

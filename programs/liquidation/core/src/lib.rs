@@ -361,6 +361,8 @@ pub enum Internal {
     SurplusAuctionEnded { id: u64 },
     /// A debt auction to the ledger, once, when it ends: `debt_returned` is bad debt again.
     DebtAuctionEnded { id: u64, debt_returned: u128 },
+    /// Ledger to itself, last in its initialization: the protocol token must have answered.
+    AssertTokenChecked,
 }
 
 #[must_use]

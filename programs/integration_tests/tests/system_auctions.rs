@@ -40,7 +40,9 @@ use integration_tests::{
 };
 use lee::ValidatedStateDiff;
 use lee_core::account::{AccountId, Actor};
-use liquidation_core::{auction::ONE, compute_proceeds_pda, Message as LiquidationMessage};
+use liquidation_core::{
+    auction::ONE, compute_proceeds_pda, LiquidationState, Message as LiquidationMessage,
+};
 use liquidation_harness::*;
 use liquidation_methods::LIQUIDATION_ELF;
 use program_revert::INVALID_INPUT;
@@ -157,7 +159,9 @@ fn a_shortfall_is_paid_by_the_surplus_and_then_by_a_debt_auction() {
             INVALID_INPUT,
             "a minimum above the rate",
         );
-        bid_for_debt(&mut world, 0, trader, pay, whole).expect("the bid passes");
+        // The last bid is cut short, and then a minimum without any room is refused for rounding.
+        let minimum = whole - whole / 1_000;
+        bid_for_debt(&mut world, 0, trader, pay, minimum).expect("the bid passes");
         paid += spent;
         minted += bought;
         assert_eq!(holding_balance(&world, trader.stable_id()), had - spent);
@@ -183,6 +187,50 @@ fn a_shortfall_is_paid_by_the_surplus_and_then_by_a_debt_auction() {
     );
     start_debt_auction(&mut world).expect("the next lot gets its own auction");
     assert_eq!(ledger_of(&world).next_debt_auction, 2);
+}
+
+/// A known limit: the ledger hears of a shortfall when the collateral is gone. Until somebody buys
+/// the last few units, surplus above the threshold can be sold, although it will be missing later.
+#[test]
+fn a_few_unsold_units_hide_a_shortfall_until_somebody_buys_them() {
+    let (mut world, user, _, [alice, bob]) = indebted_world();
+    accrue(&mut world).expect("fees are minted");
+    let surplus = surplus_id(&world);
+    transfer(
+        &mut world,
+        &bob.stable,
+        surplus,
+        SURPLUS_THRESHOLD + SURPLUS_LOT,
+    )
+    .expect("a gift");
+    let lot = liquidate_at_quote(&mut world, &user, LOW_QUOTE);
+    let Some(LiquidationState::Auction(opened)) = liquidation_state(&world, lot) else {
+        panic!("an auction is open");
+    };
+    let rate = mul_div(opened.starting_price, ONE, ONE / 100 * 98);
+    let pay = mul_div(opened.remaining_collateral() - 3, ONE, rate);
+    bid_for_collateral(&mut world, lot, &bob, pay).expect("almost everything is sold");
+    let Some(LiquidationState::Auction(left)) = liquidation_state(&world, lot) else {
+        panic!("the auction is still open");
+    };
+    assert!((1..=5).contains(&left.remaining_collateral()));
+    assert_eq!(ledger_of(&world).bad_debt, 0);
+
+    // A lot of surplus leaves, and no more than what is above the threshold ever can.
+    start_surplus_auction(&mut world).expect("the ledger knows of no bad debt");
+    let had = holding_balance(&world, alice.stable_id());
+    bid_for_collateral(&mut world, lot, &alice, 1_000).expect("anybody ends it");
+    let cost = had - holding_balance(&world, alice.stable_id());
+    let hidden = ledger_of(&world).bad_debt;
+    println!("{cost} paid for the rest, {hidden} of bad debt was hidden");
+    assert!(cost <= 5 && hidden > DEBT_LOT);
+    assert_refused(
+        &start_surplus_auction(&mut world),
+        INVALID_INPUT,
+        "bad debt comes first",
+    );
+    settle(&mut world).expect("what is left of the surplus is burned");
+    assert!(ledger_of(&world).bad_debt < hidden);
 }
 
 /// At the cap a unit buys 4 tokens and no more, the auction still sells, and a step later anybody

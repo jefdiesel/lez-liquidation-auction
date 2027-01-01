@@ -9,7 +9,7 @@ use lee_core::account::AccountId;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    auction::{BidRefusal, Fill, Offer, ONE},
+    auction::{is_rate_kept, BidRefusal, Fill, Offer, ONE},
     price::PriceSchedule,
     AuctionStep,
 };
@@ -102,10 +102,7 @@ pub fn fill_surplus_bid(
         return Err(BidRefusal::BuysNothing);
     }
     // The minimum is for the whole offer, so a bid that is cut short has to give the same rate.
-    let minimum = product(offer.minimum_collateral, fill.paid)
-        .checked_div(U256::from(offer.pay))
-        .expect("the offer is above zero");
-    if U256::from(fill.collateral) < minimum {
+    if !is_rate_kept(offer, fill) {
         return Err(BidRefusal::BelowMinimum);
     }
     Ok(fill)
@@ -177,10 +174,10 @@ mod tests {
         let whole = |minimum| fill_surplus_bid(1_000, offer(100, minimum), 8 * ONE);
         assert_eq!(whole(12), fill(100, 12));
         assert_eq!(whole(13), Err(BidRefusal::BelowMinimum));
-        // Cut short at 400 of 800: half of the minimum is enough, rounded down.
+        // Cut short at 400 of 800: half of the minimum is enough, and not a part of a unit less.
         let cut = |minimum| fill_surplus_bid(50, offer(800, minimum), 8 * ONE);
-        assert_eq!(cut(101), fill(400, 50));
-        assert_eq!(cut(102), Err(BidRefusal::BelowMinimum));
+        assert_eq!(cut(100), fill(400, 50));
+        assert_eq!(cut(101), Err(BidRefusal::BelowMinimum));
     }
 
     #[test]

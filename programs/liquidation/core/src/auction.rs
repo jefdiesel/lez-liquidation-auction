@@ -131,7 +131,8 @@ pub struct Offer {
     /// Stablecoin units, the most the bidder pays.
     pub pay: u128,
     /// Collateral units, the least the bidder takes for the whole of `pay`. A bid that is cut
-    /// short has to give the same rate: at least `floor(minimum_collateral × paid / pay)`.
+    /// short has to give the same rate: `collateral / paid` of the fill is at least
+    /// `minimum_collateral / pay`, without rounding.
     pub minimum_collateral: u128,
 }
 
@@ -209,14 +210,17 @@ pub fn fill_bid(lot: Lot, offer: Offer, price: u128, discount: u128) -> Result<F
     if fill.collateral == 0 && fill.paid < lot.debt {
         return Err(BidRefusal::BuysNothing);
     }
-    let minimum = floor_div(
-        product(offer.minimum_collateral, fill.paid),
-        U256::from(offer.pay),
-    );
-    if U256::from(fill.collateral) < minimum {
+    if !is_rate_kept(offer, fill) {
         return Err(BidRefusal::BelowMinimum);
     }
     Ok(fill)
+}
+
+/// Whether `fill` gives at least the rate that `offer` asks for, in exact numbers. Rounding the
+/// scaled minimum down instead could take a payment worth almost one unit of what is bought and
+/// give nothing for it.
+pub(crate) fn is_rate_kept(offer: Offer, fill: Fill) -> bool {
+    product(fill.collateral, offer.pay) >= product(offer.minimum_collateral, fill.paid)
 }
 
 fn product(a: u128, b: u128) -> U256 {
@@ -343,6 +347,25 @@ mod tests {
         assert_eq!(at(10 * PERCENT), fill(138_888));
     }
 
+    /// A unit of collateral costs 1,000,000. The 900,000 that cover the debt buy none of it, which
+    /// only a bidder who asks for nothing accepts.
+    #[test]
+    fn a_minimum_is_not_rounded_down_to_nothing() {
+        let lot = Lot {
+            collateral: 5,
+            debt: 900_000,
+        };
+        let at = |minimum| fill_bid(lot, offer(1_000_000, minimum), ONE / 1_000_000, 0);
+        assert_eq!(at(1), Err(BidRefusal::BelowMinimum));
+        assert_eq!(
+            at(0),
+            Ok(Fill {
+                paid: 900_000,
+                collateral: 0
+            })
+        );
+    }
+
     #[test]
     fn the_last_bid_pays_no_more_than_the_debt() {
         let lot = Lot {
@@ -358,7 +381,7 @@ mod tests {
             })
         );
         assert_eq!(
-            fill_bid(lot, offer(100_000, 125_002), PRICE, 0),
+            fill_bid(lot, offer(100_000, 125_001), PRICE, 0),
             Err(BidRefusal::BelowMinimum)
         );
     }

@@ -56,9 +56,37 @@ pub(crate) fn initialize_ledger(input: &ReceiveInput, terms: SystemTerms) -> Res
         pending: definition.map(|_| LedgerStep::CheckProtocolToken),
     });
     match definition {
-        Some(definition) => ledger.send_sync(definition, &token_core::Message::ReadState),
+        Some(definition) => ledger
+            .send_sync(definition, &token_core::Message::ReadState)
+            .send_sync(ledger_actor(input), &Internal::AssertTokenChecked),
         None => ledger,
     }
+}
+
+/// At the ledger, from itself: a token program that does not answer must not leave the mint
+/// authority unchecked and the ledger waiting for ever.
+///
+/// # Failures
+/// - `"only the ledger may send this"`.
+/// - `"the ledger is waiting for an answer"`.
+pub(crate) fn assert_token_checked(input: &ReceiveInput, ledger: &Ledger) -> Response {
+    require!(
+        INVALID_INPUT,
+        input.from == Some(ledger_actor(input)),
+        "only the ledger may send this"
+    );
+    assert_idle(ledger);
+    Response::keep_state()
+}
+
+/// Nothing changes the books between a question and its answer. The stablecoin and the token
+/// program of this repository send nothing that could; another host might.
+fn assert_idle(ledger: &Ledger) {
+    require!(
+        INVALID_INPUT,
+        ledger.pending.is_none(),
+        "the ledger is waiting for an answer"
+    );
 }
 
 /// At the ledger, from anyone: park `step`, have the host mint its fees and ask the surplus holding
@@ -71,11 +99,7 @@ pub(crate) fn initialize_ledger(input: &ReceiveInput, terms: SystemTerms) -> Res
 /// - `"another surplus auction is open"`, `"another debt auction is open"`.
 /// - `"without a protocol token there are no such auctions"`.
 pub(crate) fn begin(mut ledger: Ledger, step: LedgerStep) -> Response {
-    require!(
-        INVALID_INPUT,
-        ledger.pending.is_none(),
-        "the ledger is waiting for an answer"
-    );
+    assert_idle(&ledger);
     match step {
         LedgerStep::CheckProtocolToken => {
             revert!(INVALID_INPUT, "the token is checked at initialization")
@@ -254,6 +278,7 @@ fn attach(response: Response, burned: Option<(SyncMessage, BadDebtSettled)>) -> 
 ///
 /// # Failures
 /// - `"only the auction itself may report its shortfall"`.
+/// - `"the ledger is waiting for an answer"`.
 pub(crate) fn report_shortfall(
     input: &ReceiveInput,
     mut ledger: Ledger,
@@ -267,6 +292,7 @@ pub(crate) fn report_shortfall(
         input.from == Some(own_actor(input, auction)),
         "only the auction itself may report its shortfall"
     );
+    assert_idle(&ledger);
     ledger.bad_debt = ledger
         .bad_debt
         .checked_add(shortfall)
@@ -283,6 +309,7 @@ pub(crate) fn report_shortfall(
 ///
 /// # Failures
 /// - `"only the open surplus auction may send this"`.
+/// - `"the ledger is waiting for an answer"`.
 pub(crate) fn surplus_auction_ended(input: &ReceiveInput, mut ledger: Ledger, id: u64) -> Response {
     let auction = compute_surplus_auction_pda(program_id(input), id);
     require!(
@@ -292,6 +319,7 @@ pub(crate) fn surplus_auction_ended(input: &ReceiveInput, mut ledger: Ledger, id
             && following(id) == ledger.next_surplus_auction,
         "only the open surplus auction may send this"
     );
+    assert_idle(&ledger);
     ledger.surplus_on_auction = 0;
     save(ledger)
 }
@@ -300,6 +328,7 @@ pub(crate) fn surplus_auction_ended(input: &ReceiveInput, mut ledger: Ledger, id
 ///
 /// # Failures
 /// - `"only the open debt auction may send this"`.
+/// - `"the ledger is waiting for an answer"`.
 pub(crate) fn debt_auction_ended(
     input: &ReceiveInput,
     mut ledger: Ledger,
@@ -315,6 +344,7 @@ pub(crate) fn debt_auction_ended(
             && following(id) == ledger.next_debt_auction,
         "only the open debt auction may send this"
     );
+    assert_idle(&ledger);
     ledger.debt_on_auction = 0;
     ledger.bad_debt = ledger
         .bad_debt
@@ -676,6 +706,12 @@ mod tests {
                 .to_program_event()
             )
         );
+        let said = refusal(|| {
+            let waiting = state(with(7, Some(LedgerStep::StartSurplusAuction)));
+            let from = Some(auction_actor());
+            run(ledger_actor(), from, false, Some(&waiting), &report)
+        });
+        assert!(said.contains("waiting for an answer"), "{said}");
         for from in [house_actor(), own(OWNER), ledger_actor()] {
             let said = refusal(|| sent(from));
             assert!(said.contains("only the auction itself"), "{said}");
@@ -722,6 +758,14 @@ mod tests {
             sent(&open, surplus_auction, &surplus),
             save(no_surplus.clone())
         );
+        let waiting = Ledger {
+            pending: Some(LedgerStep::Settle),
+            ..open.clone()
+        };
+        for (from, message) in [(debt_auction, &debt), (surplus_auction, &surplus)] {
+            let said = refusal(|| sent(&waiting, from, message));
+            assert!(said.contains("waiting for an answer"), "{said}");
+        }
         let older = Internal::DebtAuctionEnded {
             id: 2,
             debt_returned: 20,
@@ -784,8 +828,25 @@ mod tests {
         let checking = with(0, Some(LedgerStep::CheckProtocolToken));
         assert_eq!(
             created,
-            save(checking.clone()).send_sync(definition, &token_core::Message::ReadState)
+            save(checking.clone())
+                .send_sync(definition, &token_core::Message::ReadState)
+                .send_sync(ledger_actor(), &Internal::AssertTokenChecked)
         );
+        let assert = |from, ledger| {
+            let message = &Internal::AssertTokenChecked;
+            run(
+                ledger_actor(),
+                Some(from),
+                false,
+                Some(&state(ledger)),
+                message,
+            )
+        };
+        assert_eq!(assert(ledger_actor(), ledger()), Response::keep_state());
+        let said = refusal(|| assert(ledger_actor(), checking.clone()));
+        assert!(said.contains("waiting for an answer"), "{said}");
+        let said = refusal(|| assert(house_actor(), ledger()));
+        assert!(said.contains("only the ledger may send this"), "{said}");
         let says = |authority| {
             run(
                 ledger_actor(),

@@ -36,8 +36,16 @@ const GRANULARITY: u64 = 1;
 /// `token_program_id` is the bidder's word, which the auction checks: the seat has no state to
 /// compare it with.
 ///
+/// What is bought and what is paid are different tokens, and an account holds one. A payout to a
+/// public account of the wrong token fails the bid. One to a private account only leaves a message
+/// there, which can never be received, after the payment is burned. So the two cases that can be
+/// seen from here are refused; what another private account holds, nobody else can see.
+///
 /// # Failures
 /// - `"the bidder must authorize the bid"`.
+/// - `"what is bought cannot go to the account that pays"`.
+/// - `"what is bought and the change cannot go to the same account"`, even when there is no change
+///   yet: how much there is, is only known when the bid settles.
 pub(crate) fn pay_and_bid(
     input: &ReceiveInput,
     auction: AccountId,
@@ -48,6 +56,16 @@ pub(crate) fn pay_and_bid(
         INVALID_INPUT,
         input.is_authorized(),
         "the bidder must authorize the bid"
+    );
+    require!(
+        INVALID_INPUT,
+        bid.collateral_to != input.receiver.account_id,
+        "what is bought cannot go to the account that pays"
+    );
+    require!(
+        INVALID_INPUT,
+        bid.collateral_to != bid.change_to,
+        "what is bought and the change cannot go to the same account"
     );
     let holding = Actor::new(input.receiver.account_id, token_program_id);
     Response::keep_state()
@@ -314,6 +332,34 @@ mod tests {
     #[should_panic(expected = "the bidder must authorize the bid")]
     fn an_unsigned_bid_panics() {
         let _ = run(own(BIDDER), None, false, None, &message(200));
+    }
+
+    #[test]
+    fn a_payout_that_could_never_arrive_is_refused() {
+        for (collateral_to, change_to, expected) in [
+            (
+                BIDDER,
+                KEEPER,
+                "what is bought cannot go to the account that pays",
+            ),
+            (
+                KEEPER,
+                KEEPER,
+                "what is bought and the change cannot go to the same account",
+            ),
+        ] {
+            let message = Message::Bid {
+                auction: auction_id(),
+                token_program_id: TOKEN,
+                pay: 200,
+                minimum_collateral: 0,
+                collateral_to,
+                change_to,
+            };
+            let granted = [own(BIDDER), token(BIDDER)];
+            let said = refusal(|| run_granted(own(BIDDER), None, &granted, None, &message));
+            assert!(said.contains(expected), "{said}");
+        }
     }
 
     #[test]
