@@ -30,8 +30,8 @@ APPLIED = ok(transactionStatus="applied", feePaid="9")
 PENDING = ok(transactionStatus="pending", feePaid=None)
 
 
-def nonces(**values):
-    return ok(nonces=values, block=5)
+def nonces(block=5, **values):
+    return ok(nonces=values, block=block)
 
 
 class Cli(unittest.TestCase):
@@ -175,10 +175,37 @@ class Cli(unittest.TestCase):
                 "placeBid": [ok(transactionId="aa")]}
         self.answers({**sent, "transactionStatus": [ok(transactionStatus="reverted", feePaid="9")]})
         self.assertIn("Reverted: aa. Only the fee is gone: 9.", self.bid(answer="y\n", code=FAILED))
+        # Before it was signed, after it, and then one that took its place.
+        before, later = nonces(payer="1", purse="2"), {"payer": "2", "purse": "2"}
         self.answers({**sent, "transactionStatus": [PENDING],
-                      "accountNonces": [nonces(payer="1", purse="2"), nonces(payer="2", purse="2")]})
-        self.assertIn("Another transaction of the same", self.bid(answer="y\n", code=FAILED))
+                      "accountNonces": [before, before, *[nonces(block, **later) for block in range(6, 10)]]})
+        self.assertIn("Most likely it didn't go through", self.bid(answer="y\n", wait="20", code=UNKNOWN))
+        self.assertEqual(len(self.calls("accountNonces")), 6)
         self.assertIsNone(self.note())
+
+    def test_another_app_that_sends_first_does_not_make_it_a_dead_one(self):
+        # The payer's nonce moves between the note and the wallet's signature: ours has the next.
+        self.answers({"previewBid": [BID], "placeBid": [ok(transactionId="aa")],
+                      "transactionStatus": [PENDING],
+                      "accountNonces": [nonces(payer="1", purse="2"), nonces(9, payer="2", purse="2")]})
+        self.bid(answer="y\n", wait="0.3", code=UNKNOWN)
+        self.assertEqual(self.note()["nonces"]["payer"], "2")
+        self.bid(answer="y\n", code=UNKNOWN)
+        self.assertEqual(len(self.calls("placeBid")), 1)
+        self.answers({"transactionStatus": [APPLIED]})
+        self.assertIn("Done: aa", self.run_tool("status"))
+        # Without an id nobody can tell whose it was, and only the user drops the note.
+        self.answers({"previewBid": [BID], "placeBid": ["silence"],
+                      "accountNonces": [nonces(payer="1", purse="2"), nonces(9, payer="2", purse="2")]})
+        self.assertIn("may have gone through already", self.bid(answer="y\n", code=UNKNOWN))
+        self.assertIn("status --forget", self.run_tool("status", code=UNKNOWN))
+        self.assertIsNotNone(self.note())
+
+    def test_the_most_that_is_shown_is_the_most_that_is_signed(self):
+        self.answers({"previewBid": [BID], "accountNonces": [nonces(payer="1", purse="2")],
+                      "placeBid": [ok(transactionId="aa")], "transactionStatus": [APPLIED]})
+        self.assertIn("Never more than 5000.", self.bid("--maximum-fee", "5000", answer="y\n"))
+        self.assertEqual(self.calls("placeBid")[0][1]["agreed"], {"maximumFee": "5000"})
 
     def test_a_proof_is_waited_for(self):
         fee = {**FEE, "enforced": False}

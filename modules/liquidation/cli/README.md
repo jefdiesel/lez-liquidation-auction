@@ -42,4 +42,4 @@ Before it sends, the tool writes a note, and it sends nothing else until the net
 | 0 | It worked. |
 | 1 | Refused, or failed, or reverted. After a revert only the fee is gone. |
 | 2 | Wrong usage, or another run is sending. |
-| 3 | Nobody knows yet what came of it. `status` asks again. |
+| 3 | Nobody knows for sure what came of it. `status` asks again. Look with `list` before you send it again. |

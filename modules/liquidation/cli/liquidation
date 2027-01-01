@@ -15,12 +15,15 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 MODULE = "liquidation_module"
 DONE, FAILED, USAGE, UNKNOWN = 0, 1, 2, 3
 # A preview reads the network and runs the programs. A private one syncs the wallet first.
 CALL_SECONDS = 1500
-PROOF_SECONDS = 2 * 3600
+PROOF_SECONDS = 4 * 3600 + 600
+# How many blocks a node may be behind with a receipt.
+BLOCKS_BEHIND = 3
 RATIO_ONE = 1_000_000_000
 
 EXPLAIN = {
@@ -135,8 +138,11 @@ class Note:
             os.unlink(name)
         return True
 
-    def clear(self):
+    def clear(self, note=None):
+        """Drops the note, unless another run has written its own there since."""
         try:
+            if note is not None and (self.read() or {}).get("id") != note.get("id"):
+                return
             os.unlink(self.path)
         except FileNotFoundError:
             pass
@@ -238,7 +244,7 @@ class Action:
             ids.append(preview["ownerId"])
         return sorted(set(ids))
 
-    def show(self, preview):
+    def show(self, preview, most=None):
         if self.kind == "liquidate":
             say(f"Seizes {preview['collateralSeized']} collateral for {preview['debtToCover']} debt.")
             say(f"You get {preview['reward']}. It opens auction {preview['auctionId']}.")
@@ -253,7 +259,7 @@ class Action:
             say(f"The owner {preview['ownerId']} signs, and everyone can see that.")
         if fee := preview.get("fee"):
             say(f"Network fee: about {fee['expected']}."
-                + (f" Never more than {fee['maximum']}." if fee.get("enforced", True)
+                + (f" Never more than {most or fee['maximum']}." if fee.get("enforced", True)
                    else f" The wallet holds {fee['held']} and, if the network's price rises during"
                         " the proof, more. This tool can't cap it."))
         elif error := preview.get("feeError"):
@@ -280,6 +286,23 @@ def preview_only(module, action, options):
     return FAILED
 
 
+def look_at_nonces(module, notes, note):
+    """Whether an account that signed has moved on since the module took the transaction, and the
+    block that says so. It signs with the nonces of that moment, which another app can have moved
+    after the note was written. So the first ones read afterwards count."""
+    now = module.read("accountNonces", {"accountIds": list(note["nonces"])})
+    moved = {account: nonce for account, nonce in now["nonces"].items()
+             if int(nonce) > int(note["nonces"][account])}
+    if moved and not note.get("after"):
+        note["maybeIn"] = True
+    if not note.get("after"):
+        note["nonces"].update(moved)
+        note["after"] = True
+        notes.write(note)
+        return False, now["block"]
+    return bool(moved), now["block"]
+
+
 def outcome(module, notes, note):
     """What is known about it: applied, reverted, unsent, settled or None."""
     if note.get("proofId") and not note.get("transactionId"):
@@ -298,19 +321,17 @@ def outcome(module, notes, note):
         status = module.read("transactionStatus", {"transactionId": transaction})
         if status["transactionStatus"] != "pending":
             return status["transactionStatus"], status
-    before = note.get("nonces") or {}
-    if before:
-        now = module.read("accountNonces", {"accountIds": list(before)})["nonces"]
+    if note.get("nonces"):
         # Good for one nonce of each of its signers: with a later one it can't wait any more.
-        if any(int(now[account]) > int(nonce) for account, nonce in before.items()):
-            return "settled", {}
+        moved, block = look_at_nonces(module, notes, note)
+        if moved:
+            return "settled", {"block": int(block)}
     return None, {}
 
 
 def settle_note(module, notes, seconds):
     """Waits for the last transaction. Clears its note as soon as it can't change any more."""
     deadline = time.monotonic() + seconds
-    passed = 0
     while True:
         note = notes.read()
         if note is None:
@@ -320,31 +341,40 @@ def settle_note(module, notes, seconds):
         except Failure as failure:
             known, status = None, {"reason": failure.code}
         if known == "applied":
-            notes.clear()
+            notes.clear(note)
             say(f"Done: {note['transactionId']}. Fee paid: {status.get('feePaid') or '?'}.")
             return DONE
         if known == "unsent":
-            notes.clear()
+            notes.clear(note)
             print(f"The proof was made, and nothing was sent: {status['reason']}.", file=sys.stderr)
             return FAILED
         if known == "reverted":
-            notes.clear()
+            notes.clear(note)
             print(f"Reverted: {note['transactionId']}. Only the fee is gone:"
                   f" {status.get('feePaid') or '?'}.", file=sys.stderr)
             return FAILED
-        passed = passed + 1 if known == "settled" else 0
-        # Its receipt can come from a node that is a little behind.
-        if passed >= 3 and note.get("transactionId"):
-            notes.clear()
-            print(f"Didn't go through: {note['transactionId']}. Another transaction of the same"
-                  " account came first.", file=sys.stderr)
-            return FAILED
+        # Its receipt can come from a node that is a few blocks behind.
+        if known == "settled" and note.get("transactionId"):
+            if "passedAt" not in note:
+                note["passedAt"] = status["block"]
+                notes.write(note)
+            if status["block"] >= note["passedAt"] + BLOCKS_BEHIND:
+                notes.clear(note)
+                print(f"No receipt for {note['transactionId']}, and another transaction of the same"
+                      " account has come since. Most likely it didn't go through. Look with `list`"
+                      " before you send it again.", file=sys.stderr)
+                return UNKNOWN
         if known == "settled" and not note.get("transactionId"):
-            notes.clear()
+            notes.clear(note)
             print("One of its accounts was used since, so it can't go through any more, or it did."
                   " Look with `list` before you send it again.", file=sys.stderr)
             return UNKNOWN
-        if time.monotonic() >= deadline and not passed:
+        if time.monotonic() >= deadline:
+            if note.get("maybeIn") and not note.get("transactionId"):
+                print("One of its accounts was used after the note was written, by this transaction or"
+                      " by another. It may have gone through already. Look with `list`, and drop the"
+                      " note with `status --forget` once you know.", file=sys.stderr)
+                return UNKNOWN
             print(f"Nobody knows yet what came of the last one ({note['kind']}"
                   f" {note.get('transactionId') or 'without a transaction id'}). `status` asks again."
                   " Nothing else is sent until then.", file=sys.stderr)
@@ -366,7 +396,7 @@ def wait_for_proof(module, notes, note, proof):
         except Failure as failure:
             if failure.code == "proof_not_found" or failure.code == "submission_unknown":
                 break
-            notes.clear()
+            notes.clear(note)
             raise
         else:
             lost = 0
@@ -391,9 +421,9 @@ def send(module, action, options):
     if not preview.get("fee"):
         action.show(preview)
         raise Failure(preview.get("feeError") or "dry_run_failed", preview)
-    action.show(preview)
     fee = preview["fee"]
     most = fee["maximum"] if options.maximum_fee is None else str(options.maximum_fee)
+    action.show(preview, most)
     if int(fee["held"]) > int(most):
         raise Failure("fee_rose")
     if not options.yes:
@@ -409,7 +439,7 @@ def send(module, action, options):
     agreed = {key: preview[key] for key in action.agreed_keys} | {"maximumFee": most}
     request = dict(action.request, agreed=agreed)
     nonces = module.read("accountNonces", {"accountIds": action.signers(preview)})["nonces"]
-    note = {"kind": action.kind, "nonces": nonces, "poll": options.poll}
+    note = {"id": uuid.uuid4().hex, "kind": action.kind, "nonces": nonces, "poll": options.poll}
     if not notes.claim(note):
         return usage("Another run of this tool is sending. Wait for it, or ask with `status`.")
     try:
@@ -418,7 +448,7 @@ def send(module, action, options):
         if failure.code == "submission_unknown":
             return settle_note(module, notes, options.wait)
         # Everything else is said before it is handed over.
-        notes.clear()
+        notes.clear(note)
         raise
     except NoAnswer as lost:
         print(f"No answer: {lost}", file=sys.stderr)
