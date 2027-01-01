@@ -123,7 +123,7 @@ async function paidBy(name) {
     return number.toString(16).padStart(64, "0");
   })();
   const chosen = async () => (await app.state("backend.feePayerId")).toLowerCase() === hex;
-  if (await chosen()) return;
+  // Also when it pays already: the app may only show it because the chosen one has too little.
   await app.evaluate(await app.shown("liquidationApp"), `(function () { runtime.watch(backend.setFeePayer("${hex}"), function () {}, function () {}); return true; }).call(this)`);
   await app.until("the fee payer", chosen, 60000);
 }

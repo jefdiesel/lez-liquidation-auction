@@ -1,0 +1,322 @@
+[
+ {
+  "action": "private-account",
+  "app": "bidder",
+  "loan": "Eu65HeYtotgxRXjB58NViSQPmGufxFncyeRo9EQLh5th",
+  "state": "done",
+  "error": "",
+  "seconds": 250,
+  "handedOver": 233,
+  "id": "57758d9625238c9dde7f8df83c6dcb5ff573699bcbbd21ed647502bd8d2b5f5c",
+  "receipt": {
+   "success": true,
+   "fee": {
+    "gas_exec": 425713,
+    "gas_stor": 235969,
+    "fee_base": 5293456,
+    "tip": 0,
+    "refund": 31904
+   }
+  },
+  "block": 37840,
+  "before": {
+   "nonce": 5,
+   "own": "253689935",
+   "own-stable": "249976803",
+   "private": [
+    {
+     "native": "0",
+     "otherToken": false
+    }
+   ],
+   "fees": "56288904"
+  },
+  "after": {
+   "nonce": 6,
+   "own": "253689935",
+   "own-stable": "249976803",
+   "private": [
+    {
+     "native": "0",
+     "otherToken": false,
+     "stablecoins": "0"
+    }
+   ],
+   "fees": "50995448"
+  },
+  "time": "2027-01-01T11:46:50.890Z"
+ },
+ {
+  "action": "private-in",
+  "app": "bidder",
+  "loan": "Eu65HeYtotgxRXjB58NViSQPmGufxFncyeRo9EQLh5th",
+  "amount": "40000000",
+  "state": "done",
+  "error": "",
+  "seconds": 325,
+  "handedOver": 200,
+  "id": "6371589b2d5b868c73b538c4d6b6ac99c6056d1009b92c3806d282295b768f99",
+  "receipt": {
+   "success": true,
+   "fee": {
+    "gas_exec": 425643,
+    "gas_stor": 236036,
+    "fee_base": 5955111,
+    "tip": 0,
+    "refund": 35730
+   }
+  },
+  "block": 37844,
+  "before": {
+   "nonce": 6,
+   "own": "253689935",
+   "own-stable": "249976803",
+   "private": [
+    {
+     "native": "0",
+     "otherToken": false,
+     "stablecoins": "0"
+    }
+   ],
+   "fees": "50995448"
+  },
+  "after": {
+   "nonce": 7,
+   "own": "253689935",
+   "own-stable": "209976803",
+   "private": [
+    {
+     "native": "0",
+     "otherToken": false,
+     "stablecoins": "40000000"
+    }
+   ],
+   "fees": "45040337"
+  },
+  "time": "2027-01-01T11:52:28.085Z"
+ },
+ {
+  "action": "private-in",
+  "app": "bidder",
+  "loan": "Eu65HeYtotgxRXjB58NViSQPmGufxFncyeRo9EQLh5th",
+  "amount": "26000000",
+  "state": "done",
+  "error": "",
+  "seconds": 391,
+  "handedOver": 170,
+  "id": "4adeb1c0f233d8194e2244fb3419e547041333083f40e3557ea092c9f05e6913",
+  "receipt": {
+   "success": true,
+   "fee": {
+    "gas_exec": 409764,
+    "gas_stor": 235661,
+    "fee_base": 5808825,
+    "tip": 0,
+    "refund": 0
+   }
+  },
+  "block": 37848,
+  "before": {
+   "nonce": 7,
+   "own": "253689935",
+   "own-stable": "209976803",
+   "private": [
+    {
+     "native": "0",
+     "otherToken": false,
+     "stablecoins": "40000000"
+    }
+   ],
+   "fees": "45040337"
+  },
+  "after": {
+   "nonce": 8,
+   "own": "253689935",
+   "own-stable": "209976803",
+   "private": [
+    {
+     "native": "26000000",
+     "otherToken": false,
+     "stablecoins": "40000000"
+    }
+   ],
+   "fees": "13231512"
+  },
+  "time": "2027-01-01T11:59:10.464Z"
+ },
+ {
+  "action": "private-bid-again",
+  "app": "bidder",
+  "loan": "Eu65HeYtotgxRXjB58NViSQPmGufxFncyeRo9EQLh5th",
+  "amount": "40000000",
+  "state": "done",
+  "error": "",
+  "seconds": 731,
+  "handedOver": 259,
+  "id": "d47f9086f8bfae1040a2d53cb63012245c353b6b431e9edf903db2e6ce6ebb25",
+  "receipt": {
+   "success": true,
+   "fee": {
+    "gas_exec": 546277,
+    "gas_stor": 238349,
+    "fee_base": 6277008,
+    "tip": 0,
+    "refund": 3923130
+   }
+  },
+  "block": 37872,
+  "before": {
+   "nonce": 8,
+   "own": "253689935",
+   "own-stable": "209976803",
+   "private": [
+    {
+     "native": "26000000",
+     "otherToken": false,
+     "stablecoins": "40000000"
+    }
+   ],
+   "fees": "20231512"
+  },
+  "after": {
+   "nonce": 8,
+   "own": "309242451",
+   "own-stable": "209976803",
+   "private": [
+    {
+     "native": "15799862",
+     "otherToken": false,
+     "stablecoins": "0"
+    }
+   ],
+   "fees": "20231512"
+  },
+  "time": "2027-01-01T12:28:07.870Z"
+ },
+ {
+  "action": "bid",
+  "app": "bidder",
+  "loan": "Eu65HeYtotgxRXjB58NViSQPmGufxFncyeRo9EQLh5th",
+  "amount": "rest",
+  "state": "done",
+  "error": "",
+  "seconds": 272,
+  "handedOver": 12,
+  "id": "4595df8ee96c0c7c95eb6e29c1f572e71f98e3d9bec4818fab97eb8d35836c22",
+  "receipt": {
+   "success": true,
+   "fee": {
+    "gas_exec": 174000,
+    "gas_stor": 1269,
+    "fee_base": 1402152,
+    "tip": 0,
+    "refund": 348000
+   }
+  },
+  "block": 37874,
+  "before": {
+   "nonce": 8,
+   "own": "309242451",
+   "own-stable": "209976803",
+   "fees": "20231512"
+  },
+  "after": {
+   "nonce": 9,
+   "own": "531454715",
+   "own-stable": "49975220",
+   "fees": "18829360"
+  },
+  "time": "2027-01-01T12:32:54.508Z"
+ },
+ {
+  "action": "private-account",
+  "app": "keeper",
+  "loan": "Eu65HeYtotgxRXjB58NViSQPmGufxFncyeRo9EQLh5th",
+  "state": "done",
+  "error": "",
+  "seconds": 456,
+  "handedOver": 232,
+  "id": "59892b5a40e2ff7d79309613e91eb71c1c5b06e298be0e9d71664efb3bedb416",
+  "receipt": {
+   "success": true,
+   "fee": {
+    "gas_exec": 424935,
+    "gas_stor": 235969,
+    "fee_base": 5287232,
+    "tip": 0,
+    "refund": 30344
+   }
+  },
+  "block": 37882,
+  "before": {
+   "nonce": 5,
+   "chest": "0",
+   "private": [
+    {
+     "native": "0",
+     "otherToken": false
+    }
+   ],
+   "fees": "19827808"
+  },
+  "after": {
+   "nonce": 6,
+   "chest": "0",
+   "private": [
+    {
+     "collateral": "0",
+     "native": "0",
+     "otherToken": false
+    }
+   ],
+   "fees": "14540576"
+  },
+  "time": "2027-01-01T12:41:40.379Z"
+ },
+ {
+  "action": "private-claim",
+  "app": "keeper",
+  "loan": "Eu65HeYtotgxRXjB58NViSQPmGufxFncyeRo9EQLh5th",
+  "state": "done",
+  "error": "",
+  "seconds": 266,
+  "handedOver": 203,
+  "id": "a74e9a5b8a8c89ee893346950a76ab8e142bfaf94ce2ab482f3d9a01d0e42e18",
+  "receipt": {
+   "success": true,
+   "fee": {
+    "gas_exec": 466190,
+    "gas_stor": 235969,
+    "fee_base": 5617272,
+    "tip": 0,
+    "refund": 112856
+   }
+  },
+  "block": 37901,
+  "before": {
+   "nonce": 3,
+   "chest": "0",
+   "private": [
+    {
+     "collateral": "0",
+     "native": "0",
+     "otherToken": false
+    }
+   ],
+   "fees": "25000000"
+  },
+  "after": {
+   "nonce": 4,
+   "chest": "0",
+   "private": [
+    {
+     "collateral": "7235239",
+     "native": "0",
+     "otherToken": false
+    }
+   ],
+   "fees": "19382728"
+  },
+  "time": "2027-01-01T12:59:51.201Z"
+ }
+]
