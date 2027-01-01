@@ -795,6 +795,21 @@ LOGOS_TEST(a_proof_that_was_not_sent_says_why_and_one_from_before_a_restart_is_u
     LOGOS_ASSERT_EQ(f.module.proofStatus(LogosMap::object()).at("error"), json("bad_request"));
 }
 
+// A transaction changed the account a moment ago, and the wallet hasn't read that block yet. Without
+// the blocks there is no trial run and no proof.
+LOGOS_TEST(a_private_bid_runs_with_the_state_on_the_network_or_not_at_all) {
+    PrivateFixture f;
+    f.wallet().on_chain = f.wallet().private_accounts;
+    f.wallet().private_accounts[fixture::BIDDER_HEX]["actor_states"] = json::array();
+    f.wallet().away = true;
+    LOGOS_ASSERT_EQ(f.module.previewBid(f.privateBid()).at("error"), json("private_sync_failed"));
+    LOGOS_ASSERT_EQ(f.module.placeBid(f.privateBid()).at("error"), json("private_sync_failed"));
+    LOGOS_ASSERT(f.wallet().dry_runs.empty() && f.wallet().submissions.empty());
+    f.wallet().away = false;
+    LOGOS_ASSERT(f.module.placeBid(f.privateBid()).contains("proofId"));
+    LOGOS_ASSERT_EQ(f.wallet().submissions.size(), std::size_t{1});
+}
+
 LOGOS_TEST(what_a_private_account_cannot_do_is_refused_before_a_proof) {
     PrivateFixture f;
     const auto bid = [&](const char* key, const json& value) {
@@ -926,6 +941,13 @@ LOGOS_TEST(a_claim_to_a_private_account_is_public_but_for_the_account) {
     PrivateFixture f;
     f.wallet().balance = "4000000";
     f.makePrivate(fixture::REWARD, fixture::REWARD_HEX);
+    // Made able to hold the collateral a moment ago: every claim below needs that, the first one too.
+    const auto ready = f.wallet().private_accounts;
+    const auto behind = [&] {
+        f.wallet().on_chain = ready;
+        f.wallet().private_accounts[fixture::REWARD_HEX]["actor_states"] = json::array();
+    };
+    behind();
     f.wallet().dry_run_reply = dryRun(nullptr).dump();
     const LogosMap request{{"auctionId", fixture::AUCTION}, {"toId", fixture::REWARD}, {"feePayerId", fixture::PAYER}};
     const auto owner = f.module.previewClaim(request).at("ownerId");
@@ -937,6 +959,7 @@ LOGOS_TEST(a_claim_to_a_private_account_is_public_but_for_the_account) {
     LOGOS_ASSERT_EQ(f.module.claimCollateral(request).at("refusals").at(0).at("code"), json("fee_payer_short"));
     LOGOS_ASSERT(f.wallet().submissions.empty());
     f.wallet().balance = "4000000";
+    behind();
     const auto claimed = f.module.claimCollateral(request);
     LOGOS_ASSERT_EQ(claimed.at("status"), json("ok"));
     LOGOS_ASSERT(claimed.contains("proofId"));

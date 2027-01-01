@@ -44,6 +44,7 @@ EXPLAIN = {
     "preview_changed": "The numbers changed since the preview.",
     "price_stale": "The price of the collateral is too old.",
     "private_payer_missing": "A private bid pays its own fee, or the payer would be named beside it.",
+    "private_sync_failed": "The wallet couldn't read the newest blocks, and its private accounts may be out of date. Nothing was sent. Try again later.",
     "wallet_busy": "The wallet is making a proof. Try again when it is done.",
     "wallet_unavailable": "The wallet isn't open, or has no accounts.",
 }

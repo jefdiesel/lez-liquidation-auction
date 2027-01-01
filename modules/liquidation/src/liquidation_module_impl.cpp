@@ -437,6 +437,9 @@ LogosMap LiquidationModuleImpl::privateAccounts(const LogosMap& request, const s
         if (!value.is_string() || name.size() < 2 || name.compare(name.size() - 2, 2, "Id") != 0) continue;
         const auto id = normalizeAccountId(value.get<std::string>());
         if (owned.count(id) == 0 || !added.insert(id).second) continue;
+        // The wallet learns what a transaction did to a private account when it reads the blocks.
+        // Until then it would run, and prove, with a state that is no longer there.
+        if (found.empty()) syncPrivate();
         found.push_back({{"id", id}, {"actorStates", privateAccount(id).at("actor_states")}});
     }
     return found;
