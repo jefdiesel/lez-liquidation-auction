@@ -84,6 +84,14 @@ char *liquidation_preview_bid(const char *request_json);
 char *liquidation_preview_claim(const char *request_json);
 
 /**
+ * Previews a record of the price or its publication and builds its submission plan.
+ *
+ * # Safety
+ * `request_json` must be null or point to a live NUL-terminated byte string.
+ */
+char *liquidation_preview_price(const char *request_json);
+
+/**
  * Previews an empty holding of one of the two tokens and builds its submission plan.
  *
  * # Safety

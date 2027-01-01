@@ -215,6 +215,7 @@ COMPONENTS = [
     e2e("oracle-module"),
     e2e("liquidation-module"),
     e2e("liquidation-module-private"),
+    e2e("liquidation-module-bot"),
     {
         "kind": "single",
         "name": "integration",

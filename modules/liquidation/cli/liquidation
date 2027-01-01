@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Lists, previews and sends liquidations, bids and claims through liquidation_module.
+"""Lists, previews and sends liquidations, bids and claims through liquidation_module, and keeps
+the price going.
 
 It needs a running logoscore with lez_core (its wallet open) and liquidation_module loaded, and
 talks to it with logosctl. Amounts are whole numbers in the token's smallest unit.
@@ -43,8 +44,13 @@ EXPLAIN = {
     "position_healthy": "This loan is not at risk.",
     "preview_changed": "The numbers changed since the preview.",
     "price_stale": "The price of the collateral is too old.",
+    "price_window_differs": "The price is of another window or source than LIQUIDATION_PRICE_WINDOW_MS and LIQUIDATION_PRICE_SOURCE_PROGRAM_ID name.",
+    "price_window_missing": "logoscore was started without LIQUIDATION_PRICE_WINDOW_MS, the window of the price.",
     "private_payer_missing": "A private bid pays its own fee, or the payer would be named beside it.",
     "private_sync_failed": "The wallet couldn't read the newest blocks, and its private accounts may be out of date. Nothing was sent. Try again later.",
+    "record_first": "The last record is too old to publish from. Record the price first.",
+    "recorded_already": "The last record is too recent: another one now would change nothing.",
+    "too_few_records": "An average needs two records. Record the price first.",
     "wallet_busy": "The wallet is making a proof. Try again when it is done.",
     "wallet_unavailable": "The wallet isn't open, or has no accounts.",
 }
@@ -163,14 +169,20 @@ def say(message=""):
     print(message, flush=True)
 
 
-def explain(failure):
-    reply = failure.reply
-    codes = [refusal.get("code", "") for refusal in reply.get("refusals") or []] or [failure.code]
-    for code, refusal in zip(codes, reply.get("refusals") or [{}]):
+def reasons(failure):
+    """Why it failed: a line for each refusal, and the wallet's own words."""
+    reply, lines = failure.reply, []
+    for refusal in reply.get("refusals") or [{"code": failure.code}]:
+        code = refusal.get("code", "")
         text = EXPLAIN.get(code) or refusal.get("message") or ""
-        print(f"{code}: {text}" if text else code, file=sys.stderr)
+        lines.append(f"{code}: {text}" if text else code)
     if reason := reply.get("reason") or reply.get("feeErrorMessage"):
-        print(f"  {reason}", file=sys.stderr)
+        lines.append(f"  {reason}")
+    return lines
+
+
+def explain(failure):
+    print("\n".join(reasons(failure)), file=sys.stderr)
 
 
 def percent(value, one=10**27):
@@ -221,7 +233,7 @@ def list_all(module, options):
 
 
 class Action:
-    """One of the three things that can be sent."""
+    """One of the things that can be sent."""
 
     def __init__(self, kind, options):
         self.kind = kind
@@ -231,6 +243,7 @@ class Action:
                     "collateralToId": "collateral_to", "changeToId": "change_to",
                     "minimumCollateral": "minimum"},
             "claim": {"auctionId": "auction", "toId": "to"},
+            "price": {"step": "step"},
         }[kind]
         self.request = {key: str(getattr(options, name)) for key, name in given.items()
                         if getattr(options, name) is not None}
@@ -240,6 +253,7 @@ class Action:
             "liquidate": ("previewLiquidate", "liquidate", ("auctionId", "reward")),
             "bid": ("previewBid", "placeBid", ()),
             "claim": ("previewClaim", "claimCollateral", ("auctionId", "collateral")),
+            "price": ("previewUpdatePrice", "updatePrice", ()),
         }[kind]
 
     def signers(self, preview):
@@ -260,6 +274,18 @@ class Action:
                 f" {self.request.get('minimumCollateral') or preview['suggestedMinimum']}.")
             say("The price only falls. If others bid first, you get what is left at no worse a rate,"
                 " or nothing happens.")
+        elif self.kind == "price":
+            age = int(preview["chainTime"]) - int(preview["publishedAt"])
+            say(f"The price was published {age // 1000} s ago. It counts for"
+                f" {int(preview['maximumPriceAgeMilliseconds']) // 1000} s.")
+            if self.request["step"] == "record":
+                say(f"Adds the live price to the {preview['records']} records of the average.")
+            else:
+                say(f"Publishes the average of {preview['records']} records.")
+            if updated := preview["sourceUpdatedAt"]:
+                say(f"Its source last moved {(int(preview['chainTime']) - int(updated)) // 1000} s ago.")
+            else:
+                say("Its source never moved since it was made.")
         else:
             say(f"Sends {preview['collateral']} collateral to {self.request['toId']}.")
             say(f"The owner {preview['ownerId']} signs, and everyone can see that.")
@@ -338,7 +364,25 @@ def outcome(module, notes, note):
         moved, block = look_at_nonces(module, notes, note)
         if moved:
             return "settled", {"block": int(block)}
+        return None, {"block": int(block)}
     return None, {}
+
+
+def verdict(module, notes, note):
+    """What is known about it now: applied, reverted, unsent, overtaken, used or None. Drops the note
+    as soon as that can't change any more."""
+    known, status = outcome(module, notes, note)
+    if known == "settled" and not note.get("transactionId"):
+        known = "used"
+    elif known == "settled":
+        # Its receipt can come from a node that is a few blocks behind.
+        if "passedAt" not in note:
+            note["passedAt"] = status["block"]
+            notes.write(note)
+        known = "overtaken" if status["block"] >= note["passedAt"] + BLOCKS_BEHIND else None
+    if known:
+        notes.clear(note)
+    return known, status
 
 
 def settle_note(module, notes, seconds):
@@ -353,37 +397,27 @@ def settle_note(module, notes, seconds):
                   " Ask there what came of it. Nothing else is sent until then.", file=sys.stderr)
             return UNKNOWN
         try:
-            known, status = outcome(module, notes, note)
+            known, status = verdict(module, notes, note)
         except Failure as failure:
             known, status = None, {"reason": failure.code}
             if time.monotonic() >= deadline:
                 explain(failure)
         if known == "applied":
-            notes.clear(note)
             say(f"Done: {note['transactionId']}. Fee paid: {status.get('feePaid') or '?'}.")
             return DONE
         if known == "unsent":
-            notes.clear(note)
             print(f"The proof was made, and nothing was sent: {status['reason']}.", file=sys.stderr)
             return FAILED
         if known == "reverted":
-            notes.clear(note)
             print(f"Reverted: {note['transactionId']}. Only the fee is gone:"
                   f" {status.get('feePaid') or '?'}.", file=sys.stderr)
             return FAILED
-        # Its receipt can come from a node that is a few blocks behind.
-        if known == "settled" and note.get("transactionId"):
-            if "passedAt" not in note:
-                note["passedAt"] = status["block"]
-                notes.write(note)
-            if status["block"] >= note["passedAt"] + BLOCKS_BEHIND:
-                notes.clear(note)
-                print(f"No receipt for {note['transactionId']}, and another transaction of the same"
-                      " account has come since. Most likely it didn't go through. Look with `list`"
-                      " before you send it again.", file=sys.stderr)
-                return UNKNOWN
-        if known == "settled" and not note.get("transactionId"):
-            notes.clear(note)
+        if known == "overtaken":
+            print(f"No receipt for {note['transactionId']}, and another transaction of the same"
+                  " account has come since. Most likely it didn't go through. Look with `list`"
+                  " before you send it again.", file=sys.stderr)
+            return UNKNOWN
+        if known == "used":
             print("One of its accounts was used since, so it can't go through any more, or it did."
                   " Look with `list` before you send it again.", file=sys.stderr)
             return UNKNOWN
@@ -426,6 +460,33 @@ def wait_for_proof(module, notes, note, proof):
     return False
 
 
+def note_of(module, action, preview, **more):
+    """The note of what is about to be sent, with the nonces its signers have now."""
+    signers = module.read("accountNonces", {"accountIds": action.signers(preview)})
+    return {"id": uuid.uuid4().hex, "kind": action.kind, "nonces": signers["nonces"], "block": signers["block"],
+            "private": signers.get("privateIds", []), "session": module.session, **more}
+
+
+def hand_over(module, notes, note, action, preview, most):
+    """Has the module send what the note, which is written by now, is about. False if it isn't known
+    whether it did. Raises, without the note, if it didn't."""
+    agreed = {key: preview[key] for key in action.agreed_keys} | {"maximumFee": most}
+    try:
+        reply = module.call(action.method, dict(action.request, agreed=agreed))
+    except Failure as failure:
+        if failure.code == "submission_unknown":
+            return False
+        # Everything else is said before it is handed over.
+        notes.clear(note)
+        raise
+    except NoAnswer as lost:
+        print(f"No answer: {lost}", file=sys.stderr)
+        return False
+    note.update({key: reply[key] for key in ("proofId", "transactionId") if reply.get(key)})
+    notes.write(note)
+    return True
+
+
 def send(module, action, options):
     notes = Note(options.state)
     if notes.read() is not None:
@@ -457,33 +518,14 @@ def send(module, action, options):
             return FAILED
     if action.kind == "bid":
         action.request.setdefault("minimumCollateral", preview["suggestedMinimum"])
-    agreed = {key: preview[key] for key in action.agreed_keys} | {"maximumFee": most}
-    request = dict(action.request, agreed=agreed)
-    signers = module.read("accountNonces", {"accountIds": action.signers(preview)})
-    note = {"id": uuid.uuid4().hex, "kind": action.kind, "nonces": signers["nonces"],
-            "private": signers.get("privateIds", []), "session": module.session, "poll": options.poll}
+    note = note_of(module, action, preview, poll=options.poll)
     if not notes.claim(note):
         return usage("Another run of this tool is sending. Wait for it, or ask with `status`.")
-    try:
-        reply = module.call(action.method, request)
-    except Failure as failure:
-        if failure.code == "submission_unknown":
-            return settle_note(module, notes, options.wait)
-        # Everything else is said before it is handed over.
-        notes.clear(note)
-        raise
-    except NoAnswer as lost:
-        print(f"No answer: {lost}", file=sys.stderr)
+    if not hand_over(module, notes, note, action, preview, most):
         return settle_note(module, notes, options.wait)
-    if proof := reply.get("proofId"):
-        note["proofId"] = proof
-        notes.write(note)
-        if not wait_for_proof(module, notes, note, proof):
-            print("What came of the proof isn't known.", file=sys.stderr)
-            return settle_note(module, notes, 0)
-    else:
-        note["transactionId"] = reply["transactionId"]
-        notes.write(note)
+    if not note.get("transactionId") and not wait_for_proof(module, notes, note, note["proofId"]):
+        print("What came of the proof isn't known.", file=sys.stderr)
+        return settle_note(module, notes, 0)
     say(f"Sent: {note['transactionId']}")
     return settle_note(module, notes, options.wait)
 
@@ -513,15 +555,20 @@ def amount(text):
     return int(text)
 
 
-def arguments():
-    parser = argparse.ArgumentParser(prog="liquidation", description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+def connection(parser):
+    """Where the module is, and where the note is kept."""
     parser.add_argument("--logosctl", default=os.environ.get("LOGOSCTL", "logosctl"))
     parser.add_argument("--session", default=os.environ.get("LOGOSCORE_CONFIG_DIR"),
                         help="logoscore's config dir")
     parser.add_argument("--state", default=os.environ.get("LIQUIDATION_CLI_STATE") or os.path.join(
         os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "liquidation-cli"),
         help="where the note about the last transaction is kept")
+
+
+def arguments():
+    parser = argparse.ArgumentParser(prog="liquidation", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    connection(parser)
     commands = parser.add_subparsers(dest="command", required=True)
 
     listing = commands.add_parser("list", help="loans, the riskiest first, and auctions")
@@ -539,20 +586,24 @@ def arguments():
             into.add_argument("--collateral-to", required=True, help="public collateral holding")
             into.add_argument("--change-to", help="public stablecoin holding; the bidder if left out")
             into.add_argument("--minimum", type=amount, help="the least collateral for all of --pay")
+        elif kind == "price":
+            into.add_argument("step", choices=("record", "publish"),
+                              help="add the live price to the records, or publish their average")
         else:
             into.add_argument("auction")
             into.add_argument("--to", required=True, help="holding that gets the collateral")
         into.add_argument("--payer", required=payer, help="the account that pays the network fee")
 
-    preview = commands.add_parser("preview", help="what one of the three would do, sending nothing")
+    preview = commands.add_parser("preview", help="what one of these would do, sending nothing")
     previews = preview.add_subparsers(dest="kind", required=True)
-    for kind in ("liquidate", "bid", "claim"):
+    for kind in ("liquidate", "bid", "claim", "price"):
         shown = previews.add_parser(kind)
         fields(shown, kind, False)
         shown.add_argument("--json", action="store_true")
         sender = commands.add_parser(kind, help={"liquidate": "open the auction of a risky loan",
                                                  "bid": "buy collateral",
-                                                 "claim": "send the owner what is left"}[kind])
+                                                 "claim": "send the owner what is left",
+                                                 "price": "record the price, or publish it"}[kind])
         fields(sender, kind, True)
         sender.add_argument("--yes", action="store_true", help="don't ask")
         sender.add_argument("--maximum-fee", type=amount)

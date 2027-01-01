@@ -33,6 +33,8 @@ constexpr char PROGRAM_IMAGES_ENV[] = "LIQUIDATION_PROGRAM_IMAGES";
 constexpr char START_BLOCK_ENV[] = "LIQUIDATION_START_BLOCK";
 // The most rows of a kind that the library lists besides the wallet's own.
 constexpr std::size_t LONG_LIST = 200;
+constexpr char PRICE_WINDOW_ENV[] = "LIQUIDATION_PRICE_WINDOW_MS";
+constexpr char PRICE_SOURCE_ENV[] = "LIQUIDATION_PRICE_SOURCE_PROGRAM_ID";
 constexpr char SEQUENCER_ENV[] = "LIQUIDATION_SEQUENCER_RPC_URL";
 
 // Proving takes minutes, and on a slow device much longer.
@@ -378,6 +380,26 @@ LogosMap LiquidationModuleImpl::previewBid(const LogosMap& request) {
 
 LogosMap LiquidationModuleImpl::previewClaim(const LogosMap& request) {
     return preview(liquidation_preview_claim, Kind::Claim, request);
+}
+
+// The house names the account of the price. Its address is made from the window and the source,
+// which the account doesn't tell, and the library checks that these make it.
+LogosMap LiquidationModuleImpl::withFeed(const LogosMap& request) {
+    if (!request.is_object()) throw Failure("bad_request");
+    json input = request;
+    input["priceWindow"] = setting(PRICE_WINDOW_ENV);
+    if (input["priceWindow"] == "") throw Failure("price_window_missing");
+    input.erase("priceSourceProgram");
+    if (const auto program = setting(PRICE_SOURCE_ENV); !program.empty()) input["priceSourceProgram"] = program;
+    return input;
+}
+
+LogosMap LiquidationModuleImpl::previewUpdatePrice(const LogosMap& request) {
+    return guarded([&] { return preview(liquidation_preview_price, Kind::Price, withFeed(request)); });
+}
+
+LogosMap LiquidationModuleImpl::updatePrice(const LogosMap& request) {
+    return guarded([&] { return submit(liquidation_preview_price, Kind::Price, withFeed(request)); });
 }
 
 LogosMap LiquidationModuleImpl::previewPrepareHolding(const LogosMap& request) {
@@ -877,9 +899,11 @@ void LiquidationModuleImpl::addDryRun(LogosMap& preview, const LogosMap& plan, c
     const bool private_payer = owned.count(payer) != 0;
     preview["fee"] = nullptr;
     preview["feeError"] = "";
-    // The programs allow these, but they only cost a proof and a fee.
+    // The programs allow these, but they only cost a fee, and some a proof.
+    static const std::set<std::string> useless{"holding_exists", "nothing_moved", "recorded_already",
+                                               "too_few_records"};
     for (const auto& refusal : preview.at("refusals"))
-        if (refusal.at("code") == "holding_exists" || refusal.at("code") == "nothing_moved") return;
+        if (useless.count(jsonString(refusal, "code")) != 0) return;
     const json reply = sendPlan(plan, payer, true, "", owned);
     const json report = reply.value("dry_run", json());
     auto reason = jsonString(report, "revert_reason");

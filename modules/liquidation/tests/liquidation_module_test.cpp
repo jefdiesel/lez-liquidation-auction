@@ -675,6 +675,95 @@ LOGOS_TEST(a_running_auction_has_nothing_to_claim) {
     LOGOS_ASSERT_EQ(preview.at("refusals").at(0).at("code"), json("auction_running"));
 }
 
+LOGOS_TEST(the_price_is_kept_going_at_the_oracle_of_the_house) {
+    constexpr char SOURCE[] = "FtqnBt9FQwdmrNj74YHDftevs5ZSQNBTitWR4w2pKECB";
+    constexpr char OBSERVATIONS[] = "3MyYh9LwZ5hYz7fjASyatNTpLt62XZWWefZ8d4xT2Fxb";
+    constexpr char ORACLE[] = "BGEodgYeK6XQQT1fETKYnt3z4aFbVMPka1yDJsn7ou8R";
+    constexpr std::uint64_t WINDOW = 614'400'000, INTERVAL = WINDOW / 2048;
+    Fixture f;
+    const auto request = [](const char* step) {
+        return LogosMap{{"step", step}, {"feePayerId", fixture::PAYER}};
+    };
+    LOGOS_ASSERT_EQ(f.module.previewUpdatePrice(request("record")).at("error"), json("price_window_missing"));
+    ScopedEnvironment window{"LIQUIDATION_PRICE_WINDOW_MS", "614400000"};
+
+    // The fixture's price is four minutes old by its clock, and has this source.
+    const auto stored = f.sequencer.accounts.at(fixture::FEED).at("data").at("actor_states").at(ORACLE);
+    const auto price = stored.get<std::vector<std::uint8_t>>();
+    const std::vector<std::uint8_t> source(price.begin() + 89, price.begin() + 121);
+    std::uint64_t published = 0;
+    for (int byte = 7; byte >= 0; --byte) published = published << 8 | price.at(81 + byte);
+    const auto now = published + 240'000;
+    const auto put = [](std::vector<std::uint8_t>& bytes, std::uint64_t value, int size) {
+        for (int byte = 0; byte < size; ++byte) bytes.push_back(static_cast<std::uint8_t>(value >> 8 * byte));
+    };
+    const auto store = [&](const char* id, const std::vector<std::uint8_t>& state) {
+        f.sequencer.accounts[id] = {{"nonce", 0}, {"data", {{"actor_states", {{ORACLE, state}}}}}};
+    };
+    // The live tick: of a key, never updated, with nothing pending.
+    std::vector<std::uint8_t> live{0, 1};
+    live.insert(live.end(), source.begin(), source.end());
+    put(live, 0, 4 + 8 + 1);
+    store(SOURCE, live);
+    const auto records = [&](const std::vector<std::uint64_t>& times) {
+        std::vector<std::uint8_t> state{1};
+        for (int id = 0; id < 2; ++id) state.insert(state.end(), source.begin(), source.end());
+        put(state, WINDOW, 8);
+        put(state, times.size(), 4);
+        put(state, times.size(), 8);
+        put(state, 0, 4);
+        put(state, 2048, 4);
+        for (std::size_t entry = 0; entry < 2048; ++entry) {
+            put(state, entry < times.size() ? times[entry] : 0, 8);
+            put(state, 0, 8);
+        }
+        store(OBSERVATIONS, state);
+    };
+
+    records({now - INTERVAL});
+    auto preview = f.module.previewUpdatePrice({{"step", "record"}});
+    LOGOS_ASSERT_EQ(preview.at("status"), json("ok"));
+    LOGOS_ASSERT_EQ(preview.at("accepted"), json(true));
+    LOGOS_ASSERT_EQ(preview.at("records"), json("1"));
+    LOGOS_ASSERT_EQ(preview.at("intervalMilliseconds"), json("300000"));
+    LOGOS_ASSERT_EQ(preview.at("publishedAt"), json(std::to_string(published)));
+    LOGOS_ASSERT_EQ(preview.at("priceFeedId"), json(fixture::FEED));
+    LOGOS_ASSERT_EQ(preview.at("priceSourceId"), json(SOURCE));
+    LOGOS_ASSERT(preview.at("sourceUpdatedAt").is_null());
+    LOGOS_ASSERT(!preview.contains("plan") && f.wallet().dry_runs.empty());
+
+    const auto sent = f.module.updatePrice(request("record"));
+    LOGOS_ASSERT_EQ(sent.at("transactionId"), json(TX));
+    // Three accounts, none of which signs; only the payer does.
+    const auto recorded = f.wallet().submissions.back();
+    LOGOS_ASSERT_EQ(recorded.accounts.size(), std::size_t{3});
+    LOGOS_ASSERT(recorded.grants == std::vector<bool>(3, false));
+    LOGOS_ASSERT_EQ(recorded.payer, std::string(fixture::PAYER_HEX));
+
+    // The program takes this one and does nothing. So the wallet's run finds no fault, and it isn't sent.
+    const auto idle = f.module.updatePrice(request("publish"));
+    LOGOS_ASSERT_EQ(idle.at("error"), json("refused"));
+    LOGOS_ASSERT_EQ(idle.at("refusals").at(0).at("code"), json("too_few_records"));
+    records({now - INTERVAL, now - 1});
+    LOGOS_ASSERT_EQ(f.module.updatePrice(request("record")).at("refusals").at(0).at("code"),
+                    json("recorded_already"));
+    LOGOS_ASSERT_EQ(f.wallet().submissions.size(), std::size_t{1});
+    const auto publication = f.module.updatePrice(request("publish"));
+    LOGOS_ASSERT_EQ(publication.at("transactionId"), json(TX));
+    LOGOS_ASSERT_EQ(f.wallet().submissions.back().accounts.size(), std::size_t{4});
+
+    LOGOS_ASSERT_EQ(f.module.updatePrice(request("forget")).at("error"), json("bad_request"));
+    LOGOS_ASSERT_EQ(f.module.updatePrice({{"step", "record"}}).at("error"), json("invalid_fee_payer"));
+    LOGOS_ASSERT_EQ(f.module.updatePrice("record").at("error"), json("bad_request"));
+    ScopedEnvironment other{"LIQUIDATION_PRICE_WINDOW_MS", "614400001"};
+    // What the request says of it doesn't count.
+    auto forged = request("record");
+    forged["priceWindow"] = "614400000";
+    LOGOS_ASSERT_EQ(f.module.updatePrice(forged).at("error"), json("price_window_differs"));
+    ScopedEnvironment bad{"LIQUIDATION_PRICE_WINDOW_MS", "a week"};
+    LOGOS_ASSERT_EQ(f.module.updatePrice(request("record")).at("error"), json("invalid_price_window"));
+}
+
 LOGOS_TEST(an_answer_that_never_came_is_not_a_failure) {
     Fixture f;
     const auto answered = [&](const std::string& error) {

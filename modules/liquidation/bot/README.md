@@ -1,0 +1,107 @@
+# The liquidator bot
+
+`liquidation-bot` watches the loans of one stablecoin, opens the auction of those that can be liquidated, and earns the reward for it. It also keeps the price going, because on an old price no loan can be liquidated. It can bid in the auctions, which is off unless you switch it on.
+
+**A first version: not audited, not for real funds.** It is reference software: run it as it is, or change it. It has no right that others don't have. Anybody can liquidate with the [command line tool](../cli/README.md), an app or a bot of their own, and nothing depends on this one.
+
+It needs Python 3.9 or newer on Linux or macOS and nothing else. Everything goes through [`liquidation_module`](../README.md) in a headless `logoscore`: the bot is no client of the chain, and has no key.
+
+## Start
+
+Start `logoscore` with both modules and an open wallet, as the [command line tool](../cli/README.md#before-the-first-use) describes, and with the window of the price feed:
+
+```sh
+export LIQUIDATION_PRICE_WINDOW_MS=614400000        # of the testnet deployment
+```
+
+Give the bot a wallet of its own, with little in it: only that money is at risk. Copy [`example.json`](example.json), put your accounts and limits in it, and look at what it would do:
+
+```sh
+modules/liquidation/bot/liquidation-bot --config bot.json
+```
+
+That is a dry run. It sends nothing and writes no file, and it can run beside a bot that sends. When you agree with what it says:
+
+```sh
+modules/liquidation/bot/liquidation-bot --config bot.json --send
+```
+
+Ctrl-C or `SIGTERM` stops it after the step it is in. `--once` does one round and ends, for a timer. `--session`, `--state` and `--logosctl` are the command line tool's.
+
+## What a round does
+
+1. If the last transaction isn't settled, it asks what came of it, and does nothing else.
+2. **The price.** When the price has used up half of the time it counts for, the bot records the live price, and publishes the average in a later round. This needs no list of loans, so nothing that holds up the list holds it up.
+3. It reads new blocks for some seconds, and then the list of loans. A list that lacks some loans is good enough for the ones in it: each was read from the chain and is previewed again. Only the list of a node that fell behind isn't used.
+4. **Liquidations**, the riskiest loan first. It sends only if the reward is worth more than the most the fee can be, and your margin.
+5. **Bids**, if switched on: the best discount first, and only with a gain over the feed's price of that moment.
+
+It sends at most one transaction a round, and each only after a preview that ran the programs in the wallet.
+
+## Settings
+
+A JSON file. Accounts are in base58. Amounts are whole numbers in the token's smallest unit, best in quotes. A name that isn't in this table stops the bot, so that a limit with a typing error isn't one that is missing.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `payer` | required | The public account that pays every fee. |
+| `fee_per_transaction`, `fee_per_day` | required | The most one fee can be, and all of them in any 24 hours. |
+| `fee_token_value` | required | What one smallest unit of the fee's token is worth to you, in smallest units of the stablecoin, such as `"0.25"`. Nothing on the chain says it. `"0"` takes fees as free. |
+| `margin` | required | How many stablecoins a liquidation or a bid must bring beyond the fee. |
+| `liquidate` | `true` | |
+| `reward_to` | required to liquidate | The public collateral account that gets the rewards. |
+| `keep_price` | `true` | |
+| `refresh_price_at_percent` | 50 | How much of its time the price may use up before the bot refreshes it, 1 to 90. |
+| `record_every_seconds` | 0 | Record the live price this often too, for a better average. Each costs a fee. 0: only before a publication. |
+| `price_fee_per_day` | half of `fee_per_day` | How much of `fee_per_day` the price may use, so that something is left for liquidations. |
+| `maximum_source_age_seconds` | 86400 | Don't publish when the price's source hasn't moved for this long. 0: don't look. |
+| `bid` | `false` | |
+| `bidder`, `collateral_to`, `change_to` | the first two required to bid | The public stablecoin account that pays, the one for the collateral, and the one for the change: the bidder if left out. |
+| `minimum_discount_percent` | required to bid | Such as `"5"`. |
+| `pay_per_transaction`, `pay_per_day`, `pay_in_total` | required to bid | The most stablecoins in one bid, in any 24 hours, and ever, counted in the `--state` folder. |
+| `seconds_between_rounds` | 15 | |
+| `reverts_before_stop` | 3 | How many reverts in a row that nothing explains stop the bot. |
+| `patience_seconds`, `patience_blocks` | 900, 10 | How long a transaction without any trace is waited for: both. |
+
+## What it costs and what you can lose
+
+- **Fees**, of transactions that went through and of ones that didn't. A liquidation that somebody else wins first still costs its fee, and so does one whose borrower repays at the last moment. Choose a margin that pays for the races you lose: with one equal rival, that is about every second one. After a lost race the bot leaves that loan alone for a minute, then for two, four and so on, up to an hour. A record of the price can be for nothing too: two bots that record at the same time both pay, and one of the records does nothing.
+- **Keeping the price going earns nothing.** It is the price of being able to liquidate. Each refresh takes at least two transactions, and the margin of a liquidation doesn't count them.
+- **Rewards are in collateral, and fees are in the network's own token.** The bot doesn't sell the one or buy the other, so the payer runs empty in time, also when the bot earns. It then says `fee_payer_short`. The bot takes the feed's price for the collateral, and an average is late when the price falls fast.
+- **Bids turn stablecoins into collateral.** If the collateral falls afterwards, or the feed was wrong, you lose the difference, up to the three limits for bids.
+
+The limits hold for the bot and its `--state` folder. They know nothing of what you send with other tools, and a new folder starts at zero. What is being sent counts at the most it can cost until its outcome is known, and stays there if that is never known. So the bot can stop early at a limit, not late. The fee limits hold on the chain as well: no transaction is signed for more.
+
+## What it never does
+
+- Send without `--send`.
+- Send a second transaction while it doesn't know what came of the first. The note about it is on the disk before the transaction is handed over, so a crash or a power cut doesn't change that. It is the command line tool's note, and with the same `--state` each waits for the other. A transaction without any trace after `patience_seconds` and `patience_blocks` is dropped and counts as spent: the next one uses the same nonce, so the network can take only one of the two. A bid isn't dropped. There the bot waits until you have looked and called `liquidation status --forget`.
+- Go on when `reverts_before_stop` transactions in a row reverted and nothing explains it. It ends with exit code 1, and starts again only with `--clear-reverts`. A race it lost doesn't count: after a revert it previews the same thing again, and if that is refused now, or would open another auction, somebody was quicker.
+- Run twice with the same payer or bidder, or the same `--state`, on one computer and user. It can't see a bot on another computer: don't give two the same wallet.
+- Pay from a private account.
+- Refresh a price whose source stands still. The oracle dates an average by the moment it is published, not by how old the source is. Without this check a bot would keep a dead feed looking new, and loans would be liquidated on it. `maximum_source_age_seconds` is that check. A source that never moved since it was made counts as standing still, and that is how the testnet deployment's is.
+- Choose what to trust. It believes the module, the module believes the node, and the feed is the house's.
+
+It doesn't claim collateral for anybody. It doesn't send the stablecoin's `RefreshGlobals` either. After seven days without any use of the stablecoin, its fees and its redemption price stand still until somebody does something with it. The module has no method for that yet. Settling a shortfall and starting the auctions of surplus and debt aren't built yet. `DUTIES` in the program is the place for them.
+
+## When it stops or does nothing
+
+It says why, once for as long as it stays so.
+
+| It says | What it means |
+| --- | --- |
+| `price_window_missing`, `price_window_differs` | `LIQUIDATION_PRICE_WINDOW_MS` wasn't set when `logoscore` started, or isn't the window of this feed. |
+| The price still can't be published after 3 records | An average can be published only for four recording intervals after the last record, and the interval is the window divided by 2048. If the blocks are further apart than that, no bot can keep this feed going. |
+| The list lacks something | The bot goes on with the loans it knows. The debt of private accounts is never in the list, so with one of those around it always says `debt_unlisted`. The [module's README](../README.md#how-it-finds-the-loans) explains each kind. |
+| What was spent today isn't known | `bot-ledger.json` in the `--state` folder is damaged. Without it the limits would mean nothing. |
+
+Exit codes: 0 told to stop, or `--once` is done; 1 it stopped itself, or the round of `--once` failed; 2 wrong settings, or another bot has this wallet.
+
+## Test
+
+```bash
+python3 -m unittest discover modules/liquidation/bot/tests
+LEZ_DIR=<LEZ checkout> e2e/run.sh liquidation-module-bot
+```
+
+The first tests every decision against a stand-in for the module. The second runs the bot against a local sequencer with three loans, of which one goes bad: [`e2e/README.md`](../../../e2e/README.md).

@@ -2,7 +2,7 @@
 
 `liquidation_module` 0.1 gives Logos applications the collateral auctions of one stablecoin deployment, through `lez_core` 0.8.1 at the revision `flake.nix` pins. It lists the loans by how close they are to liquidation, shows the auctions, previews a liquidation, a bid and a claim, and sends them through the connected wallet.
 
-**A first version: not audited, not for real funds.** Not in this version: debt and surplus auctions and a bot ([plan](../../docs/liquidation/next-auctions-and-bot.md)). Bids can be paid from a private account and claims can go to one; see [Private accounts](#private-accounts). The [command line tool](cli/README.md) uses this module.
+**A first version: not audited, not for real funds.** Not in this version: debt and surplus auctions ([plan](../../docs/liquidation/next-auctions-and-bot.md)). Bids can be paid from a private account and claims can go to one; see [Private accounts](#private-accounts). The [command line tool](cli/README.md) and the [liquidator bot](bot/README.md) use this module.
 
 The C++ adapter holds the settings and talks to the wallet. Its Rust library, `liquidation_ffi`, reads the chain, computes every amount with `liquidation_core`, `stablecoin_core` and `twap_oracle_core`, and encodes the messages.
 
@@ -17,9 +17,11 @@ Set these on the module host.
 | `LIQUIDATION_SEQUENCER_RPC_URL` | The sequencer's endpoint. Default: the one the wallet is configured with. Required when the wallet runs its own sequencer. It must be the network the wallet is on. Basic Auth credentials go in the URL. The wallet's own are read only for receipts and nonces, and only when its configuration names the same URL. |
 | `LIQUIDATION_WALLET_CONFIG` | The path of the wallet's configuration, when it is not in the wallet's usual place. |
 | `LIQUIDATION_PROGRAM_IMAGES` | The image IDs of programs, `address=image` separated by commas, the image in lowercase hex. A private transaction runs the code of the programs on this device, and code with another image than the one listed is refused. The programs of the testnet deployment below are known without it. For any other deployment, list them. |
+| `LIQUIDATION_PRICE_WINDOW_MS` | The window of the house's price feed, in milliseconds. Needed only to keep the price going: the house names the account of the price, and that doesn't tell its window. The module checks that the two belong together. |
+| `LIQUIDATION_PRICE_SOURCE_PROGRAM_ID` | The program of the feed's source, if that is a program's account, such as a pool. Leave it out for a source that is a key. Needed only to keep the price going. |
 | `LIQUIDATION_DEBUG` | Any value prints unexpected adapter errors. |
 
-For the deployment on Logos's public testnet: program `6yBK3JRxATvSmQfEqoiniEa1zPvEeLfTGX4cYZ9rRN6s`, start block `33392`.
+For the deployment on Logos's public testnet: program `6yBK3JRxATvSmQfEqoiniEa1zPvEeLfTGX4cYZ9rRN6s`, start block `33392`, price window `614400000`.
 
 ## How it finds the loans
 
@@ -68,6 +70,7 @@ Every reply has `status` and `error`: `ok` and an empty string, or `error` and a
 | `previewLiquidate({positionId, rewardToId, feePayerId?})` | `collateralSeized`, `reward`, `collateralForSale`, `debtToCover`, `startingPrice`, `nonce` and the `auctionId` it would open. For a block up to `laterMilliseconds` from now, by the chain's clock or this device's, whichever is ahead (this device's by a day at most): `debtToCoverAtMost`, and `laterRefusals`, what could refuse it by then although nothing does now. Both hold if a stability fee or redemption price that has stopped starts again meanwhile. |
 | `previewBid({auctionId, bidderId, pay, collateralToId, minimumCollateral?, changeToId?, rivalPay?, feePayerId?})` | `paid`, `collateral`, `change`, `minimumCollateral`, `suggestedMinimum`, `auction`, and `afterRival`: the same bid after someone else's of `rivalPay`. |
 | `previewClaim({auctionId, toId, feePayerId?})` | `collateral` and the `ownerId` that signs. |
+| `previewUpdatePrice({step, feePayerId?})` | One step of keeping the price going: `step` is `record` or `publish`. See [The price](#the-price). `records`, `recordedAt`, `recordableFrom`, `publishableUntil`, `publishedAt`, `expiresAt`, `windowMilliseconds`, `intervalMilliseconds`, `maximumPriceAgeMilliseconds`, `priceSourceId`, and `sourceUpdatedAt`: when the source last moved, `null` if never since it was made. |
 | `transactionStatus({transactionId})` | `transactionStatus`: `pending`, `applied` or `reverted`, and `feePaid`. Pending is also the answer for a transaction the sequencer does not know. |
 | `accountNonces({accountIds, privateIds?})` | `nonces` by the ids they were asked for, the chain's `block`, and which of them are private (`privateIds`). Give those back when you ask later: with another wallet open it is then an error, and not a question to the network. A transaction is good for one nonce of each signer, so these tell when it can't be waiting any more. |
 | `tokenHoldings({accountIds})` | `collateral` and `stablecoins`: which of the accounts hold these tokens, with `id` and `balance`, the largest first. `unreadAccounts` names the accounts that couldn't be read; any other that is left out holds neither. If none can be read, the call fails. |
@@ -75,7 +78,7 @@ Every reply has `status` and `error`: `ok` and an empty string, or `error` and a
 | `previewPrepareHolding({accountId, asset, feePayerId?})`, `prepareHolding` | An empty holding of `collateral` or `stablecoins` on an account of the wallet, private ones included. An account holds one token only. |
 | `previewMoveTokens({fromId, toId, asset, amount, feePayerId?})`, `moveTokens` | Moves `collateral`, `stablecoins` or `native`, the network's own token, between accounts. |
 | `proofStatus({proofId})` | What came of a transaction that this device proves: `state` is `proving`, `sent` with the `transactionId`, or `failed` with the error. `seconds` is how long it has taken. |
-| `liquidate`, `placeBid`, `claimCollateral` | The same requests, with `feePayerId`, sent. The reply is the preview it was sent with, and `transactionId`. `placeBid` needs `minimumCollateral`. `agreed` is optional: what the user saw, see [Sending](#sending). |
+| `liquidate`, `placeBid`, `claimCollateral`, `updatePrice` | The same requests, with `feePayerId`, sent. The reply is the preview it was sent with, and `transactionId`. `placeBid` needs `minimumCollateral`. `agreed` is optional: what the user saw, see [Sending](#sending). |
 
 A loan has `collateral`, `debt`, `collateralizationRatio`, `estimatedReward`, `liquidatable` and `health`: how far its ratio is above the line, where 1000000000 is exactly at the line and less can be liquidated. Loans are sorted by it, riskiest first. `health` is null when the engine takes no liquidations from this program. `liquidatable` is about the loan alone: check `blockers` as well, which stop every liquidation, for example a stale price or a frozen engine.
 
@@ -91,6 +94,7 @@ A preview has `accepted` and `refusals`, each a `code` and the program's own mes
 | This position | `position_not_found`, `position_healthy`, `invalid_reward_holding` |
 | A bid | `auction_over`, `nothing_offered`, `buys_nothing`, `below_minimum`, `insufficient_balance`, `invalid_bidder_holding`, `invalid_collateral_holding`, `invalid_change_holding` |
 | A claim | `auction_running`, `nothing_to_claim`, `invalid_collateral_holding` |
+| The price's upkeep | `recorded_already`, `too_few_records`, `record_first` |
 | The fee | `fee_payer_short`: the payer has less than what is held |
 | Anything the module does not know | `refused_by_program`, with the program's message |
 
@@ -99,6 +103,17 @@ A preview has `accepted` and `refusals`, each a `code` and the program's own mes
 A bid offers `pay` stablecoins and names the least collateral it accepts for all of them. The auction takes at most what is left of the debt, and the rest comes back as `change`. The minimum is a rate: when only part of `pay` is taken, the same part of the minimum applies.
 
 If another bid lands first, there is less left. The bid then buys what is left at the same rate or better, with more change, or fails as a whole if the auction is over or the rate is under the minimum. A failed bid costs its fee and nothing else. The discount only grows, so waiting never breaks a minimum. `suggestedMinimum` is 0.1 % under the current rate, for rounding.
+
+### The price
+
+The TWAP oracle averages a price over a window. Somebody has to add the live price to its records, and somebody has to publish the average: nothing happens by itself. Anybody may do both, and only the fee payer signs. Each is a transaction of its own, because the oracle takes them only that way.
+
+- A record is taken once an interval has passed since the last one: the window divided by 2048.
+- The average can be published until four intervals after the last record, if there are two or more. So the usual way is to record, and then to publish in one of the next blocks. If the blocks are more than four intervals apart, that never works.
+- The oracle accepts a record that comes too early and a publication with too few records, does nothing, and keeps the fee. The module refuses both (`recorded_already`, `too_few_records`). A late publication reverts (`record_first`).
+- **The published price has the time of its publication, also when its source stopped moving long ago.** `sourceUpdatedAt` is the only sign of that. Look at it before you publish, or a dead feed looks alive.
+
+Errors of their own: `price_window_missing` and `invalid_price_window` are about the setting, `price_window_differs` means that the house's feed has another window or source, and `invalid_price_data` that the oracle's accounts aren't in the layout this module knows.
 
 ### Sending
 
@@ -142,7 +157,8 @@ RISC0_SKIP_BUILD=1 cargo test -p liquidation_ffi
 RISC0_DEV_MODE=1 cargo test -p integration_tests --test liquidation_ffi
 nix build -L .#liquidation-module-tests
 python3 -m unittest discover modules/liquidation/cli/tests
-LEZ_DIR=<LEZ checkout> e2e/run.sh liquidation-module
+python3 -m unittest discover modules/liquidation/bot/tests
+LEZ_DIR=<LEZ checkout> e2e/run.sh liquidation-module liquidation-module-bot
 ```
 
-The last one runs the module in a headless `logoscore` against a local sequencer: [`e2e/README.md`](../../e2e/README.md).
+The last one runs the module, and the bot, in a headless `logoscore` against a local sequencer: [`e2e/README.md`](../../e2e/README.md).

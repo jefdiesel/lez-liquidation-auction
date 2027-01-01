@@ -26,6 +26,8 @@ BID = ok(accepted=True, refusals=[], paid="60", collateral="66", change="0",
 CLAIM = ok(accepted=True, refusals=[], collateral="7", ownerId="owner", auctionId="lot", fee=FEE)
 LIQUIDATION = ok(accepted=True, refusals=[], collateralSeized="100", reward="4", debtToCover="50",
                  auctionId="lot", fee=FEE)
+PRICE = ok(accepted=True, refusals=[], step="publish", chainTime="900000", publishedAt="300000",
+           maximumPriceAgeMilliseconds="1200000", records="7", sourceUpdatedAt=None, fee=FEE)
 APPLIED = ok(transactionStatus="applied", feePaid="9")
 PENDING = ok(transactionStatus="pending", feePaid=None)
 
@@ -121,6 +123,31 @@ class Cli(unittest.TestCase):
                       "--maximum-fee", "45")
         self.assertEqual(self.calls("liquidate")[0][1]["agreed"],
                          {"auctionId": "lot", "reward": "4", "maximumFee": "45"})
+
+    def test_the_price_is_recorded_and_published(self):
+        self.answers({"previewUpdatePrice": [PRICE], "accountNonces": [nonces(payer="1")],
+                      "updatePrice": [ok(transactionId="aa")], "transactionStatus": [APPLIED]})
+        shown = self.run_tool("price", "publish", "--payer", "payer", "--yes")
+        for text in ("published 600 s ago", "counts for 1200 s", "average of 7 records", "never moved",
+                     "Done: aa"):
+            self.assertIn(text, shown)
+        self.assertEqual(self.calls("updatePrice"), [["updatePrice", {
+            "step": "publish", "feePayerId": "payer", "agreed": {"maximumFee": "50"}}]])
+        self.assertEqual(self.calls("accountNonces")[0][1], {"accountIds": ["payer"]})
+        self.answers({"previewUpdatePrice": [{**PRICE, "sourceUpdatedAt": "850000"}]})
+        shown = self.run_tool("preview", "price", "record")
+        self.assertIn("Adds the live price", shown)
+        self.assertIn("last moved 50 s ago", shown)
+        # One that would only cost its fee is not sent.
+        self.answers({"previewUpdatePrice": [{**PRICE, "accepted": False, "refusals": [
+            {"code": "recorded_already", "message": ""}]}]})
+        shown = self.run_tool("price", "record", "--payer", "payer", "--yes", code=FAILED)
+        self.assertIn("would change nothing", shown)
+        self.answers({"previewUpdatePrice": [error("price_window_missing")]})
+        shown = self.run_tool("preview", "price", "record", code=FAILED)
+        self.assertIn("LIQUIDATION_PRICE_WINDOW_MS", shown)
+        self.assertEqual(self.calls("updatePrice"), [])
+        self.run_tool("price", "forget", "--payer", "payer", code=USAGE)
 
     def test_nothing_is_sent_without_a_yes(self):
         for answer in ("", "n\n", "\n"):

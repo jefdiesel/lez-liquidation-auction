@@ -34,6 +34,7 @@ suite, `<program>-module`, drives a Logos core module and `lez_core` through a h
 | `nft-module` | `nft_module`: create, initialize, print, transfer, burn; refusals before sending and in simulation |
 | `oracle-module` | `oracle_module`: a key creates its feed, opens a window and moves its price; anyone records and publishes, the source paying for its own record; refusals before sending |
 | `liquidation-module` | `liquidation_module`: finds two loans by reading the blocks, liquidates one, two bids, the second for more than the debt left, the claim; refusals before sending |
+| `liquidation-module-bot` | the [liquidator bot](../modules/liquidation/bot/README.md): a stale price brought back, a stop in the middle of a send, two bots and one bad loan out of three, bids up to a limit, the day's fee limit |
 
 ## Versions
 
