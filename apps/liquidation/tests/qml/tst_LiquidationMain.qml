@@ -872,6 +872,9 @@ Item {
             fake.respond = function(request) { return request.rivalPay ? { afterRival: { accepted: false, refusals: [{ code: "auction_over" }] } } : {} }
             shown("liqRival").text = "700000"
             tryVerify(function() { return shown("liqRivalResult") !== null && shown("liqRivalResult").text.indexOf("Then your bid is refused") === 0 })
+            fake.respond = function(request) { return request.rivalPay ? { afterRival: { accepted: false, refusals: [{ code: "below_minimum" }] } } : {} }
+            shown("liqRival").text = "699995"
+            tryVerify(function() { return shown("liqRivalResult") !== null && shown("liqRivalResult").text.replace(/\u200b/g, "") === "Then your bid is refused: What is left would give less than your \"at least\". You lose only the fee." })
             // Only a question: the bid is still the same.
             verify(shown("liqBidButton").enabled)
             press("liqBidButton")

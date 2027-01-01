@@ -43,6 +43,8 @@ EXPLAIN = {
     "fee_rose": "The network's fee rose above the most you agreed to.",
     "holding_must_be_public": "The collateral and the change of a bid need public accounts.",
     "insufficient_balance": "The account has less than that.",
+    "invalid_change_holding": "The change can't go to that account. It must hold the token that pays, and not be the one that gets what you buy.",
+    "invalid_collateral_holding": "The account that receives must hold the token it gets, and can't be the one that pays.",
     "no_bad_debt": "There is no bad debt.",
     "no_protocol_token": "This deployment has no protocol token, so it has no surplus or debt auctions. Its bad debt can only be settled with surplus.",
     "no_surplus": "There is no surplus to settle bad debt with.",

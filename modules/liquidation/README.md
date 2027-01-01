@@ -131,7 +131,9 @@ A bid offers `pay` and names the least it accepts for all of it. The auction tak
 | `surplus` | protocol tokens | stablecoins of the surplus |
 | `debt` | stablecoins | newly minted protocol tokens |
 
-If another bid lands first, there is less left. The bid then buys what is left at the same rate or better, with more change, or fails as a whole if the auction is over or the rate is under the minimum. A failed bid costs its fee and nothing else. Every price only moves the bidder's way, so waiting never breaks a minimum. `suggestedMinimum` is 0.1 % under the current rate, for rounding.
+If another bid lands first, there is less left. The bid then buys what is left at the same rate or better, with more change, or fails as a whole if the auction is over or the rate is under the minimum. You lose only the fee then. Every price only moves the bidder's way, so waiting never breaks a minimum. `suggestedMinimum` is 0.1 % under the current rate, for rounding. That is not always enough for a bid that somebody else's leaves less than 1,000 units to pay or to buy: it can be refused, and a new preview then has a minimum that fits.
+
+What is bought can't go to `bidderId` or to `changeToId`: an account holds one token, and those two are for the token that is paid. Both are refused whatever the amounts are, and so is a `changeToId` that holds another token, also while no change is due: if another bid lands first, it is.
 
 ### The price
 

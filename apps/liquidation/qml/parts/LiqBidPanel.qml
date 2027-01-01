@@ -227,7 +227,7 @@ LiqCard {
                     return ""
                 return T.breakable(then.accepted === true
                     ? root.words.then.arg(T.amount(then.collateral)).arg(T.amount(then.paid)).arg(T.amount(then.change))
-                    : qsTr("Then your bid is refused: %1 You lose the network fee and nothing else.").arg(T.objection(then)))
+                    : T.refusedAfter(then))
             }
         }
         LogosText {
@@ -235,7 +235,7 @@ LiqCard {
             wrapMode: Text.WordWrap
             color: Theme.palette.textSecondary
             font.pixelSize: Theme.typography.secondaryText
-            text: qsTr("If someone is first, you get less and more comes back, at your price or better. If nothing is left, your bid does nothing and costs the network fee. A slow block never makes your price worse.")
+            text: qsTr("If someone is first, you get less and more comes back, at your price or better. If nothing is left, or too little for your \"at least\", your bid is refused and you lose only the fee. A slow block never makes your price worse.")
         }
     }
 

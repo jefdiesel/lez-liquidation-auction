@@ -202,6 +202,12 @@ def read_settings(path):
     for on, needed in NEEDED.items():
         if values[on] and (missing := [name for name in needed if values[name] is None]):
             raise ValueError(f"{on} needs {', '.join(missing)}")
+    # An account holds one token, so the programs refuse such a bid, and would in every round.
+    for on, bought in (("bid", "collateral_to"), ("bid_for_debt", "protocol_account"),
+                       ("bid_for_surplus", "protocol_account")):
+        for other in ("bidder", "change_to"):
+            if values[on] and values[bought] == values[other] and (on, other) != ("bid_for_surplus", "change_to"):
+                raise ValueError(f"{on} needs another account in {bought} than in {other}")
     return SimpleNamespace(**values)
 
 

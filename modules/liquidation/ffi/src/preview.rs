@@ -295,9 +295,9 @@ fn outcome(sale: &Sale, pay: u128, fill: Result<Fill, BidRefusal>) -> Value {
 }
 
 /// A minimum that waiting can't break, since every auction's price only moves the bidder's way. It
-/// is 0.1 % under `fill`, for the rounding of a bid that someone else's leaves the last collateral
-/// to: that one pays up to a unit of stablecoin too much, so it can still be refused when it is for
-/// less than 1,000 units.
+/// is 0.1 % under `fill`, for the rounding of a bid that someone else's cuts short. That one can
+/// pay up to a unit too much or get up to a unit too little, and the programs compare the rate
+/// exactly. So it can still be refused when it pays or buys less than 1,000 units.
 fn suggested_minimum(fill: Fill, pay: u128) -> u128 {
     if fill.paid == 0 {
         return 0;
@@ -349,6 +349,20 @@ pub fn bid(chain: &dyn Chain, program: AccountId, request: &Bid) -> LiquidationR
             "receiver is not a token holding",
         )),
     }
+    // One account holds one token, so neither could ever take both. The program refuses them
+    // whatever the amounts are, also where nothing is bought or comes back.
+    if collateral_to == bidder {
+        found.push(Refusal(
+            "invalid_collateral_holding",
+            "what is bought cannot go to the account that pays",
+        ));
+    }
+    if collateral_to == change_to {
+        found.push(Refusal(
+            "invalid_change_holding",
+            "what is bought and the change cannot go to the same account",
+        ));
+    }
     if !sale.lot().is_open() {
         found.push(sale.refusal(BidRefusal::AuctionOver));
     } else {
@@ -368,7 +382,13 @@ pub fn bid(chain: &dyn Chain, program: AccountId, request: &Bid) -> LiquidationR
         found.extend(filled.err().map(|refusal| sale.refusal(refusal)));
     }
     if let Ok(filled) = filled {
-        if filled.paid < pay {
+        // Said above, if it is the same account. An account of another token is refused also
+        // where nothing comes back now: somebody else's bid can land first, and then something
+        // does.
+        let holds_another = snapshot
+            .holding(deployment.token(change_to))
+            .is_some_and(|holding| holding.definition_id != takes);
+        if (filled.paid < pay || holds_another) && change_to != collateral_to {
             found.extend(check_holding(
                 &deployment,
                 &snapshot,
@@ -377,7 +397,7 @@ pub fn bid(chain: &dyn Chain, program: AccountId, request: &Bid) -> LiquidationR
                 "invalid_change_holding",
             ));
         }
-        if filled.collateral > 0 {
+        if filled.collateral > 0 && collateral_to != bidder {
             found.extend(check_holding(
                 &deployment,
                 &snapshot,
@@ -530,8 +550,8 @@ mod tests {
         }
     }
 
-    /// A bid cut short by the debt always passes at the suggested minimum, and one cut short by the
-    /// collateral when it pays 1,000 units or more.
+    /// A bid passes at the suggested minimum if nobody is first, and one that is cut short after
+    /// somebody else's does when it pays and buys 1,000 units or more.
     #[test]
     fn the_suggested_minimum_survives_an_earlier_bid() {
         let lots = [
@@ -541,7 +561,7 @@ mod tests {
             (10_000_019, 5_000_011),
         ];
         let prices = [1, ONE / 1_000, ONE / 7, ONE, ONE / 4 * 5, ONE * 977];
-        let mut cut_by_collateral = 0;
+        let (mut cut_by_collateral, mut cut_by_debt) = (0, 0);
         for (collateral, debt) in lots {
             let lot = Lot { collateral, debt };
             for (price, pay, rival) in prices.into_iter().flat_map(|price| {
@@ -562,6 +582,7 @@ mod tests {
                     continue;
                 };
                 let minimum = suggested_minimum(now, pay);
+                assert_eq!(bid(lot, pay, minimum, ONE / 50), Ok(now));
                 let left = bid(lot, rival, 0, ONE / 50).map_or(lot, |fill| Lot {
                     collateral: lot.collateral - fill.collateral,
                     debt: lot.debt - fill.paid,
@@ -571,10 +592,12 @@ mod tests {
                         continue;
                     };
                     let last = free.collateral == left.collateral;
-                    if last && free.paid < 1_000 {
+                    let cut = free.paid < pay;
+                    if (cut || last) && (free.paid < 1_000 || free.collateral < 1_000) {
                         continue;
                     }
                     cut_by_collateral += u32::from(last);
+                    cut_by_debt += u32::from(cut && !last);
                     assert_eq!(
                         bid(left, pay, minimum, discount),
                         Ok(free),
@@ -584,5 +607,6 @@ mod tests {
             }
         }
         assert!(cut_by_collateral > 10, "{cut_by_collateral}");
+        assert!(cut_by_debt > 10, "{cut_by_debt}");
     }
 }

@@ -210,6 +210,22 @@ class Bot(unittest.TestCase):
         self.assertIn("is not JSON", self.run_tool(code=USAGE))
         self.assertEqual(self.calls(), [])
 
+    def test_accounts_that_no_bid_can_have_stop_it_at_once(self):
+        self.answers()
+        limits = {name: "1" for name in ("pay_per_transaction", "pay_per_day", "pay_in_total",
+                                         "protocol_tokens_per_transaction", "protocol_tokens_per_day",
+                                         "protocol_tokens_in_total", "protocol_token_value")}
+        common = {**limits, "minimum_discount_percent": "5", "bidder": PURSE}
+        for wrong, text in (({"bid": True, "collateral_to": PURSE}, "another account in collateral_to than in bidder"),
+                            ({"bid": True, "collateral_to": PAYER, "change_to": PAYER}, "in collateral_to than in change_to"),
+                            ({"bid_for_debt": True, "protocol_account": PURSE}, "in protocol_account than in bidder"),
+                            ({"bid_for_debt": True, "protocol_account": PAYER, "change_to": PAYER},
+                             "in protocol_account than in change_to"),
+                            ({"bid_for_surplus": True, "protocol_account": PURSE}, "in protocol_account than in bidder")):
+            self.settings(**common, **wrong)
+            self.assertIn(text, self.run_tool(code=USAGE))
+        self.assertEqual(self.calls(), [])
+
     # ── When it does nothing ──
 
     def test_one_private_loan_or_a_flood_of_names_stops_nothing(self):

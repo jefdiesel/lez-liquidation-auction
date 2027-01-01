@@ -358,8 +358,8 @@ function systemReason(code, about) {
     case "below_minimum": return surplus ? qsTr("This would give fewer stablecoins than your \"at least\". Lower that, or wait: the price only falls.")
         : qsTr("This would give fewer protocol tokens than your \"at least\". Lower that, or wait: the auction only gives more.")
     case "invalid_bidder_holding": return surplus ? qsTr("You can't pay from that account. It must hold the protocol token.") : qsTr("You can't pay from that account. It must hold this stablecoin.")
-    case "invalid_collateral_holding": return surplus ? qsTr("The stablecoins can't go to that account. It must hold this stablecoin.") : qsTr("The protocol tokens can't go to that account. It must hold the protocol token.")
-    case "invalid_change_holding": return surplus ? qsTr("The change can't go to that account. It must hold the protocol token.") : qsTr("The change can't go to that account. It must hold this stablecoin.")
+    case "invalid_collateral_holding": return surplus ? qsTr("The stablecoins can't go to that account. It must hold this stablecoin, and not be the one that pays.") : qsTr("The protocol tokens can't go to that account. It must hold the protocol token, and not be the one that pays.")
+    case "invalid_change_holding": return surplus ? qsTr("The change can't go to that account. It must hold the protocol token, and not be the one that gets the stablecoins.") : qsTr("The change can't go to that account. It must hold this stablecoin, and not be the one that gets the protocol tokens.")
     }
     return ""
 }
@@ -416,7 +416,7 @@ function explain(code, reason, about) {
     case "insufficient_balance": return qsTr("The account you are paying from doesn't hold that much.")
     case "invalid_bidder_holding": return qsTr("You can't pay from that account. It must hold this stablecoin.")
     case "invalid_collateral_holding": return qsTr("The collateral can't go to that account. It must hold the collateral token.")
-    case "invalid_change_holding": return qsTr("The change can't go to that account. It must hold this stablecoin.")
+    case "invalid_change_holding": return qsTr("The change can't go to that account. It must hold this stablecoin, and not be the one that gets the collateral.")
     // A claim.
     case "auction_running": return qsTr("The auction is still running. What it doesn't need can be claimed when it is over.")
     case "nothing_to_claim": return qsTr("There is nothing left to claim here.")
@@ -559,6 +559,14 @@ function objection(preview) {
         return ""
     var first = (preview.refusals || [])[0]
     return first ? explain(first.code, first.message, preview.kind) : explain("refused_by_program")
+}
+
+// A bid that somebody else's makes impossible. With little left, rounding alone can take it under
+// its minimum, and then waiting is no help.
+function refusedAfter(then) {
+    var first = (then.refusals || [])[0]
+    var why = first && first.code === "below_minimum" ? qsTr("What is left would give less than your \"at least\".") : objection(then)
+    return qsTr("Then your bid is refused: %1 You lose only the fee.").arg(why)
 }
 
 // An account that wasn't read may hold what is asked for.

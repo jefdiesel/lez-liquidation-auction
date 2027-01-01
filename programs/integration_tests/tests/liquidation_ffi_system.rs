@@ -530,10 +530,28 @@ fn a_debt_auction_goes_as_its_previews_say() {
         &bob.stable,
         "invalid_collateral_holding",
     );
-    // Only a bid for more than is left has change.
-    let mut wrong = debt_offer(0, &bob, DEBT_LOT + 1);
-    wrong.change_to = bob.protocol_id();
+    let mut wrong = debt_offer(0, &bob, 1_000);
+    wrong.collateral_to = bob.stable_id();
+    assert_bid_refused(
+        &mut world,
+        &wrong,
+        &bob.stable,
+        "invalid_collateral_holding",
+    );
+    // Also where no change is due.
+    let mut wrong = debt_offer(0, &bob, 1_000);
+    wrong.change_to = wrong.collateral_to;
     assert_bid_refused(&mut world, &wrong, &bob.stable, "invalid_change_holding");
+    let mut wrong = debt_offer(0, &bob, DEBT_LOT + 1);
+    wrong.change_to = bob.collateral_id();
+    assert_bid_refused(&mut world, &wrong, &bob.stable, "invalid_change_holding");
+    // Nothing comes back from this one now, but something does if somebody else is first. The chain
+    // takes it, the module doesn't offer it.
+    wrong.pay = 1_000;
+    assert_eq!(
+        codes(&preview_bid(&world, &wrong)["refusals"]),
+        ["invalid_change_holding"]
+    );
 
     // Rounding, and both sides of a step.
     for (seconds, pay) in [(0, 4), (0, 7), (9, 1_001), (1, 1_001), (33, 999_999)] {
@@ -554,6 +572,13 @@ fn a_debt_auction_goes_as_its_previews_say() {
     // Somebody else first, and then more than is left.
     let mut second = debt_offer(0, &alice, DEBT_LOT);
     second.rival_pay = Some(auction.remaining() - 5);
+    // Five units buy one and a bit, and the one is a worse rate than the suggested minimum. The
+    // preview says so, and nothing but the fee would be lost.
+    let asked = preview_bid(&world, &second);
+    assert_eq!(asked["accepted"], true, "{asked}");
+    assert_eq!(codes(&asked["afterRival"]), ["below_minimum"]);
+    assert_eq!(asked["afterRival"]["paid"], "0");
+    second.minimum_collateral = Some(0);
     let waiting = preview_bid(&world, &second);
     let promised = waiting["afterRival"].clone();
     assert_eq!(amount(&promised["paid"]), 5);
@@ -563,6 +588,9 @@ fn a_debt_auction_goes_as_its_previews_say() {
         &bob.stable,
     )
     .expect("the rival bids first");
+    let purse = holding_balance(&world, alice.stable_id());
+    send_plan(&mut world, &asked, &[&alice.stable]).expect_err("less than its minimum");
+    assert_eq!(holding_balance(&world, alice.stable_id()), purse);
     let had = holding_balance(&world, alice.protocol_id());
     send_plan(&mut world, &waiting, &[&alice.stable]).expect("the last units");
     assert_eq!(

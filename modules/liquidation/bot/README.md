@@ -58,7 +58,7 @@ A JSON file. Accounts are in base58. Amounts are whole numbers in the token's sm
 | `price_fee_per_day` | half of `fee_per_day` | How much of `fee_per_day` the price may use, so that something is left for liquidations. |
 | `maximum_source_age_seconds` | 86400 | Don't publish when the price's source hasn't moved for this long. 0: don't look. |
 | `bid` | `false` | |
-| `bidder`, `collateral_to`, `change_to` | the first two required to bid | The public stablecoin account that pays, the one for the collateral, and the one for the change: the bidder if left out. |
+| `bidder`, `collateral_to`, `change_to` | the first two required to bid | The public stablecoin account that pays, the one for the collateral, and the one for the change: the bidder if left out. What is bought goes to another account than the other two, or the bot doesn't start. |
 | `minimum_discount_percent` | required for every kind of bid | Such as `"5"`: what it pays is worth that much less than what it gets. |
 | `pay_per_transaction`, `pay_per_day`, `pay_in_total` | required to bid with stablecoins | The most stablecoins in one bid, in any 24 hours, and ever, counted in the `--state` folder. Bids for collateral and for debt share them. |
 | `bid_for_debt` | `false` | Pay stablecoins from `bidder` in debt auctions, and get new protocol tokens. |
