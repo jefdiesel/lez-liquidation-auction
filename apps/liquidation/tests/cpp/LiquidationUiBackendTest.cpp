@@ -72,11 +72,15 @@ struct App {
         return request;
     }
     QVariantMap press(const QVariantMap& request) { return backend->startAction(agreed(request)); }
+    void dismissEarlier() { backend->dismissEarlier(text(backend->earlierTransactions().value(0).toMap(), "recordId")); }
 
     std::unique_ptr<LiquidationUiBackend> backend;
 };
 
 } // namespace
+
+// What the first transaction the user stopped waiting for has come to.
+QString settled(const App& app) { return text(app.backend->earlierTransactions().value(0).toMap(), "settled"); }
 
 class LiquidationUiBackendTest : public QObject {
     Q_OBJECT
@@ -280,6 +284,55 @@ private slots:
         QCOMPARE(modules.chain.accepted.size(), 1);
     }
 
+    // The wallet goes on after the app has given up on its answer, and sends it then.
+    void aSendThatComesAfterItsAnswerWasDueIsNeverDoubled_data()
+    {
+        QTest::addColumn<QString>("action");
+        QTest::addColumn<bool>("restart");
+        for (const char* action : { "liquidate", "bid", "claim" }) {
+            QTest::addRow("%s", action) << QString::fromLatin1(action) << false;
+            QTest::addRow("%s, the app is restarted", action) << QString::fromLatin1(action) << true;
+        }
+    }
+    void aSendThatComesAfterItsAnswerWasDueIsNeverDoubled()
+    {
+        QFETCH(QString, action);
+        QFETCH(bool, restart);
+        LogosModules modules;
+        FakeChain& chain = modules.chain;
+        if (action == QStringLiteral("claim")) chain.lotDebt = 0;
+        chain.includeAtOnce = false;
+        chain.walletIsSlow = true;
+        auto app = std::make_unique<App>(modules);
+        app->ready();
+        const auto press = [&] {
+            return app->press(action == QStringLiteral("bid") ? app->bid(50, 49)
+                    : action == QStringLiteral("claim") ? App::claim() : App::liquidation());
+        };
+        QCOMPARE(text(press(), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(app->state(), QStringLiteral("unknown"));
+        QCOMPARE(app->error(), QStringLiteral("submission_unknown"));
+        // Nothing is on its way yet, and the app doesn't take that for an answer.
+        QCOMPARE(chain.accepted.size(), 0);
+        QCOMPARE(chain.asleep.size(), 1);
+        chain.block += 5;
+        QCOMPARE(text(press(), "error"), QStringLiteral("operation_unresolved"));
+        if (restart) {
+            app.reset();
+            app = std::make_unique<App>(modules);
+            QTRY_COMPARE(app->state(), QStringLiteral("unknown"));
+            QCOMPARE(text(press(), "error"), QStringLiteral("operation_unresolved"));
+        }
+        chain.wakeWallet();
+        QCOMPARE(chain.accepted.size(), 1);
+        QCOMPARE(text(press(), "error"), QStringLiteral("operation_unresolved"));
+        chain.includePending();
+        QTRY_COMPARE((++chain.block, app->state()), QStringLiteral("failed"));
+        QCOMPARE(app->error(), QStringLiteral("outcome_unreadable"));
+        QCOMPARE(chain.accepted.size(), 1);
+        QCOMPARE(chain.asleep.size(), 0);
+    }
+
     void aRestartRemembersWhatIsPending()
     {
         LogosModules modules;
@@ -319,10 +372,82 @@ private slots:
         QVariantMap request = app.agreed(app.bid(50, 49));
         request[QStringLiteral("earlier")] = 0;
         QCOMPARE(text(app.backend->startAction(request), "error"), QStringLiteral("earlier_waiting"));
-        // Once it lands it is forgotten.
+        // Once it lands the user has to see that before anything else is sent.
         modules.chain.includePending();
-        QTRY_COMPARE(app.backend->earlierTransactions().size(), 0);
+        QTRY_COMPARE(settled(app), QStringLiteral("applied"));
+        QCOMPARE(text(app.press(app.bid(50, 49)), "error"), QStringLiteral("earlier_settled"));
         QCOMPARE(modules.chain.accepted.size(), 1);
+        app.dismissEarlier();
+        QCOMPARE(app.backend->earlierTransactions().size(), 0);
+    }
+
+    void aLateSendTheUserStoppedWaitingForIsShownBeforeTheNextClick_data()
+    {
+        QTest::addColumn<bool>("shownFirst");
+        QTest::addColumn<bool>("restart");
+        QTest::newRow("the page knows before the click") << true << false;
+        QTest::newRow("the click finds it out") << false << false;
+        QTest::newRow("the app is restarted before the click") << true << true;
+    }
+    void aLateSendTheUserStoppedWaitingForIsShownBeforeTheNextClick()
+    {
+        QFETCH(bool, shownFirst);
+        QFETCH(bool, restart);
+        LogosModules modules;
+        FakeChain& chain = modules.chain;
+        auto app = std::make_unique<App>(modules);
+        app->ready();
+        chain.includeAtOnce = false;
+        chain.walletIsSlow = true;
+        QCOMPARE(text(app->press(app->bid(30, 29)), "status"), QStringLiteral("ok"));
+        QTRY_VERIFY(app->backend->flow().value(QStringLiteral("canStopWaiting")).toBool());
+        app->backend->stopWaiting();
+        QCOMPARE(app->backend->earlierTransactions().size(), 1);
+        QCOMPARE(settled(*app), QString());
+        // What the page would send now, had it not heard of anything new.
+        const QVariantMap click = app->agreed(app->bid(30, 29));
+        chain.wakeWallet();
+        chain.includePending();
+        chain.includeAtOnce = true;
+        ++chain.block;
+        if (shownFirst)
+            QTRY_COMPARE(settled(*app), QStringLiteral("moved"));
+        if (restart) {
+            app.reset();
+            app = std::make_unique<App>(modules);
+            app->ready();
+        }
+        QCOMPARE(text(shownFirst ? app->press(app->bid(30, 29)) : app->backend->startAction(click), "error"),
+                 QStringLiteral("earlier_settled"));
+        QCOMPARE(settled(*app), QStringLiteral("moved"));
+        QCOMPARE(app->backend->earlierTransactions().value(0).toMap().value(QStringLiteral("followed")).toBool(), false);
+        QCOMPARE(chain.accepted.size(), 1);
+        // Only once the user has seen it.
+        app->dismissEarlier();
+        QCOMPARE(app->backend->earlierTransactions().size(), 0);
+        QCOMPARE(text(app->press(app->bid(30, 29)), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(app->state(), QStringLiteral("done"));
+        QCOMPARE(chain.accepted.size(), 2);
+    }
+
+    void aLaterTransactionMakesItUnclearWhichOneWentThrough()
+    {
+        LogosModules modules;
+        FakeChain& chain = modules.chain;
+        App app(modules);
+        app.ready();
+        chain.walletIsSlow = true;
+        QCOMPARE(text(app.press(app.bid(30, 29)), "status"), QStringLiteral("ok"));
+        QTRY_VERIFY(app.backend->flow().value(QStringLiteral("canStopWaiting")).toBool());
+        app.backend->stopWaiting();
+        // The wallet never sent it. The user was told that it may still come, and goes on.
+        chain.asleep.clear();
+        chain.walletIsSlow = false;
+        QCOMPARE(text(app.press(app.bid(30, 29)), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(app.state(), QStringLiteral("done"));
+        QTRY_COMPARE(settled(app), QStringLiteral("moved"));
+        QCOMPARE(app.backend->earlierTransactions().value(0).toMap().value(QStringLiteral("followed")).toBool(), true);
+        QCOMPARE(chain.accepted.size(), 1);
     }
 
     void anOutageIsNotAnEmptyWallet()

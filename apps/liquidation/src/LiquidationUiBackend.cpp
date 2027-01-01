@@ -617,6 +617,9 @@ void LiquidationUiBackend::showEarlier(const QVariantMap& records)
         shown << QVariantMap { { QStringLiteral("kind"), text(record, "kind") },
                                { QStringLiteral("ownerId"), text(record, "ownerId") },
                                { QStringLiteral("transactionId"), text(record, "transactionId") },
+                               { QStringLiteral("recordId"), OperationRecords::id(record) },
+                               { QStringLiteral("settled"), text(record, "settled") },
+                               { QStringLiteral("followed"), record.value(QStringLiteral("followed")).toBool() },
                                { QStringLiteral("mayBeIncluded"), OperationFlow::mayBeIncluded(record) } };
     }
     setEarlierTransactions(shown);
@@ -630,33 +633,35 @@ bool LiquidationUiBackend::checkEarlier()
     if (key.isEmpty() || !m_notes->read(key, records).isEmpty())
         return false;
     const QVariantList entries = records.value(givenUp).toList();
-    // By record: true if it can't be waiting any more, or the record completed.
+    // By record, completed. One that can't be waiting any more stays, with what is known of it,
+    // until the user has seen that: forgotten, the next click would do the same thing twice.
     QVariantMap checked;
     for (const QVariant& entry : entries) {
         QVariantMap record = entry.toMap();
+        if (!text(record, "settled").isEmpty())
+            continue;
         // A receipt says it at once. The nonces were read after it was sent, perhaps after
         // it was included, and then don't move for it any more.
         if (const QString id = text(record, "transactionId"); !id.isEmpty()) {
             const QString outcome = text(m_logos->liquidation_module.transactionStatus(
                 { { QStringLiteral("transactionId"), id } }), "transactionStatus");
             if (outcome == QStringLiteral("applied") || outcome == QStringLiteral("reverted")) {
-                checked[OperationRecords::id(record)] = true;
+                record[QStringLiteral("settled")] = outcome;
+                checked[OperationRecords::id(record)] = record;
                 continue;
             }
         }
         const QVariantMap now = signerNonces(record.value(QStringLiteral("context")).toMap());
         if (!isOk(now))
             return false;
-        const bool past = OperationFlow::isPast(record, now.value(QStringLiteral("nonces")).toMap());
-        checked[OperationRecords::id(record)] = past ? QVariant(true) : QVariant(record);
+        if (OperationFlow::isPast(record, now.value(QStringLiteral("nonces")).toMap()))
+            record[QStringLiteral("settled")] = QStringLiteral("moved");
+        checked[OperationRecords::id(record)] = record;
     }
     const bool saved = entries.isEmpty() || m_notes->change(key, [&](QVariantMap& current) {
         QVariantList kept;
-        for (const QVariant& entry : current.value(givenUp).toList()) {
-            const QVariant found = checked.value(OperationRecords::id(entry.toMap()), entry);
-            if (found.typeId() != QMetaType::Bool)
-                kept << found;
-        }
+        for (const QVariant& entry : current.value(givenUp).toList())
+            kept << checked.value(OperationRecords::id(entry.toMap()), entry);
         if (kept.isEmpty())
             current.remove(givenUp);
         else
@@ -678,6 +683,21 @@ void LiquidationUiBackend::stopWaiting()
     // Takes it up again if it couldn't be written down.
     readRecords();
     refresh();
+}
+
+void LiquidationUiBackend::dismissEarlier(QString recordId)
+{
+    m_notes->change(m_recordKey, [&](QVariantMap& records) {
+        QVariantList kept;
+        for (const QVariant& entry : records.value(OperationRecords::GIVEN_UP).toList())
+            if (OperationRecords::id(entry.toMap()) != recordId || text(entry.toMap(), "settled").isEmpty())
+                kept << entry;
+        if (kept.isEmpty())
+            records.remove(OperationRecords::GIVEN_UP);
+        else
+            records[OperationRecords::GIVEN_UP] = kept;
+    });
+    readRecords();
 }
 
 QString LiquidationUiBackend::submitBlocker() const
@@ -865,6 +885,9 @@ QVariantMap LiquidationUiBackend::startAction(QVariantMap request)
         return errorResult(QStringLiteral("operation_unresolved"));
     if (!checkEarlier())
         return errorResult(QStringLiteral("account_read_failed"));
+    for (const QVariant& entry : earlierTransactions())
+        if (!text(entry.toMap(), "settled").isEmpty())
+            return errorResult(QStringLiteral("earlier_settled"));
     const int waiting = int(earlierTransactions().size());
     const int told = request.value(QStringLiteral("earlier")).toInt();
     if (waiting != told)
@@ -929,6 +952,21 @@ QVariantMap LiquidationUiBackend::startAction(QVariantMap request)
                   { QStringLiteral("signerIds"), signers },
                   { QStringLiteral("balances"), balances },
                   { QStringLiteral("recordKey"), m_recordKey } };
+    // From here on, nonces that move can be this one's as well as an earlier one's.
+    if (waiting > 0) {
+        const QString problem = m_notes->change(m_recordKey, [](QVariantMap& records) {
+            QVariantList earlier = records.value(OperationRecords::GIVEN_UP).toList();
+            for (QVariant& entry : earlier) {
+                QVariantMap record = entry.toMap();
+                record[QStringLiteral("followed")] = true;
+                entry = record;
+            }
+            if (!earlier.isEmpty())
+                records[OperationRecords::GIVEN_UP] = earlier;
+        });
+        if (!problem.isEmpty())
+            return errorResult(problem);
+    }
     setOutcome({});
     m_settledContext.clear();
     m_flow->start(action, subject, { action }, m_context);

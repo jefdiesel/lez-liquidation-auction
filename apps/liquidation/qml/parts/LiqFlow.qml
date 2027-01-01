@@ -32,11 +32,14 @@ LiquidationProgress {
     }
 
     namePrefix: "liqFlow"
-    workText: T.clean(flow.provingSeconds) !== "" ? T.proving(flow.provingSeconds, flow.kind) : ""
+    workText: T.clean(flow.provingSeconds) !== "" ? T.proving(flow.provingSeconds, flow.kind)
+        : steps.some((step) => step.status === "submitting") ? T.sending() : ""
+    readonly property var steps: Array.from(flow.steps || [])
     titleOf: T.actionTitle
     stepTitleOf: T.stepTitle
     explain: function(error, reason) {
-        const text = T.explain(error, reason)
+        // The reading goes on, but this step has ended.
+        const text = error === "account_read_failed" ? T.explain("check_unanswered", reason) : T.explain(error, reason)
         return error === "transaction_reverted" ? text + " " + afterRevert() : text
     }
     amountText: T.amount

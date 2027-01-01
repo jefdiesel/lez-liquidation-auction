@@ -211,6 +211,26 @@ function proving(seconds, kind) {
         + " " + qsTr("The wallet can't do anything else until then.")
 }
 
+// While the wallet tries a transaction out and sends it.
+function sending() {
+    return qsTr("Your wallet tries it out first, then sends it. On a slow network that can take a few minutes. If you close the app meanwhile, it checks what became of it when you open it again, and won't send it again by itself.")
+}
+
+// What became of a transaction the user stopped waiting for.
+function settledTitle(entry) {
+    return entry.settled === "applied" ? qsTr("The transaction you stopped waiting for went through")
+        : entry.settled === "reverted" ? qsTr("The transaction you stopped waiting for was refused")
+        : entry.followed ? qsTr("One of your transactions went through")
+        : qsTr("The transaction you stopped waiting for probably went through")
+}
+function settledText(entry) {
+    return entry.settled === "applied" ? qsTr("The network has carried it out. If you do it again, it comes on top.")
+        : entry.settled === "reverted" ? qsTr("It was in a block, but the program refused it. No tokens moved, and only the network fee is gone.")
+        : (entry.followed ? qsTr("It was this one or one you sent after it, from the same account. The app can't tell which.")
+            : qsTr("The account has moved on since. The app has no receipt for it."))
+            + " " + qsTr("Compare your token balances and the auction before you do it again: it would come on top.")
+}
+
 // How long that takes, before it starts.
 function proofTime() {
     return qsTr("Making the proof takes this computer several minutes, and a slow one much longer.")
@@ -262,7 +282,7 @@ function explain(code, reason) {
     case "nothing_offered": return qsTr("Enter how many stablecoins to pay.")
     case "buys_nothing": return qsTr("That is too little to buy even one unit of collateral. Pay more.")
     case "below_minimum": return qsTr("This would give less collateral than your \"at least\". Lower that, or wait: the discount only grows.")
-    case "insufficient_balance": return qsTr("The account you are paying from doesn't hold that many stablecoins.")
+    case "insufficient_balance": return qsTr("The account you are paying from doesn't hold that much.")
     case "invalid_bidder_holding": return qsTr("You can't pay from that account. It must hold this stablecoin.")
     case "invalid_collateral_holding": return qsTr("The collateral can't go to that account. It must hold the collateral token.")
     case "invalid_change_holding": return qsTr("The change can't go to that account. It must hold this stablecoin.")
@@ -271,7 +291,7 @@ function explain(code, reason) {
     case "nothing_to_claim": return qsTr("There is nothing left to claim here.")
     // The fee and the wallet.
     case "fee_payer_short":
-        return qsTr("The account that pays the network fee doesn't hold enough for it, or the fee went up after the app asked for it. The network sets aside more than the fee comes to, and gives the rest back. Add to that account, or choose another fee payer in the wallet menu.")
+        return qsTr("The account that pays the network fee doesn't hold enough for it, or the fee went up after the app asked for it. The network sets aside more than the fee comes to, and gives the rest back. Add network tokens to that account. A private bid pays its own fee; for anything else you can choose another fee payer in the wallet menu.")
     case "fee_payer_required":
         return qsTr("No public account in this wallet can pay the network fee. Fund one, then choose it as the fee payer in the wallet menu.")
     case "fee_payer_unread":
@@ -299,6 +319,7 @@ function explain(code, reason) {
     case "private_state_not_saved":
         return qsTr("The app couldn't write down where your private account stands, and without that it couldn't tell later whether something went through. Check that the disk isn't full.")
     case "program_header_unavailable":
+    case "program_not_known":
     case "program_binary_mismatch":
     case "program_not_the_pinned_one":
         return qsTr("The program's code couldn't be read from the network, or isn't the code this app knows it by. The app doesn't run it.")
@@ -326,7 +347,7 @@ function explain(code, reason) {
     case "inclusion_timeout":
         return qsTr("No confirmation yet. The network doesn't answer, or it hasn't taken the transaction for unusually long. It was sent and may still go through. The app keeps checking, and sends nothing else until it knows.")
     case "restored":
-        return qsTr("This was sent earlier, and the app has no result for it yet. It is checking what became of it, and sends nothing else until it knows.")
+        return qsTr("The app was closed before it had a result for this. It may have been sent. It is checking what became of it, and sends nothing else until it knows.")
     case "receipt_unavailable":
         return qsTr("The network can't be asked whether a transaction succeeded. The app can only see when it is no longer waiting.")
     case "outcome_unreadable":
@@ -342,6 +363,8 @@ function explain(code, reason) {
         return qsTr("The app's background part didn't answer in time. If it sent something after all, that shows at the top of this page. Wait a moment before you press again.")
     case "earlier_transaction":
         return qsTr("An earlier transaction you stopped waiting for has been settled since: it went through, or another one took its place. Nothing new was sent. Look at the numbers as they are now, then press the button again.")
+    case "earlier_settled":
+        return qsTr("Nothing new was sent. A transaction you stopped waiting for isn't waiting any more. Read the notice about it first.")
     case "earlier_waiting":
         return qsTr("An earlier transaction you stopped waiting for can still go through. Nothing new was sent. Read the notice about it, then press the button again if you want to go on.")
     // The app's notes.
@@ -361,6 +384,7 @@ function explain(code, reason) {
         return qsTr("You stopped waiting for this in another running copy of the app, so nothing more is sent for it. Look at the numbers as they are now, then go on from there if you still want to.")
     case "check_unanswered":
         return qsTr("The network didn't answer when the app checked this just before sending it, so nothing was sent for it. Try again when it answers.")
+            + (clean(reason) !== "" ? " " + qsTr("The app's answer was: %1").arg(clean(reason)) : "")
     case "not_recorded":
         return qsTr("The app couldn't write down what it was about to send, so it sent nothing. Without that note it couldn't tell later whether it went through. Check that the disk isn't full and that the app may write to this file and its folder: %1").arg(clean(reason))
     // Reading.

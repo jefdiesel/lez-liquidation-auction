@@ -49,6 +49,9 @@ struct FakeChain {
     // The chain took it, but the caller hears this instead of a transaction ID.
     QString lostAnswer;
     std::string callError;
+    // The wallet takes longer than anyone waits, and sends it when wakeWallet() is called.
+    bool walletIsSlow = false;
+    QList<std::function<void()>> asleep;
     // The wallet refuses the next transaction with this, having sent nothing.
     QVariantMap refuseNext;
     // What other clients do just before the wallet sends.
@@ -162,6 +165,11 @@ struct FakeChain {
             lotCollateral = 0;
         }
     }
+    void wakeWallet()
+    {
+        walletIsSlow = false;
+        for (const auto& go : std::exchange(asleep, {})) go();
+    }
     void includePending()
     {
         const QList<Sent> all = pending;
@@ -173,6 +181,10 @@ struct FakeChain {
         if (down) return failed("submission_unknown");
         if (beforeSend) beforeSend();
         if (!refuseNext.isEmpty()) return std::exchange(refuseNext, {});
+        if (walletIsSlow) {
+            asleep << [this, kind, request] { send(kind, request, nullptr); };
+            return failed("submission_unknown");
+        }
         QMap<QString, int> signers { { of(request, "feePayerId"), 0 } };
         if (kind == QStringLiteral("bid")) signers[of(request, "bidderId")] = 0;
         if (kind == QStringLiteral("claim")) signers[QStringLiteral("me")] = 0;

@@ -75,8 +75,11 @@ class LiquidationUiBackend
     PROP(QString recordsFile READONLY)
     // Why setRecordsAside changed nothing. Empty: it worked.
     PROP(QString asideError READONLY)
-    // Transactions the user stopped waiting for that can still go through:
-    // { kind, ownerId, transactionId, mayBeIncluded }.
+    // Transactions the user stopped waiting for: { kind, ownerId, transactionId, mayBeIncluded,
+    // recordId, settled, followed }. settled is empty while it can still go through; else applied,
+    // reverted, or moved: without a receipt the app only sees that the account has moved on.
+    // followed: another transaction was sent after it, which can be what moved the account.
+    // While there is a settled one nothing is sent. dismissEarlier says that the user has seen it.
     PROP(QVariantList earlierTransactions READONLY)
     // The loan or auction whose last settled transaction the overview doesn't show yet.
     PROP(QString behindId READONLY)
@@ -107,5 +110,6 @@ class LiquidationUiBackend
     SLOT(QVariantMap startAction(QVariantMap request))
     SLOT(void dismissFlow())
     SLOT(void stopWaiting())
+    SLOT(void dismissEarlier(QString recordId))
     SLOT(void setRecordsAside())
 }

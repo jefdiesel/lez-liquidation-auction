@@ -48,6 +48,8 @@ Item {
         property string recordsFile: "/config/LiquidationUI.transactions"
         property string asideError: ""
         property var earlierTransactions: []
+        property string seen: ""
+        function dismissEarlier(id) { seen = id; earlierTransactions = [] }
         property string behindId: ""
         property bool behindExpired: false
         property var flow: ({})
@@ -211,7 +213,7 @@ Item {
             fake.holdingsUnread = 2
             fake.overview = view
             fake.scan = { scannedTo: 1234567, lastBlock: 1234500, upToDate: false, behind: true, scanError: "block_unavailable" }
-            fake.earlierTransactions = [{ kind: "bid", ownerId: "openLotAccount0001", transactionId: "abc", mayBeIncluded: false }]
+            fake.earlierTransactions = [{ kind: "bid", ownerId: "openLotAccount0001", transactionId: "abc", recordId: "1", settled: "moved", followed: true, mayBeIncluded: false }]
             open(data.width)
             const visit = [function() {}, function() { app.showLoan("riskyOwnerAccount1") }, function() { app.showAuction("") },
                 function() { app.showAuction("openLotAccount0001") }, function() { shown("liqPay").text = "123456789012345678901234"; wait(700) },
@@ -432,7 +434,40 @@ Item {
             verify(shown("liqFlowWorking").text.indexOf("2 minutes") > 0, shown("liqFlowWorking").text)
             fake.flow = { kind: "bid", ownerId: "openLotAccount0001", state: "running", provingSeconds: "", steps: [{ name: "bid", status: "pending" }] }
             wait(20)
-            compare(shown("liqFlowWorking").text.indexOf("Nothing is sent yet."), -1)
+            compare(shown("liqFlowWorking").text, "Waiting for the network to confirm it.")
+        }
+
+        function test_a_late_transaction_stays_on_screen_until_it_was_seen_data() {
+            return [{ tag: "applied", settled: "applied", followed: false, title: "went through", says: "carried it out" },
+                { tag: "reverted", settled: "reverted", followed: false, title: "was refused", says: "No tokens moved" },
+                { tag: "moved", settled: "moved", followed: false, title: "probably went through", says: "no receipt" },
+                { tag: "followed", settled: "moved", followed: true, title: "One of your transactions", says: "can't tell which" }]
+        }
+        function test_a_late_transaction_stays_on_screen_until_it_was_seen(data) {
+            fake.earlierTransactions = [{ kind: "bid", ownerId: "openLotAccount0001", transactionId: "", recordId: "waits", settled: "", mayBeIncluded: false },
+                { kind: "bid", ownerId: "openLotAccount0001", transactionId: "", recordId: "late", settled: data.settled, followed: data.followed, mayBeIncluded: false }]
+            bidPage()
+            verify(shown("liqEarlierNotice").title.indexOf(data.title) >= 0, shown("liqEarlierNotice").title)
+            verify(shown("liqEarlierNotice").message.indexOf(data.says) >= 0, shown("liqEarlierNotice").message)
+            press("liqEarlierSeen")
+            compare(fake.seen, "late")
+            verify(!shown("liqEarlierSeen"))
+        }
+
+        function test_until_the_wallet_answers_it_does_not_say_that_the_network_has_it() {
+            open()
+            fake.flow = { kind: "bid", ownerId: "openLotAccount0001", state: "running", steps: [{ name: "bid", status: "submitting" }] }
+            wait(20)
+            verify(shown("liqFlowWorking").text.indexOf("Your wallet tries it out first, then sends it.") === 0, shown("liqFlowWorking").text)
+        }
+
+        function test_a_step_that_ended_before_it_was_sent_keeps_trying_nothing() {
+            open()
+            fake.flow = { kind: "bid", ownerId: "openLotAccount0001", state: "failed", error: "account_read_failed", reason: "sequencer_unreachable",
+                steps: [{ name: "bid", status: "failed", error: "account_read_failed", reason: "sequencer_unreachable" }] }
+            wait(20)
+            const said = shown("liqFlowError").message
+            verify(said.indexOf("nothing was sent") > 0 && said.indexOf("sequencer_unreachable") > 0 && said.indexOf("keeps trying") < 0, said)
         }
 
         function test_a_private_account_is_set_up_in_two_steps_and_filled() {
@@ -443,7 +478,11 @@ Item {
             // One that holds the other token can't hold this one as well.
             fake.privateAccounts = [{ id: "hiddenAccount0002", native: "0", stablecoins: null, collateral: "4" }]
             wait(20)
-            verify(shown("liqPrivateCreate"))
+            compare(shown("liqPrivateCreate").text, "Create a private account")
+            // Nor can one with a token this app knows nothing about.
+            fake.privateAccounts = fake.privateAccounts.concat([{ id: "hiddenAccount0003", native: "0", stablecoins: null, collateral: null, otherToken: true }])
+            wait(20)
+            compare(shown("liqPrivateCreate").text, "Create a private account")
             fake.privateAccounts = fake.privateAccounts.concat([{ id: "hiddenAccount0001", native: "0", stablecoins: null, collateral: null }])
             wait(20)
             verify(shown("liqPrivatePrepare") && !shown("liqPrivateAmount"))
@@ -468,6 +507,21 @@ Item {
                 compare([fake.started.asset, fake.started.fromId, fake.started.toId].join(), moves[i].join())
                 compare(fake.started.amount, "20")
             }
+        }
+
+        function test_any_of_several_private_accounts_can_be_chosen() {
+            fake.privateAccounts = [{ id: "emptyAccount00001", native: "0", stablecoins: null, collateral: null },
+                { id: "hiddenAccount0001", native: "30", stablecoins: "7", collateral: null }, { id: "hiddenAccount0002", native: "30", stablecoins: "9", collateral: null }]
+            bidPage()
+            press("liqPrivateOpen")
+            compare(shown("liqPrivateCreate").text, "Create another one")
+            compare(shown("liqPrivateAccount").full, "hiddenAccount0001")
+            compare(shown("liqPrivateWhich").model.length, 3)
+            shown("liqPrivateWhich").activated(1)
+            compare(shown("liqPrivateAccount").full, "hiddenAccount0002")
+            shown("liqPrivateWhich").activated(2)
+            compare(shown("liqPrivateAccount").full, "emptyAccount00001")
+            verify(shown("liqPrivatePrepare"))
         }
 
         function test_a_claim_to_a_private_account_says_that_the_owner_is_named() {

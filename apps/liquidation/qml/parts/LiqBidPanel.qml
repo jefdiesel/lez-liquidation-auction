@@ -98,7 +98,7 @@ LiqCard {
             objectName: "liqPrivatePublic"
             Layout.fillWidth: true
             wrapMode: Text.WordWrap
-            text: qsTr("Everyone can see this auction, how much was bid, and the public accounts that get the collateral and the change. Your private account isn't named. Whoever knows that one of those public accounts is yours knows that you bid.")
+            text: qsTr("Everyone can see this auction, how much was bid, and the public accounts that get the collateral and the change. Your private account isn't named. Whoever knows that one of those public accounts is yours knows that you bid. The network's node can also find out which private account it is, because the wallet asks it about that account.")
         }
         LogosText {
             objectName: "liqPrivateTime"

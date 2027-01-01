@@ -64,6 +64,7 @@ public slots:
     QVariantMap startAction(QVariantMap request) override;
     void dismissFlow() override;
     void stopWaiting() override;
+    void dismissEarlier(QString recordId) override;
     void setRecordsAside() override;
 
 private:

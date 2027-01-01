@@ -19,9 +19,9 @@ Not in it: debt and surplus auctions, a bot, and creating a public token account
 
 A bid can be paid from a private account, and a claim can go to one. The card *Bid from a private account* on the auction's page creates the account, makes it able to hold the token, and moves tokens in and out.
 
-- **Bid.** Everyone sees the auction, the amount and the public accounts that get the collateral and the change. The private account isn't named.
+- **Bid.** Everyone sees the auction, the amount and the public accounts that get the collateral and the change. The private account isn't named. Whoever runs the network's node can still tell which one it is, because the wallet asks the node about it.
 - **Claim.** The owner still signs in public, and the private account that receives is named with the amount. Only what it does later is hidden.
-- **Time.** The wallet makes a proof on this computer, which takes minutes. The page says so before the click, and *Nothing is sent yet* while it runs. If the app is closed before the proof is done, nothing is sent; when it opens again it finds its note and asks the network before it sends anything else.
+- **Time.** The wallet makes a proof on this computer, which takes minutes. The page says so before the click, and *Nothing is sent yet* while it runs. If Basecamp is closed before the proof is done, nothing is sent. If only the app's tab is closed, the wallet goes on and sends it. Either way the app finds its note when it opens again, and sends nothing else until it knows, or until you stop waiting.
 - **Meanwhile the auction goes on.** The price only falls, so the bid buys at least what was agreed to. Somebody else can be first: then it buys what is left, or nothing, and the fee is gone.
 - **The fee** isn't capped after the proof has started: the wallet proves again with a higher one if the network's price rose. The page says so.
 
@@ -29,7 +29,7 @@ What is public for each step is in the [module's README](../../modules/liquidati
 
 ## What it promises
 
-- Nothing is sent twice. Before it sends, the app writes a note with the signers' nonces, and it sends nothing else until that transaction is settled, also after a restart. Waiting is not a failure, however long a block takes.
+- Nothing is sent twice. Before it sends, the app writes a note with the signers' nonces, and it sends nothing else until that transaction is settled, also after a restart. Waiting is not a failure, however long a block takes. You can stop waiting for one. If it goes through later, the app says so and sends nothing until you have confirmed that you saw it.
 - A bid goes out with exactly the least collateral that was on the screen. The discount only grows, so a slow block can't break it. If someone bids first, the bid buys what is left at that rate or better, or does nothing and costs the network fee.
 - The page shows the most the network fee can be, and the transaction is signed for no more than that. If the fee rose past it before the click, nothing is sent and the page shows the new one.
 - A liquidation is checked again at the click, and by the module right before the wallet sends it. It is sent only if it still opens the same auction for at least the same reward, and is paid by the fee payer that was shown. After that the borrower can still repay or add collateral, or someone else can liquidate the loan first. The program then refuses it, and the network fee is lost. The page says so above the button.

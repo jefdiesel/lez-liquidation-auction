@@ -23,14 +23,13 @@ LiqCard {
     property bool open: false
     property bool creating: false
     readonly property var accounts: backend ? Array.from(backend.privateAccounts || []) : []
-    // One that holds the token already, or else one that holds nothing.
-    readonly property var account: {
-        for (let row = 0; row < accounts.length; ++row)
-            if (T.clean(accounts[row][token]) !== "") return accounts[row]
-        for (let row = 0; row < accounts.length; ++row)
-            if (T.clean(accounts[row].stablecoins) === "" && T.clean(accounts[row].collateral) === "") return accounts[row]
-        return null
-    }
+    // Those that hold the token already, then those that hold none: an account holds only one kind.
+    readonly property var usable: accounts.filter(function(entry) { return T.clean(entry[token]) !== "" })
+        .concat(accounts.filter(function(entry) {
+            return T.clean(entry.stablecoins) === "" && T.clean(entry.collateral) === "" && entry.otherToken !== true
+        }))
+    property string chosen: ""
+    readonly property var account: usable.filter(function(entry) { return entry.id === chosen })[0] || usable[0] || null
     readonly property string accountId: account ? account.id : ""
     readonly property bool prepared: account !== null && T.clean(account[token]) !== ""
     readonly property bool bidding: token === "stablecoins"
@@ -89,16 +88,32 @@ LiqCard {
         }
         LogosButton {
             objectName: "liqPrivateCreate"
-            visible: root.backend !== null && root.backend.privateRead === true && root.account === null
+            visible: root.backend !== null && root.backend.privateRead === true
             enabled: !root.creating
-            text: root.creating ? qsTr("Creating…") : qsTr("Create a private account")
-            variant: LogosButton.Variant.Primary
+            text: root.creating ? qsTr("Creating…") : root.account === null ? qsTr("Create a private account") : qsTr("Create another one")
+            variant: root.account === null ? LogosButton.Variant.Primary : LogosButton.Variant.Secondary
             onClicked: {
                 root.creating = true
-                root.runtime.watch(root.backend.createAccountPrivate(), function() {
+                root.runtime.watch(root.backend.createAccountPrivate(), function(id) {
                     root.creating = false
+                    root.chosen = T.clean(id)
                     root.backend.refresh()
                 }, function() { root.creating = false })
+            }
+        }
+        LogosFormField {
+            Layout.fillWidth: true
+            visible: root.usable.length > 1
+            label: qsTr("Which one")
+            LogosComboBox {
+                objectName: "liqPrivateWhich"
+                Layout.fillWidth: true
+                model: root.usable.map(function(entry) {
+                    return T.shortId(entry.id) + " · " + (T.clean(entry[root.token]) === "" ? qsTr("empty") : T.amount(entry[root.token]))
+                })
+                currentIndex: root.usable.indexOf(root.account)
+                Accessible.name: qsTr("Which private account")
+                onActivated: function(index) { root.chosen = root.usable[index].id }
             }
         }
         LiqValue {
