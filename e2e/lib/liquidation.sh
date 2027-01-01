@@ -28,6 +28,10 @@ NO_SYSTEM_AUCTIONS=(--protocol-token-definition-id none --surplus-threshold 0 --
   --surplus-initial-price 0 --surplus-step-ratio 0
   --surplus-step-milliseconds 0 --surplus-price-floor 0 --debt-lot 0 --debt-initial-price 0
   --debt-step-ratio 0 --debt-step-milliseconds 0 --debt-price-cap 0)
+# What the house starts with, and the actors its initialization names for it. A suite can change
+# both in before_initializing.
+SYSTEM_AUCTIONS=("${NO_SYSTEM_AUCTIONS[@]}")
+SYSTEM_ACTORS=()
 WINDOW_MS=16384000
 
 DEBT_CEILING=1000000000000
@@ -150,16 +154,18 @@ liquidation_setup() {
     --maximum-oracle-price-age-milliseconds 86400000 \
     --initial-redemption-price "$FIXED_POINT_ONE" --stablecoin-name "Liquidation test" \
     --minimum-debt-amount 10 --debt-ceiling "$DEBT_CEILING"
+  # A suite can define this to give the house a protocol token.
+  if declare -F before_initializing >/dev/null; then before_initializing; fi
   tx "initialize the liquidation program" 0 --program liquidation send --root "$liquidation" \
     --signer "$liquidation" --no-auto-actors --actor "$house@liquidation" \
-    --actor "$ledger@liquidation" -- initialize \
+    --actor "$ledger@liquidation" ${SYSTEM_ACTORS[@]+"${SYSTEM_ACTORS[@]}"} -- initialize \
     --host-engine-id "$engine" --host-program-id "$stablecoin" --token-program-id "$token" \
     --collateral-definition-id "$usdc" --stablecoin-definition-id "$definition" \
     --price-feed-id "$feed" --price-feed-program-id "$twap_oracle" \
     --maximum-price-age-milliseconds "$MAXIMUM_PRICE_AGE_MS" \
     --initial-discount "$INITIAL_DISCOUNT" --discount-per-millisecond "$DISCOUNT_PER_MS" \
     --maximum-discount "$MAXIMUM_DISCOUNT" --reward-ratio "$REWARD_RATIO" \
-    "${NO_SYSTEM_AUCTIONS[@]}"
+    "${SYSTEM_AUCTIONS[@]}"
   # A suite can define this to test what the configuration refuses.
   if declare -F before_configuring >/dev/null; then before_configuring; fi
   configure "configure the liquidation, before the first loan" 0 "$stablecoin" "$liquidation" \
