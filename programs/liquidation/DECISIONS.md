@@ -316,6 +316,8 @@ Compute units, metered on the same guests (`every_step_fits_the_compute_limit` i
 | Surplus bid, the last one, with change | 257,987 |
 | Close a surplus auction | 134,458 |
 
+The four rows of the surplus auction were measured before the checks of section 15. Those checks changed the other rows by 1,017 cycles at most.
+
 On a local sequencer, `modules/liquidation/tests/e2e/liquidation-module-system.sh` runs one round with public accounts: a collateral auction that ends short, a debt auction that two bidders cover, settling, and a surplus auction that is closed before all of it is sold.
 
 Not tested: real proofs of either auction, private bids on them on a sequencer, and a protocol token whose supply is near the limit of its 128 bits. There, minting would fail, and the auction would end only at its cap.
