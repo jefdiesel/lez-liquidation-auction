@@ -948,10 +948,12 @@ LOGOS_TEST(a_claim_to_a_private_account_is_public_but_for_the_account) {
         f.wallet().private_accounts[fixture::REWARD_HEX]["actor_states"] = json::array();
     };
     behind();
+    f.wallet().without_holding = error("send_generic_private_transaction_with_accounts: wallet FFI error 99").dump();
     f.wallet().dry_run_reply = dryRun(nullptr).dump();
     const LogosMap request{{"auctionId", fixture::AUCTION}, {"toId", fixture::REWARD}, {"feePayerId", fixture::PAYER}};
-    const auto owner = f.module.previewClaim(request).at("ownerId");
-    LOGOS_ASSERT_EQ(owner, json(OWNER));
+    const auto first = f.module.previewClaim(request);
+    LOGOS_ASSERT_EQ(first.at("refusals"), json::array());
+    LOGOS_ASSERT_EQ(first.at("ownerId"), json(OWNER));
     LOGOS_ASSERT_EQ(f.module.claimCollateral(request).at("error"), json("account_not_in_wallet"));
     f.wallet().inventory.push_back({{"account_id", OWNER_HEX}, {"is_public", true}});
     // Enough for the fee now, but not for what it can become while this is proven.

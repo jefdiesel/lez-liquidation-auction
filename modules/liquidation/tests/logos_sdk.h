@@ -75,6 +75,8 @@ struct TestLezCore {
     std::int64_t synced = 0;
     // What the network made of them since the wallet last read its blocks.
     std::map<std::string, nlohmann::json> on_chain;
+    // What a private run answers while one of the accounts holds nothing, as the wallet knows it.
+    std::string without_holding;
     // The wallet can't read the blocks.
     bool away = false;
     std::vector<std::string> program_kinds;
@@ -98,6 +100,8 @@ struct TestLezCore {
         const std::vector<std::vector<std::uint8_t>>& codes, const std::vector<std::string>& kinds,
         const std::vector<std::string>& programs, const std::string& fee_params, bool dry_run, logos::CallError*,
         int = 0) {
+        for (const auto& [id, state] : private_accounts)
+            if (!without_holding.empty() && state.at("actor_states").empty()) return without_holding;
         program_kinds = kinds;
         program_kinds.insert(program_kinds.begin(), kind);
         program_sizes = {code.size()};
