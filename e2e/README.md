@@ -11,6 +11,7 @@ e2e/
   build-tools.sh     # builds the sequencer and wallet from LEZ, spel from spel
   lib/chain.sh       # the local chain: standalone sequencer, wallet, funded fee payer
   lib/common.sh      # what every suite shares: steps, checks, the tally
+  lib/system-auctions.sh, lib/private-accounts.sh  # what several liquidation suites share
   lib/logoscore.sh   # what the module suites share: logosctl, the module installs, the daemon
   suites/<suite>.sh  # one flow each; runnable on their own against any sequencer
 modules/<module>/tests/e2e/<suite>.sh   # module suites, run the same way
@@ -35,6 +36,7 @@ suite, `<program>-module`, drives a Logos core module and `lez_core` through a h
 | `oracle-module` | `oracle_module`: a key creates its feed, opens a window and moves its price; anyone records and publishes, the source paying for its own record; refusals before sending |
 | `liquidation-module` | `liquidation_module`: finds two loans by reading the blocks, liquidates one, two bids, the second for more than the debt left, the claim; refusals before sending |
 | `liquidation-module-system` | `liquidation_module`: a bid that ends short and leaves bad debt, a debt auction bought in two parts, settling, a surplus auction paid for with protocol tokens and closed with a rest; refusals before sending |
+| `liquidation-module-system-private` | one private account bids for debt, another for surplus; what they get, what is minted and burned, and that the transactions don't name them |
 | `liquidation-module-bot` | the [liquidator bot](../modules/liquidation/bot/README.md): a stale price brought back, a stop in the middle of a send, two bots and one bad loan out of three, bids up to a limit, the day's fee limit |
 
 ## Versions

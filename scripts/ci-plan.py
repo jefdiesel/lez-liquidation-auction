@@ -217,6 +217,7 @@ COMPONENTS = [
     e2e("liquidation-module-private"),
     e2e("liquidation-module-bot"),
     e2e("liquidation-module-system"),
+    e2e("liquidation-module-system-private"),
     {
         "kind": "single",
         "name": "integration",
