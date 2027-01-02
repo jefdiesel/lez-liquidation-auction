@@ -47,6 +47,10 @@ ONE = 10**27
 RECORDS_FOR_ONE_PRICE = 3
 # After a race it lost for a loan it leaves that loan alone for a minute, then two, four, up to this.
 LONGEST_PAUSE = 3600
+# A fee from longer ago says nothing about the next one.
+USUAL_SECONDS = 600
+# What keeps loans from being liquidated, and no auction from taking bids.
+STOPS_NO_BID = {"protocol_frozen", "redemption_price_zero", "liquidation_not_configured"}
 BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
 
@@ -313,8 +317,9 @@ class Bot:
         self.module, self.settings, self.send = module, settings, send
         self.notes, self.ledger = cli.Note(folder), Ledger(folder)
         self.said, self.saying = set(), set()
-        # What a liquidation took at the most the last time. A loan worth less needs no preview.
-        self.usual = 0
+        # By kind: what one took at the most the last time, and when that was. What is worth less needs
+        # no preview.
+        self.usual = {}
 
     def say(self, text):
         """What is still so from one round to the next is said once."""
@@ -337,15 +342,15 @@ class Bot:
             return True
         # Somebody can hold up the reading of blocks, and a first reading takes an hour. Neither may
         # hold up the rest, so there is a little of it in each round.
-        reading, view, worked = False, None, False
+        reading, view, worked, synced = False, None, False, False
         for duty in DUTIES:
             try:
                 if duty is Bot.keep_price:
                     plans = duty(self, self.module.read("deployment"))
                 else:
                     if view is None:
-                        scan = self.module.read("sync", {"seconds": 8})
-                        reading = not scan["behind"] and (not scan["upToDate"] or bool(scan.get("unchecked")))
+                        if not synced:
+                            synced, reading = True, self.sync()
                         view = self.list()
                     plans = duty(self, view) if view else ()
                 for plan in plans:
@@ -358,6 +363,16 @@ class Bot:
         if not worked:
             raise cli.Failure("no_answer", {"reason": "nothing could be read in this round"})
         return reading
+
+    def sync(self):
+        """Reads on in the blocks. True if there are more. What is known already is worth a look also
+        when that fails."""
+        try:
+            scan = self.module.read("sync", {"seconds": 8})
+        except cli.Failure as failure:
+            self.say(" ".join(cli.reasons(failure)))
+            return False
+        return not scan["behind"] and (not scan["upToDate"] or bool(scan.get("unchecked")))
 
     def list(self):
         """The loans and auctions. Every one in it was read from the chain, and is previewed before
@@ -497,7 +512,7 @@ class Bot:
                 continue
             # Anybody can open hundreds of tiny loans.
             estimate = Fraction(int(loan["estimatedReward"]) * ONE, price)
-            if estimate < self.usual * self.settings.fee_token_value + self.settings.margin:
+            if estimate < self.usual_fee("liquidate") * self.settings.fee_token_value + self.settings.margin:
                 self.say(f"Not worth it: liquidating {loan['positionId']}, for about {int(estimate)} stablecoins.")
                 continue
             if self.ledger.paused(loan["positionId"]):
@@ -507,7 +522,11 @@ class Bot:
             action, preview = self.preview("liquidate", name, position=loan["positionId"],
                                            reward_to=self.settings.reward_to)
             if preview:
-                self.usual = self.most(preview.get("fee")) or self.usual
+                self.remember_fee("liquidate", preview)
+                if not preview["startingPrice"]:
+                    # Somebody published it between the module's reading and the wallet's.
+                    self.say(f"The price was just renewed. The next round looks at {loan['positionId']} again.")
+                    continue
                 yield Plan(action, preview, f"liquidate {loan['positionId']}, debt {preview['debtToCover']},"
                            f" for a reward of {preview['reward']} collateral",
                            worth=Fraction(int(preview["reward"]) * ONE, int(preview["startingPrice"])),
@@ -515,7 +534,7 @@ class Bot:
 
     def bid(self, view):
         settings = self.settings
-        if not settings.bid or not self.may_sell(view):
+        if not settings.bid or not self.may_bid(view):
             return
         open_ones = [auction for auction in view["auctions"] if auction["status"] == "open"
                      and Fraction(int(auction["discount"]) * 100, ONE) >= settings.minimum_discount_percent]
@@ -527,11 +546,18 @@ class Bot:
             return
         for auction in sorted(open_ones, key=lambda one: -int(one["discount"])):
             name, pay = f"bidding in {auction['auctionId']}", min(rest, int(auction["debtLeft"]))
+            # Anybody can leave hundreds of auctions with next to nothing in them.
+            usual = self.usual_fee("bid")
+            each = Fraction(ONE * ONE, int(auction["price"]) * int(view["deployment"]["startingPrice"]))
+            if usual and pay * (each - 1) < usual * settings.fee_token_value + settings.margin:
+                self.say(f"Not worth it: {name}, for about {max(int(pay * (each - 1)), 0)} stablecoins.")
+                continue
             fields = {"auction": auction["auctionId"], "bidder": settings.bidder, "pay": pay,
                       "collateral_to": settings.collateral_to, "change_to": settings.change_to}
             action, preview = self.preview("bid", name, **fields)
             if not preview:
                 continue
+            self.remember_fee("bid", preview)
             action.request["minimumCollateral"] = preview["suggestedMinimum"]
             # By the feed's price of now, not by the one the auction opened with.
             value = Fraction(int(preview["collateral"]) * ONE, int(view["deployment"]["startingPrice"]))
@@ -636,7 +662,21 @@ class Bot:
             self.say(f"No loan can be liquidated now: {', '.join(blockers)}")
         return not blockers and bool(view["deployment"]["startingPrice"])
 
+    def may_bid(self, view):
+        """Whether the feed has a price to measure a discount by. Bids go on where liquidations don't."""
+        blockers = {one["code"] for one in view["deployment"]["blockers"]}
+        return not blockers - STOPS_NO_BID and bool(view["deployment"]["startingPrice"])
+
     # ── Sending ──
+
+    def usual_fee(self, kind):
+        """0 after a while: a fee that was high once would otherwise never be looked at again."""
+        fee, at = self.usual.get(kind, (0, 0))
+        return fee if time.time() - at < USUAL_SECONDS else 0
+
+    def remember_fee(self, kind, preview):
+        if most := self.most(preview.get("fee")):
+            self.usual[kind] = (most, time.time())
 
     def most(self, fee):
         """The most a transaction is signed for, when the day's limits leave that much."""
@@ -683,11 +723,13 @@ class Bot:
         try:
             known = cli.hand_over(self.module, self.notes, note, plan.action, plan.preview, str(most))
         except cli.Failure as failure:
-            # Once the node has the signed transaction, only the node says that it didn't take it.
-            if not failure.reply.get("handedOver"):
+            # Once the node has the signed transaction, only the node says that it didn't take it. Then
+            # it counts, and the next round reads the limits and the accounts again.
+            handed = bool(failure.reply.get("handedOver"))
+            if not handed:
                 self.ledger.drop(note["id"])
-            self.say(f"Not sent: {plan.text}. {' '.join(cli.reasons(failure))}")
-            return False
+            self.say(f"Not {'taken' if handed else 'sent'}: {plan.text}. {' '.join(cli.reasons(failure))}")
+            return handed
         self.say(f"Sent: {plan.text} ({note.get('transactionId')})." if known
                  else f"It isn't known whether this was sent: {plan.text}.")
         return True

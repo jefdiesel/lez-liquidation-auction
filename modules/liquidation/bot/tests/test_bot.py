@@ -1,5 +1,7 @@
 """python3 -m unittest discover modules/liquidation/bot/tests"""
 
+import importlib.machinery
+import importlib.util
 import json
 import os
 import signal
@@ -59,7 +61,8 @@ def loan(name, liquidatable=True, reward="250"):
 
 
 def auction(name, percent, debt="600", status="open"):
-    return {"auctionId": name, "status": status, "discount": str(percent * ONE // 100), "debtLeft": debt}
+    return {"auctionId": name, "status": status, "discount": str(percent * ONE // 100), "debtLeft": debt,
+            "price": str(ONE * 4 // 5 * (100 - percent) // 100)}
 
 
 def sale(name, price, rest="600", status="open", closable=False):
@@ -247,13 +250,21 @@ class Bot(unittest.TestCase):
             self.assertEqual(self.sends(), ["updatePrice"])
             os.unlink(os.path.join(self.state, "last-transaction.json"))
 
+    def test_a_block_that_cannot_be_read_does_not_hold_up_what_is_known(self):
+        self.answers(overview([loan("debtor")]), sync=error("block_unavailable"), previewLiquidate=LIQUIDATION,
+                     liquidate=SENT)
+        self.assertIn("block_unavailable", self.send())
+        self.assertEqual(self.sends(), ["liquidate"])
+        # It isn't tried again for each duty.
+        self.assertEqual(len(self.calls("sync")), 1)
+
     def test_an_old_list_is_not_acted_on(self):
         self.answers(overview([loan("debtor")], coverage="node_behind"), previewLiquidate=LIQUIDATION, liquidate=SENT)
         self.assertIn("The node is behind", self.send())
         self.assertEqual(self.sends(), [])
 
     def test_a_network_that_does_not_answer_is_asked_again_and_not_sent_to(self):
-        self.answers(sync="silence", deployment="silence", previewLiquidate=LIQUIDATION, liquidate=SENT)
+        self.answers(sync="silence", overview="silence", deployment="silence", previewLiquidate=LIQUIDATION, liquidate=SENT)
         self.assertIn("no_answer", self.send(code=FAILED))
         self.assertEqual(self.sends(), [])
 
@@ -405,6 +416,22 @@ class Bot(unittest.TestCase):
         self.assertIn("Sent: liquidate debtor", self.send())
         self.assertEqual(len(self.calls("previewLiquidate")), 1)
 
+    def test_one_high_fee_is_forgotten_after_a_while(self):
+        loader = importlib.machinery.SourceFileLoader("liquidation_bot", TOOL)
+        tool = importlib.util.module_from_spec(importlib.util.spec_from_loader("liquidation_bot", loader))
+        sys.dont_write_bytecode = True
+        loader.exec_module(tool)
+        bot = tool.Bot.__new__(tool.Bot)
+        for ago, usual in ((0, 100), (599, 100), (601, 0)):
+            bot.usual = {"liquidate": (100, time.time() - ago)}
+            self.assertEqual(bot.usual_fee("liquidate"), usual)
+        self.assertEqual(bot.usual_fee("bid"), 0)
+
+    def test_a_loan_whose_price_came_too_late_to_be_read_waits_for_the_next_round(self):
+        self.answers(overview([loan("first"), loan("second")]), liquidate=SENT,
+                     previewLiquidate=[{**LIQUIDATION, "startingPrice": None}, LIQUIDATION])
+        self.assertIn("Sent: liquidate second", self.send())
+
     def test_nothing_is_liquidated_while_the_chain_takes_none(self):
         self.answers(overview([loan("debtor")], blockers=["price_stale"]))
         self.assertIn("No loan can be liquidated now: price_stale", self.send())
@@ -539,6 +566,8 @@ class Bot(unittest.TestCase):
         rich = ok(stablecoins=[{"id": PURSE, "balance": "50000"}])
         for percent, sent in ((95, 1), (91, 0)):
             view = overview(auctions=[auction("lot", 10), auction("better", 5)])
+            # It opened after the fall, at a lower price.
+            view["auctions"][1]["price"] = str(ONE // 2)
             view["deployment"]["startingPrice"] = str(ONE * 5 // 4 * 100 // percent)
             good = {**BID, "paid": "600", "collateral": "1000"}
             self.answers(view, previewBid=[{**BID, "paid": "7200", "collateral": "10000"}, good], placeBid=SENT,
@@ -547,6 +576,30 @@ class Bot(unittest.TestCase):
             self.assertEqual(self.calls("placeBid")[0][1]["auctionId"], "lot" if sent else "better", shown)
             self.forget()
         self.assertIn("Not worth it: bidding in lot", shown)
+
+    def test_bids_go_on_while_the_stablecoin_is_frozen(self):
+        self.bidding()
+        self.answers(overview([loan("debtor")], [auction("lot", 9)], blockers=["protocol_frozen"]), previewBid=BID,
+                     placeBid=SENT, tokenHoldings=ok(stablecoins=[{"id": PURSE, "balance": "5000"}]))
+        self.assertIn("No loan can be liquidated now: protocol_frozen", self.send())
+        self.assertEqual(self.sends(), ["placeBid"])
+
+    def test_hundreds_of_leftover_auctions_cost_no_preview_each(self):
+        self.bidding()
+        dust = [auction(f"dust{number}", 20, debt="1") for number in range(150)]
+        self.answers(overview(auctions=[*dust, auction("lot", 15)]), placeBid=SENT,
+                     previewBid=[{**BID, "paid": "1", "collateral": "2"}, BID],
+                     tokenHoldings=ok(stablecoins=[{"id": PURSE, "balance": "5000"}]))
+        self.assertIn("Sent: bid 600 in lot", self.send())
+        self.assertEqual(len(self.calls("previewBid")), 2)
+
+    def test_after_a_bid_the_node_had_no_other_goes_out_in_that_round(self):
+        self.bidding()
+        refused_late = error("refused", refusals=[{"code": "fee_payer_short", "message": ""}], handedOver=True)
+        self.answers(overview(auctions=[auction("one", 9), auction("two", 9)]), previewBid=BID, placeBid=refused_late,
+                     tokenHoldings=ok(stablecoins=[{"id": PURSE, "balance": "5000"}]))
+        self.send()
+        self.assertEqual(self.sends(), ["placeBid"])
 
     def test_the_word_of_the_node_gives_no_bid_back_to_the_limits(self):
         self.bidding()
@@ -563,7 +616,7 @@ class Bot(unittest.TestCase):
             self.answers(overview(auctions=[auction("lot", 9)]), previewBid=BID,
                          placeBid=error("refused", refusals=[{"code": "fee_payer_short", "message": ""}], **handed),
                          tokenHoldings=ok(stablecoins=[{"id": PURSE, "balance": "5000"}]))
-            self.assertIn("Not sent: bid 600", self.send())
+            self.assertIn(f"Not {'taken' if handed else 'sent'}: bid 600", self.send())
             self.assertIsNone(self.note())
             self.assertEqual(self.file("bot-ledger.json")["paid"], paid)
 
