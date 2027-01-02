@@ -64,6 +64,7 @@ What is public for each step is in the [module's README](../../modules/liquidati
 | `LIQUIDATION_PROGRAM_ID` | The liquidation program. Needed. |
 | `LIQUIDATION_START_BLOCK` | Where to start looking for loans and auctions: the block of the deployment. |
 | `LIQUIDATION_SEQUENCER_RPC_URL` | The sequencer, if it isn't the wallet's. |
+| `LIQUIDATION_PROGRAM_IMAGES` | The image IDs of the programs, for any other deployment than the one on the testnet. Without them the app refuses everything that is done from a private account there. How to make the list: [the module's README](../../modules/liquidation/README.md). |
 
 ## What it keeps on the device
 

@@ -23,6 +23,14 @@ Set these on the module host.
 
 For the deployment on Logos's public testnet: program `6yBK3JRxATvSmQfEqoiniEa1zPvEeLfTGX4cYZ9rRN6s`, start block `33392`, price window `614400000`.
 
+**A deployment of your own** needs one more step. The module knows only the programs of the testnet deployment above. Without the list, every private bid, claim and preparation at your own programs is refused as `program_not_known`, and nothing is sent. Public ones work, but the module can't check then whether the node names the right programs.
+
+1. Keep the address that `spel deploy` prints for each of the four programs: token, twap_oracle, stablecoin and liquidation.
+2. Print each image ID from the file you deployed, not from the network: `spel program-id target/guest/token.bin`, and so on. It is the line `ImageID (hex bytes)`.
+3. Start the module's host, or Basecamp, with all four: `LIQUIDATION_PROGRAM_IMAGES=<token address>=<image>,<twap_oracle address>=<image>,<stablecoin address>=<image>,<liquidation address>=<image>`.
+
+If you replace a program under its address, list the new image. Until then it is refused as `program_not_the_pinned_one`. `program_images` in `e2e/lib/common.sh` makes the list for the test suites.
+
 ## How it finds the loans
 
 The endpoint can't list accounts, and it has no index by program. So the module reads the blocks.
