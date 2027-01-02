@@ -194,7 +194,7 @@ LiqCard {
         fieldName: "liqMinimum"
         label: root.words.minimum
         hint: qsTr("For the whole amount you pay. If the auction takes only a part of it, the same share of this counts. Below it the bid does nothing.")
-            + (T.isZero(amount) && amount !== "" ? " " + qsTr("At 0 you accept any price.") : "")
+            + (T.isZero(amount) && amount !== "" ? " " + qsTr("At 0 you could pay and get nothing.") : "")
         maximum: root.minimumIsMine && suggester.preview ? T.clean(suggester.preview.suggestedMinimum) : ""
         maximumText: qsTr("Suggest")
         // Only what the user typed; the suggestion is set by the panel.

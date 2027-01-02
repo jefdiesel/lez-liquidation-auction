@@ -1143,6 +1143,10 @@ Item {
             verify(T.explain("fee_payer_short").indexOf("already names it") > 0)
             verify(T.proofTime().indexOf("memory") > 0)
             verify(T.explain("not_sent:fee_payer_short").indexOf("Nothing was sent") === 0)
+            // The node had it: nobody here can promise that nothing was sent.
+            verify(T.explain("minimum_zero").indexOf("get nothing") > 0)
+            const taken = T.explain("not_taken:fee_payer_short")
+            verify(taken.indexOf("Nothing was sent") < 0 && taken.indexOf("look at your accounts") > 0 && taken.indexOf("doesn't hold enough") > 0)
         }
     }
 }

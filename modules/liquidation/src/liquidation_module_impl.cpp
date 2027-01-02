@@ -717,6 +717,7 @@ LogosMap LiquidationModuleImpl::proofStatus(const LogosMap& request) {
         status["state"] = "failed";
         status["status"] = "error";
         status["error"] = submissionError(proof_->reply);
+        if (refusedByTheSequencer(proof_->reply)) status["handedOver"] = true;
         status["reason"] = jsonString(proof_->reply, "error");
         return status;
     });

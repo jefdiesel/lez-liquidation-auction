@@ -120,7 +120,7 @@ A preview has `accepted` and `refusals`, each a `code` and the program's own mes
 | --- | --- |
 | Any liquidation | `liquidation_not_configured`, `protocol_frozen`, `redemption_price_zero`, `tokens_differ`, `price_unavailable`, `price_stale`, `price_in_future`, `price_of_other_pair`, `price_out_of_range` |
 | This position | `position_not_found`, `position_healthy`, `invalid_reward_holding` |
-| A bid | `auction_over`, `nothing_offered`, `buys_nothing`, `below_minimum`, `insufficient_balance`, `invalid_bidder_holding`, `invalid_collateral_holding`, `invalid_change_holding` |
+| A bid | `auction_over`, `nothing_offered`, `buys_nothing`, `below_minimum`, `minimum_zero` (the programs take a minimum of 0, and a bid could then pay and get nothing when somebody else's lands first), `insufficient_balance`, `invalid_bidder_holding`, `invalid_collateral_holding`, `invalid_change_holding` |
 | A claim | `auction_running`, `nothing_to_claim`, `invalid_collateral_holding` |
 | Settling | `no_bad_debt`, `no_surplus`, `liquidation_not_configured` |
 | Starting an auction | `bad_debt_first`, `auction_open`, `surplus_too_small`, `bad_debt_too_small`, `liquidation_not_configured`, `protocol_frozen` (surplus only) |
@@ -164,7 +164,7 @@ The wallet must hold the fee payer and whoever signs: the bidder's holding for a
 
 Other errors: `config_missing`, `invalid_start_block`, `sequencer_unknown`, `sequencer_not_configured`, `invalid_sequencer_url`, `sequencer_unreachable`, `sequencer_bad_reply`, `response_too_big`, `block_unavailable`, `start_block_ahead_of_chain`, `chain_moved_while_reading` (try again), `not_scanned_yet`, `not_initialized`, `auction_not_found`, `no_system_auctions`, `no_protocol_token`, `collateral_auction_not_closable`, `nothing_to_claim_here`, `invalid_ledger_data`, `too_many_auctions`, `invalid_house_data`, `invalid_engine_data`, `invalid_clock`, `invalid_account_id`, `invalid_transaction_id`, `invalid_amount`, `bad_request`, `invalid_fee_payer`, `fee_payer_unread`, `minimum_missing`, `preview_changed`, `fee_rose`, `account_not_in_wallet`, `wallet_unavailable`, `dry_run_failed` and `backend_error`.
 
-A `refused` with `handedOver` came from the sequencer, after it had the signed transaction. A node that lies can say so and include it all the same. Whoever counts what was spent counts that one too.
+A failure with `handedOver`, also one of `proofStatus`, came from the sequencer, after it had the signed transaction. A node that lies can say so and include it all the same. Whoever counts what was spent counts that one too.
 
 ### Private accounts
 

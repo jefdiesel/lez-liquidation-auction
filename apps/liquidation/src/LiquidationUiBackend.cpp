@@ -60,6 +60,12 @@ bool isOk(const QVariantMap& result)
     return text(result, "status") == QStringLiteral("ok");
 }
 
+// Whether nothing went out, or the network's node had it and says that it didn't take it.
+QString notDone(const QVariantMap& answer)
+{
+    return answer.value(QStringLiteral("handedOver")).toBool() ? QStringLiteral("not_taken:") : QStringLiteral("not_sent:");
+}
+
 QVariantMap errorResult(const QString& error, const QString& reason = {})
 {
     return { { QStringLiteral("status"), QStringLiteral("error") },
@@ -867,10 +873,10 @@ QVariantMap LiquidationUiBackend::submit(const QString& kind, QVariantMap& conte
     if (text(result, "error") == QStringLiteral("refused")) {
         // The programs or the sequencer refused it before it was sent: name the rule.
         const QVariantMap refusal = result.value(QStringLiteral("refusals")).toList().value(0).toMap();
-        return errorResult(QStringLiteral("not_sent:") + text(refusal, "code"), text(refusal, "message"));
+        return errorResult(notDone(result) + text(refusal, "code"), text(refusal, "message"));
     }
     if (const QString error = text(result, "error"); error == QStringLiteral("preview_changed") || error == QStringLiteral("fee_rose"))
-        return errorResult(QStringLiteral("not_sent:") + error);
+        return errorResult(notDone(result) + error);
     if (text(result, "error") == QStringLiteral("dry_run_failed"))
         return errorResult(QStringLiteral("dry_run_failed"), text(result, "feeErrorMessage"));
     if (const QString proof = text(result, "proofId"); !proof.isEmpty()) {
@@ -889,7 +895,7 @@ QVariantMap LiquidationUiBackend::proofOutcome(const QVariantMap& status)
     if (failure == QStringLiteral("would_revert"))
         return errorResult(QStringLiteral("not_sent:refused_after_proof"));
     if (failure == QStringLiteral("fee_payer_short"))
-        return errorResult(QStringLiteral("not_sent:fee_payer_short"));
+        return errorResult(notDone(status) + failure);
     // The module was started again meanwhile, or never answered: it may have been sent.
     if (failure == QStringLiteral("proof_not_found") || failure == QStringLiteral("submission_unknown"))
         return {};

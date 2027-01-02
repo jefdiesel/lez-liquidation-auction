@@ -50,7 +50,7 @@ ColumnLayout {
     }
     // Something was different from what was shown when it was about to be sent. Ask for all of it.
     readonly property string flowState: backend ? T.clean(backend.flow.state) : ""
-    onFlowStateChanged: if (flowState === "failed" && root.previewer && T.clean(backend.flow.error).indexOf("not_sent:") === 0) root.previewer.retry(null)
+    onFlowStateChanged: if (flowState === "failed" && root.previewer && /^not_(sent|taken):/.test(T.clean(backend.flow.error))) root.previewer.retry(null)
     onObjectionChanged: if (objection !== "" && visible && follow && missing === "") explained(notice)
     onStartErrorChanged: if (startError !== "") explained(notice)
 

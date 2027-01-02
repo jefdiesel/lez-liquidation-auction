@@ -294,10 +294,15 @@ fn outcome(sale: &Sale, pay: u128, fill: Result<Fill, BidRefusal>) -> Value {
     }
 }
 
+/// The programs take a minimum of 0, and somebody else's bid first could then leave the bidder with
+/// a payment that buys nothing.
+const MINIMUM_ZERO: Refusal = Refusal("minimum_zero", "a minimum of 0 can pay for nothing");
+
 /// A minimum that waiting can't break, since every auction's price only moves the bidder's way. It
 /// is 0.1 % under `fill`, for the rounding of a bid that someone else's cuts short. That one can
 /// pay up to a unit too much or get up to a unit too little, and the programs compare the rate
-/// exactly. So it can still be refused when it pays or buys less than 1,000 units.
+/// exactly. So it can still be refused when it pays or buys less than 1,000 units: then the minimum
+/// is all of `fill`. One that is lower would let a bid pay its last unit for nothing.
 fn suggested_minimum(fill: Fill, pay: u128) -> u128 {
     if fill.paid == 0 {
         return 0;
@@ -305,7 +310,7 @@ fn suggested_minimum(fill: Fill, pay: u128) -> u128 {
     // The minimum is for the whole of `pay`, the fill may be for less.
     // Past 128 bits it is an offer that no holding can pay, and the preview says so.
     let whole = u128::try_from(scaled(fill.collateral, pay, fill.paid)).unwrap_or(u128::MAX);
-    whole.saturating_sub(whole.div_ceil(1_000))
+    whole - whole / 1_000
 }
 
 /// [`preview_bid`] on any chain.
@@ -380,6 +385,10 @@ pub fn bid(chain: &dyn Chain, program: AccountId, request: &Bid) -> LiquidationR
             ));
         }
         found.extend(filled.err().map(|refusal| sale.refusal(refusal)));
+        // Only the last of a debt that is worth less than one unit may be paid for nothing.
+        if minimum == 0 && suggested.is_some_and(|suggested| suggested > 0) {
+            found.push(MINIMUM_ZERO);
+        }
     }
     if let Ok(filled) = filled {
         // Said above, if it is the same account. An account of another token is refused also
@@ -550,6 +559,34 @@ mod tests {
         }
     }
 
+    /// A token without decimals: one unit is a lot. What is left after somebody else's bid is worth
+    /// less than one, and covering the last of a debt may buy nothing.
+    #[test]
+    fn a_bid_for_a_few_whole_units_never_pays_for_nothing() {
+        let lot = Lot {
+            collateral: 4,
+            debt: 1_000,
+        };
+        // Rounded up: 300 buy one unit.
+        let price = ONE / 300 + 1;
+        let offer = |pay, minimum_collateral| Offer {
+            pay,
+            minimum_collateral,
+        };
+        let now = fill_bid(lot, offer(300, 0), price, 0).unwrap();
+        assert_eq!((now.paid, now.collateral), (300, 1));
+        let minimum = suggested_minimum(now, 300);
+        assert_eq!(minimum, 1);
+        let left = Lot {
+            collateral: 1,
+            debt: 100,
+        };
+        // With a minimum of 0 the program takes the 100 and gives nothing.
+        let nothing = fill_bid(left, offer(300, 0), price, 0).unwrap();
+        assert_eq!((nothing.paid, nothing.collateral), (100, 0));
+        assert!(fill_bid(left, offer(300, minimum), price, 0).is_err());
+    }
+
     /// A bid passes at the suggested minimum if nobody is first, and one that is cut short after
     /// somebody else's does when it pays and buys 1,000 units or more.
     #[test]
@@ -582,6 +619,7 @@ mod tests {
                     continue;
                 };
                 let minimum = suggested_minimum(now, pay);
+                assert!(minimum > 0 || now.collateral == 0, "it pays for nothing");
                 assert_eq!(bid(lot, pay, minimum, ONE / 50), Ok(now));
                 let left = bid(lot, rival, 0, ONE / 50).map_or(lot, |fill| Lot {
                     collateral: lot.collateral - fill.collateral,

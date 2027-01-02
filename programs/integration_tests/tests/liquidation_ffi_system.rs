@@ -578,7 +578,11 @@ fn a_debt_auction_goes_as_its_previews_say() {
     assert_eq!(asked["accepted"], true, "{asked}");
     assert_eq!(codes(&asked["afterRival"]["refusals"]), ["below_minimum"]);
     assert_eq!(asked["afterRival"]["paid"], "0");
+    // Without any minimum the payment could buy nothing.
     second.minimum_collateral = Some(0);
+    let careless = preview_bid(&world, &second);
+    assert_eq!(codes(&careless["refusals"]), ["minimum_zero"], "{careless}");
+    second.minimum_collateral = Some(1);
     let waiting = preview_bid(&world, &second);
     let promised = waiting["afterRival"].clone();
     assert_eq!(amount(&promised["paid"]), 5);

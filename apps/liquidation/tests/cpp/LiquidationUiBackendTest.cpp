@@ -369,6 +369,12 @@ private slots:
         QTRY_COMPARE(app.state(), QStringLiteral("failed"));
         QCOMPARE(app.error(), QStringLiteral("not_sent:fee_payer_short"));
         QCOMPARE(modules.chain.accepted.size(), 0);
+        // After the node had it, the app can't say that nothing was sent.
+        refusal[QStringLiteral("handedOver")] = true;
+        modules.chain.refuseNext = refusal;
+        QCOMPARE(text(app.press(app.bid(50, 49)), "status"), QStringLiteral("ok"));
+        QTRY_COMPARE(app.state(), QStringLiteral("failed"));
+        QCOMPARE(app.error(), QStringLiteral("not_taken:fee_payer_short"));
         // And it doesn't stand in the way.
         QCOMPARE(text(app.press(app.bid(50, 49)), "status"), QStringLiteral("ok"));
         QTRY_COMPARE(app.state(), QStringLiteral("done"));

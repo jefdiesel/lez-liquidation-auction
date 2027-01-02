@@ -1138,6 +1138,8 @@ LOGOS_TEST(a_proof_that_was_not_sent_says_why_and_one_from_before_a_restart_is_u
         LOGOS_ASSERT_EQ(status.at("status"), json("error"));
         LOGOS_ASSERT_EQ(status.at("state"), json("failed"));
         LOGOS_ASSERT_EQ(status.at("error"), json(code));
+        // Only after the sequencer's own answer does it have the signed transaction.
+        LOGOS_ASSERT_EQ(status.contains("handedOver"), std::string(reason).find("error 21") != std::string::npos);
     }
     LOGOS_ASSERT_EQ(failed("").at("error"), json("submission_unknown"));
     LOGOS_ASSERT_EQ(f.module.proofStatus({{"proofId", "1-1"}}).at("error"), json("proof_not_found"));

@@ -45,6 +45,7 @@ EXPLAIN = {
     "insufficient_balance": "The account has less than that.",
     "invalid_change_holding": "The change can't go to that account. It must hold the token that pays, and not be the one that gets what you buy.",
     "invalid_collateral_holding": "The account that receives must hold the token it gets, and can't be the one that pays.",
+    "minimum_zero": "With a minimum of 0 you could pay and get nothing, when somebody else's bid lands first. Give at least 1.",
     "no_bad_debt": "There is no bad debt.",
     "no_protocol_token": "This deployment has no protocol token, so it has no surplus or debt auctions. Its bad debt can only be settled with surplus.",
     "no_surplus": "There is no surplus to settle bad debt with.",
@@ -191,6 +192,9 @@ def reasons(failure):
         lines.append(f"{code}: {text}" if text else code)
     if reason := reply.get("reason") or reply.get("feeErrorMessage"):
         lines.append(f"  {reason}")
+    if reply.get("handedOver"):
+        lines.append("The node had the signed transaction. Only the node says that it didn't take it:"
+                     " look at your accounts before you send another.")
     return lines
 
 

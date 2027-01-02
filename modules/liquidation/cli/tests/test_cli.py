@@ -256,6 +256,11 @@ class Cli(unittest.TestCase):
 
     def test_a_refused_send_leaves_no_note(self):
         self.answers({"previewBid": [BID], "accountNonces": [nonces(payer="1", purse="2")],
+                      "placeBid": [error("refused", handedOver=True, refusals=[
+                          {"code": "fee_payer_short", "message": ""}])]})
+        shown = self.bid(answer="y\n", code=FAILED)
+        self.assertIn("The node had the signed transaction", shown)
+        self.answers({"previewBid": [BID], "accountNonces": [nonces(payer="1", purse="2")],
                       "placeBid": [error("preview_changed", refusals=[])]})
         self.assertIn("preview_changed", self.bid(answer="y\n", code=FAILED))
         self.assertIsNone(self.note())

@@ -379,6 +379,9 @@ function explain(code, reason, about) {
     var text = clean(code)
     if (text.indexOf("not_sent:") === 0)
         return qsTr("Nothing was sent, and it cost nothing.") + " " + explain(text.slice(9), reason, about)
+    if (text.indexOf("not_taken:") === 0)
+        return qsTr("The network's node had the signed transaction, and says that it didn't take it. To be sure, look at your accounts before you try again.")
+            + " " + explain(text.slice(10), reason, about)
     var system = systemReason(text, clean(about))
     if (system !== "")
         return system
@@ -410,6 +413,7 @@ function explain(code, reason, about) {
     // A bid.
     case "auction_over": return qsTr("This auction is over. There is nothing left to buy.")
     case "auction_not_found": return qsTr("The network doesn't show this auction. If it was opened just now, that can take a moment.")
+    case "minimum_zero": return qsTr("With 0 as the least you accept, you could pay and get nothing when somebody else's bid lands first. Enter at least 1.")
     case "nothing_offered": return qsTr("Enter how many stablecoins to pay.")
     case "buys_nothing": return qsTr("That is too little to buy even one unit of collateral. Pay more.")
     case "below_minimum": return qsTr("This would give less collateral than your \"at least\". Lower that, or wait: the discount only grows.")
