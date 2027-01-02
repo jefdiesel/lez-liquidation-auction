@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use crate::{
     BidRequest, ClaimRequest, CloseRequest, DeploymentRequest, HoldingsRequest, LiquidateRequest,
     LiquidationResult, MoveRequest, OverviewRequest, OwnAuctionsRequest, PrepareRequest,
-    PriceRequest, ProgramRequest, StartRequest, SyncRequest, SystemRequest,
+    PriceRequest, ProgramRequest, ProgramsRequest, StartRequest, SyncRequest, SystemRequest,
 };
 
 /// `{"ok":true,"value":…}` or `{"ok":false,"error":"code"}`.
@@ -191,6 +191,16 @@ pub unsafe extern "C" fn liquidation_preview_move(request_json: *const c_char) -
 pub unsafe extern "C" fn liquidation_program(request_json: *const c_char) -> *mut c_char {
     // SAFETY: Forwarded from this function's caller contract.
     unsafe { call::<ProgramRequest>(request_json, crate::program) }
+}
+
+#[unsafe(no_mangle)]
+/// Says whether a public transaction may name these programs of a deployment.
+///
+/// # Safety
+/// `request_json` must be null or point to a live NUL-terminated byte string.
+pub unsafe extern "C" fn liquidation_programs(request_json: *const c_char) -> *mut c_char {
+    // SAFETY: Forwarded from this function's caller contract.
+    unsafe { call::<ProgramsRequest>(request_json, crate::known) }
 }
 
 #[unsafe(no_mangle)]

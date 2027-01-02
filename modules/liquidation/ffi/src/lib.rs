@@ -31,6 +31,7 @@ pub use deployment::{deployment, DeploymentRequest};
 pub use found::{check, SURE_AFTER};
 pub use overview::{overview, read_overview, OverviewRequest};
 pub use own::{own_auctions, read_own_auctions, OwnAuctionsRequest};
+pub use pins::{known, ProgramsRequest};
 pub use preview::{
     bid, claim, liquidate, preview_bid, preview_claim, preview_liquidate, Bid, BidRequest,
     ClaimRequest, LiquidateRequest,

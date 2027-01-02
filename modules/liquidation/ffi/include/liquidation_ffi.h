@@ -148,6 +148,14 @@ char *liquidation_preview_move(const char *request_json);
 char *liquidation_program(const char *request_json);
 
 /**
+ * Says whether a public transaction may name these programs of a deployment.
+ *
+ * # Safety
+ * `request_json` must be null or point to a live NUL-terminated byte string.
+ */
+char *liquidation_programs(const char *request_json);
+
+/**
  * Reads what became of a transaction: pending, applied or reverted.
  *
  * # Safety

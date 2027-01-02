@@ -830,6 +830,7 @@ LogosMap LiquidationModuleImpl::sendPlan(const LogosMap& plan, const std::string
     if (owned.count(payer) != 0
         || std::any_of(accounts.begin(), accounts.end(), [&](const auto& id) { return owned.count(id) != 0; }))
         return sendPrivately(plan, payer, dry_run, maximum_fee, owned);
+    requireKnown(plan);
     logos::CallError call_error;
     // Without a gas limit beside it the wallet still runs the programs before it sends.
     const std::string fee = maximum_fee.empty() ? "" : json{{"max_fee", maximum_fee}}.dump();
@@ -843,11 +844,23 @@ LogosMap LiquidationModuleImpl::sendPlan(const LogosMap& plan, const std::string
     return walletReply(call_error, reply);
 }
 
+// The node says which programs a deployment has. In a known one each must be known. Where the host
+// names a program itself, as the source of the price, that is enough.
+void LiquidationModuleImpl::requireKnown(const LogosMap& plan) {
+    json programs = json::array();
+    for (const auto& id : plan.at("actorProgramIds"))
+        if (id != NATIVE_PROGRAM) programs.push_back(id);
+    callFfi(liquidation_programs, {{"liquidationProgramId", setting(PROGRAM_ID_ENV)},
+                                   {"programs", std::move(programs)},
+                                   {"images", setting(PROGRAM_IMAGES_ENV)},
+                                   {"priceSourceProgram", setting(PRICE_SOURCE_ENV)}});
+}
+
 // The code comes from the chain, and is only used if it makes the program its header names. The
-// header has to name the image this deployment is known by. For a program without a known one it is
-// taken on the node's word, and the network checks a private transaction against its own.
+// header has to name the image the program is known by. Only the network's clock has none: it runs
+// in public, and the network uses its own.
 std::vector<std::uint8_t> LiquidationModuleImpl::programCode(const std::string& program_id) {
-    json input = settings(true);
+    json input = settings(false);
     input["id"] = program_id;
     const auto known = programs_.find(program_id);
     if (known != programs_.end()) return known->second;

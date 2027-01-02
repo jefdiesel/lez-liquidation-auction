@@ -41,20 +41,14 @@ pub fn receipt(request: ReceiptRequest) -> LiquidationResult {
 pub struct ProgramRequest {
     pub id: String,
     pub sequencer: String,
-    #[serde(rename = "liquidationProgramId")]
-    pub liquidation_program_id: String,
     #[serde(default)]
     pub images: String,
 }
 
-/// The code of a deployed program, for a private transaction to run on this device. Where this
-/// deployment's image ID is known, from the host's list or [`crate::pins`], no other is taken.
+/// The code of a deployed program, for a private transaction to run on this device. Its image ID
+/// must be known, from the host's list or [`crate::pins`]. That is settled before anything is read.
 pub fn program(request: ProgramRequest) -> LiquidationResult {
-    let pinned = pins::image_in(
-        &request.liquidation_program_id,
-        &request.id,
-        &request.images,
-    )?;
+    let pinned = pins::image_to_run(&request.id, &request.images)?;
     let account = PublicAccountRequest {
         id: request.id,
         sequencer: request.sequencer,

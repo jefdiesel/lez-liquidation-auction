@@ -26,6 +26,7 @@ namespace {
 using json = nlohmann::json;
 const std::string TX(64, 'a');
 constexpr char LOADER[] = "JAQ5MVHbCkSYRzXunsrNuM2m1LS859PGveHfoYPAmcvZ";
+constexpr char OTHER_PROGRAM[] = "3JF3sEqM796hk5WFqA6EtmEwJQ9quALszsfJyvXNQKy3";
 constexpr char CLOCK_PROGRAM[] = "7timEoFDdtDAjQdKWNB5GFAHBAtZy6j1hfu6UKvjoki2";
 // The fixture's auction is of this position's collateral.
 constexpr char OWNER[] = "8LLGzHhEvbxgnS9VijKK1xAsn3YJg8tNzFtJrSByjSGt";
@@ -1024,6 +1025,45 @@ LOGOS_TEST(a_transaction_is_followed_by_its_receipt_and_its_signers_nonces) {
     ScopedEnvironment nowhere{"LIQUIDATION_SEQUENCER_RPC_URL", "http://127.0.0.1:1"};
     LOGOS_ASSERT_EQ(f.module.accountNonces({{"accountIds", {fixture::PAYER}}}).at("error"), json("sequencer_unreachable"));
     LOGOS_ASSERT_EQ(f.module.transactionStatus(sent).at("error"), json("sequencer_unreachable"));
+}
+
+// The same deployment, but the node names another program for its tokens.
+void withAnotherTokenProgram(Fixture& f) {
+    const auto text = [](const std::string& hex) {
+        std::string bytes;
+        for (std::size_t at = 0; at < hex.size(); at += 2)
+            bytes += (at == 0 ? "" : ",") + std::to_string(std::stoi(hex.substr(at, 2), nullptr, 16));
+        return bytes;
+    };
+    std::string accounts = f.sequencer.accounts.dump();
+    for (const auto& [from, to] : {std::pair<std::string, std::string>{fixture::TOKEN, OTHER_PROGRAM},
+                                   {text(fixture::TOKEN_HEX), text(std::string(64, '2'))}}) {
+        LOGOS_ASSERT(accounts.find(from) != std::string::npos);
+        for (auto at = accounts.find(from); at != std::string::npos; at = accounts.find(from, at + to.size()))
+            accounts.replace(at, from.size(), to);
+    }
+    f.sequencer.accounts = json::parse(accounts);
+}
+
+LOGOS_TEST(a_known_deployment_does_not_use_a_program_nobody_knows) {
+    Fixture f;
+    withAnotherTokenProgram(f);
+    LOGOS_ASSERT_EQ(f.module.previewBid(f.bid()).at("error"), json("program_not_known"));
+    LOGOS_ASSERT_EQ(f.module.placeBid(f.bid()).at("error"), json("program_not_known"));
+    LOGOS_ASSERT(f.wallet().submissions.empty() && f.wallet().dry_runs.empty());
+    const auto listed = std::string(OTHER_PROGRAM) + "=" + std::string(64, '7');
+    {
+        ScopedEnvironment images{"LIQUIDATION_PROGRAM_IMAGES", listed.c_str()};
+        LOGOS_ASSERT_EQ(f.module.previewBid(f.bid()).at("accepted"), json(true));
+    }
+
+    // To run it here, its code isn't even read.
+    PrivateFixture p;
+    withAnotherTokenProgram(p);
+    LOGOS_ASSERT_EQ(p.module.previewBid(p.privateBid()).at("error"), json("program_not_known"));
+    LOGOS_ASSERT_EQ(p.module.placeBid(p.privateBid()).at("error"), json("program_not_known"));
+    LOGOS_ASSERT(p.sequencer.asked.count(OTHER_PROGRAM) == 0);
+    LOGOS_ASSERT(p.wallet().submissions.empty() && p.wallet().dry_runs.empty());
 }
 
 LOGOS_TEST(a_private_bid_is_proven_here_and_names_no_public_payer) {

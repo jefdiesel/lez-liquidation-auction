@@ -6,6 +6,8 @@
 
 use clock_core::clock_actor;
 use sequencer_reads::image_id;
+use serde::Deserialize;
+use serde_json::json;
 
 use crate::{ids::parse_id, LiquidationError, LiquidationResult};
 
@@ -67,25 +69,56 @@ pub fn image_of(program: &str, images: &str) -> LiquidationResult<Option<Image>>
         .transpose()
 }
 
-/// [`image_of`], in the deployment of `liquidation`. Where that one is known or listed, all of its
-/// programs must be. Which programs those are comes from the node too, so it could name another one
-/// that is really deployed.
+const NOT_KNOWN: LiquidationError = LiquidationError("program_not_known");
+
+fn is_clock(program: &str) -> LiquidationResult<bool> {
+    Ok(parse_id(program)? == clock_actor().program_account_id)
+}
+
+/// [`image_of`], for a program whose code this device is to run.
+///
+/// # Errors
+/// `program_not_known` for one without a known image, whatever the deployment. The network's clock
+/// has none (see [`KNOWN`]), and is the one exception.
+pub fn image_to_run(program: &str, images: &str) -> LiquidationResult<Option<Image>> {
+    match image_of(program, images)? {
+        None if !is_clock(program)? => Err(NOT_KNOWN),
+        image => Ok(image),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProgramsRequest {
+    pub liquidation_program_id: String,
+    pub programs: Vec<String>,
+    #[serde(default)]
+    pub images: String,
+    /// The source of the price, where the host names one: that is the host's own word.
+    #[serde(default)]
+    pub price_source_program: String,
+}
+
+/// Whether a public transaction may name `programs`. Which ones a deployment has comes from the
+/// node, so it could name another one that is really deployed. Where the liquidation program is a
+/// known one, the others must be too. Somebody's own deployment that isn't listed is taken as it
+/// is.
 ///
 /// # Errors
 /// `program_not_known` for one that isn't, but for the network's clock.
-pub fn image_in(
-    liquidation: &str,
-    program: &str,
-    images: &str,
-) -> LiquidationResult<Option<Image>> {
-    let image = image_of(program, images)?;
-    if image.is_none()
-        && image_of(liquidation, images)?.is_some()
-        && parse_id(program)? != clock_actor().program_account_id
-    {
-        return Err(LiquidationError("program_not_known"));
+pub fn known(request: ProgramsRequest) -> LiquidationResult {
+    if image_of(&request.liquidation_program_id, &request.images)?.is_some() {
+        let named = match request.price_source_program.as_str() {
+            "" => None,
+            source => Some(parse_id(source)?),
+        };
+        for program in &request.programs {
+            if Some(parse_id(program)?) != named {
+                image_to_run(program, &request.images)?;
+            }
+        }
     }
-    Ok(image)
+    Ok(json!({}))
 }
 
 #[cfg(test)]
@@ -93,26 +126,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_code_with_a_known_image_runs_here() {
+        let clock = hex(clock_actor().program_account_id.value());
+        let (other, own) = ("22".repeat(32), "11".repeat(32));
+        assert_eq!(image_to_run(&other, ""), Err(NOT_KNOWN));
+        assert_eq!(image_to_run(&clock, ""), Ok(None));
+        assert!(image_to_run(KNOWN[0].0, "").unwrap().is_some());
+        let list = format!("{other}={own}");
+        assert_eq!(image_to_run(&other, &list).unwrap(), image_id(&own));
+        assert_eq!(image_to_run(&own, &list), Err(NOT_KNOWN));
+        // The clock's image is checked where the host lists one.
+        let list = format!("{clock}={own}");
+        assert_eq!(image_to_run(&clock, &list).unwrap(), image_id(&own));
+    }
+
+    #[test]
     fn a_known_deployment_has_only_known_programs() {
         let clock = hex(clock_actor().program_account_id.value());
         let (other, own) = ("22".repeat(32), "11".repeat(32));
-        let known = KNOWN[3].0;
-        assert_eq!(
-            image_in(known, &other, ""),
-            Err(LiquidationError("program_not_known"))
-        );
-        assert_eq!(image_in(known, &clock, ""), Ok(None));
-        assert!(image_in(known, KNOWN[0].0, "").unwrap().is_some());
-        let list = format!("{other}={own}");
-        assert_eq!(image_in(known, &other, &list).unwrap(), image_id(&own));
-        assert_eq!(image_in(&own, &other, ""), Ok(None));
-        // One that the host lists is known in the same way.
+        let ask = |liquidation: &str, programs: &[&str], images: &str| {
+            known(ProgramsRequest {
+                liquidation_program_id: liquidation.to_owned(),
+                programs: programs.iter().map(|&program| program.to_owned()).collect(),
+                images: images.to_owned(),
+                price_source_program: "33".repeat(32),
+            })
+            .map(|_| ())
+        };
+        let ours = KNOWN[3].0;
+        assert_eq!(ask(ours, &[KNOWN[0].0, &clock, ours], ""), Ok(()));
+        assert_eq!(ask(ours, &[KNOWN[0].0, &other], ""), Err(NOT_KNOWN));
+        assert_eq!(ask(ours, &[&other], &format!("{other}={own}")), Ok(()));
+        assert_eq!(ask(ours, &[&"33".repeat(32)], ""), Ok(()));
+        // Somebody's own, until the host lists it.
+        assert_eq!(ask(&own, &[&other], ""), Ok(()));
         let list = format!("{own}={other}");
-        assert!(image_in(&own, &own, &list).unwrap().is_some());
-        assert_eq!(image_in(&own, &clock, &list), Ok(None));
+        assert_eq!(ask(&own, &[&own, &clock], &list), Ok(()));
+        assert_eq!(ask(&own, &[&own, &other], &list), Err(NOT_KNOWN));
         assert_eq!(
-            image_in(&own, &other, &list),
-            Err(LiquidationError("program_not_known"))
+            ask(&own, &[], "x"),
+            Err(LiquidationError("invalid_program_images"))
         );
     }
 

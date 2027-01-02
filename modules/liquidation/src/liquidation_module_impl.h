@@ -153,6 +153,8 @@ private:
     // Runs or proves the programs on this device. Without `dry_run` the answer comes in `proof_`.
     LogosMap sendPrivately(const LogosMap& plan, const std::string& payer, bool dry_run,
                            const std::string& maximum_fee, const std::set<std::string>& owned);
+    // Throws `program_not_known`.
+    void requireKnown(const LogosMap& plan);
     std::vector<std::uint8_t> programCode(const std::string& program_id);
     // Throws while the wallet proves something: it answers nothing else meanwhile.
     void requireWallet();
