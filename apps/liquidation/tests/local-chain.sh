@@ -161,8 +161,10 @@ if [ -n "${FAR_PORT:-}" ]; then
     >"$WORK_DIR/logs/far-node.log" 2>&1 </dev/null &
   echo $! >"$WORK_DIR/far.pid"
 fi
+images="$(program_images token "$token" twap_oracle "$twap_oracle" stablecoin "$stablecoin" liquidation "$liquidation")" || exit 1
 cat >"$WORK_DIR/basecamp.env" <<ENV
 LIQUIDATION_PROGRAM_ID=$liquidation
+LIQUIDATION_PROGRAM_IMAGES=$images
 LIQUIDATION_START_BLOCK=${start_block:-1}
 LIQUIDATION_SEQUENCER_RPC_URL=http://127.0.0.1:${FAR_PORT:-$SEQUENCER_PORT}
 RISC0_DEV_MODE=1

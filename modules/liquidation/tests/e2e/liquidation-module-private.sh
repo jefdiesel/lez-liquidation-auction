@@ -34,7 +34,9 @@ borrow "$dan" "$dan_vault"
 transfer "$carol-stable" "$bob-stable" 700000000
 transfer "$dan-stable" "$alice-stable" 500000000
 
-logoscore_start "LIQUIDATION_PROGRAM_ID=$liquidation" "LIQUIDATION_START_BLOCK=${LIQUIDATION_START_BLOCK:-1}"
+images="$(program_images token "$token" twap_oracle "$twap_oracle" stablecoin "$stablecoin" liquidation "$liquidation")" || exit 1
+logoscore_start "LIQUIDATION_PROGRAM_ID=$liquidation" "LIQUIDATION_PROGRAM_IMAGES=$images" \
+  "LIQUIDATION_START_BLOCK=${LIQUIDATION_START_BLOCK:-1}"
 
 cli() {
   "$repo_root/modules/liquidation/cli/liquidation" --logosctl "$LOGOSCTL" \

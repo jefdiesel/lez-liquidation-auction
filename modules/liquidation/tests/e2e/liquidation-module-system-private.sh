@@ -31,7 +31,8 @@ borrow "$dan" "$dan_vault"
 transfer "$carol-stable" "$alice-stable" 900000000
 transfer "$dan-stable" "$bob-stable" 900000000
 
-logoscore_start "LIQUIDATION_PROGRAM_ID=$liquidation" \
+images="$(program_images token "$token" twap_oracle "$twap_oracle" stablecoin "$stablecoin" liquidation "$liquidation")" || exit 1
+logoscore_start "LIQUIDATION_PROGRAM_ID=$liquidation" "LIQUIDATION_PROGRAM_IMAGES=$images" \
   "LIQUIDATION_START_BLOCK=${LIQUIDATION_START_BLOCK:-1}"
 
 # filled <name> <private id> <asset> <from> <amount>: a private account that can bid.
