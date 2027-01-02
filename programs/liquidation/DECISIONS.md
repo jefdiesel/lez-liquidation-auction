@@ -25,6 +25,8 @@ The feed is read after the seizure, because the host's reply brings the time its
 - The program checks that the feed answers the standard. Whether it is time-weighted depends on which feed is configured, and a feed's confidence interval is ignored.
 - Averaging helps only if somebody records often. `RecordTick` gives the live tick, at the moment of the call, the weight of all the time since the last record. An AMM pool updates the live tick with every swap, but it does not record. After a long gap, one swap and one `RecordTick` right after it can therefore decide most of the average. A record moves the tick by at most 9,116 ticks (about 2.5 times the price), and a publish needs a record from the last four sampling intervals (1/2048 of the window each), but whoever publishes can make that record too. With such a feed, a bot has to call `RecordTick` regularly; anybody may. Read in `twap_oracle/src/record_tick.rs`, not tested here.
 
+**The two tokens' smallest units must not be too far apart.** The starting price is counted in smallest units: how many of the collateral one of the stablecoin is worth. It fits up to 3.4 × 10^11. Above that every liquidation is refused, just when the collateral has fallen. With 18 decimals in both tokens the price is near 1, and nothing realistic reaches that. With 18 decimals in the collateral and 6 in the stablecoin, it is reached when a whole collateral token is worth less than about 2.94 stablecoins. A token on LEZ doesn't say how many decimals it has, so the program can't check this. Whoever deploys does: a price 1,000 times worse than today's should still fit.
+
 ## 2. Whole seizure
 
 **Context.** The position's state would allow taking a part of it.
@@ -48,6 +50,7 @@ The claim is a message the owner signs, naming a holding. Collateral sent to the
 - The `liquidation` suite tests these refusals.
 - The programs do not check any of it. An admin can send the message without the script, so borrowers should look at both headers themselves (`spel program-info <address>`).
 - The token program holds all the collateral and the feed's program sets the price. The same goes for them; the script does not look at them.
+- The network's clock is the one program this can't be asked of. It belongs to whoever runs the network, who can replace it: on the public testnet its header is mutable (read on 2027-01-01). Fees, the age of a price and the time of every auction come from it. Whoever uses these programs accepts the network's clock with them.
 
 **What it gives up.** With both programs immutable, nothing can be repaired in place. If the liquidation program has a bug, or its feed stops for good, this stablecoin can never liquidate again. A production version needs a way out, for example a change that takes effect after a delay long enough for owners to leave.
 

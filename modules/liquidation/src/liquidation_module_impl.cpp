@@ -194,6 +194,18 @@ std::string submissionError(const json& reply) {
     }
 }
 
+// The sequencer answered "Incorrect fee": it had the signed transaction.
+bool refusedByTheSequencer(const json& reply) {
+    return jsonString(reply, "error").find("wallet FFI error 21") != std::string::npos;
+}
+
+// An id as the library reads it (`parse_id`), without what was copied around it.
+std::string cleanId(const std::string& id) {
+    constexpr char space[] = " \t\n\f\r";
+    const auto first = id.find_first_not_of(space);
+    return first == std::string::npos ? std::string() : id.substr(first, id.find_last_not_of(space) - first + 1);
+}
+
 // What went wrong with a call goes along under a name of its own: it proves nothing about whether
 // the wallet sent the transaction.
 json walletReply(const logos::CallError& call_error, const std::string& reply) {
@@ -669,6 +681,7 @@ LogosMap LiquidationModuleImpl::submit(Operation operation, Kind kind, const Log
             if (error == "fee_payer_short") {
                 // The sequencer has one answer for both. Another run says what the fee is now.
                 addDryRun(checked, plan, payer, owned);
+                if (refusedByTheSequencer(reply)) checked["handedOver"] = true;
                 if (rose()) return refuse("fee_rose");
                 checked["refusals"] = payerShort();
                 return refuse("refused");
@@ -930,9 +943,10 @@ void LiquidationModuleImpl::addDryRun(LogosMap& preview, const LogosMap& plan, c
     const bool private_payer = owned.count(payer) != 0;
     preview["fee"] = nullptr;
     preview["feeError"] = "";
-    // The programs allow these, but they only cost a fee, and some a proof.
+    // The programs allow these, but they only cost a fee, and some a proof. An account of another
+    // token can't take the change, and a bid that lands first can make some due.
     static const std::set<std::string> useless{"holding_exists", "nothing_moved", "recorded_already",
-                                               "too_few_records"};
+                                               "too_few_records", "invalid_change_holding"};
     for (const auto& refusal : preview.at("refusals"))
         if (useless.count(jsonString(refusal, "code")) != 0) return;
     const json reply = sendPlan(plan, payer, true, "", owned);
@@ -1042,7 +1056,8 @@ bool LiquidationModuleImpl::hasNothing(const std::string& private_id) {
     return modules().lez_core.get_balance(private_id, false, &call_error) == "0" && call_error.ok();
 }
 
-std::string LiquidationModuleImpl::normalizeAccountId(const std::string& id) {
+std::string LiquidationModuleImpl::normalizeAccountId(const std::string& given) {
+    const std::string id = cleanId(given);
     std::string text = id;
     std::transform(text.begin(), text.end(), text.begin(), [](unsigned char character) {
         return static_cast<char>(std::tolower(character));

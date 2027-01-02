@@ -67,9 +67,9 @@ pub fn image_of(program: &str, images: &str) -> LiquidationResult<Option<Image>>
         .transpose()
 }
 
-/// [`image_of`], in the deployment of `liquidation`. Where that is a known one, all of its programs
-/// are. Which programs those are comes from the node too, so it could name another one that is
-/// really deployed.
+/// [`image_of`], in the deployment of `liquidation`. Where that one is known or listed, all of its
+/// programs must be. Which programs those are comes from the node too, so it could name another one
+/// that is really deployed.
 ///
 /// # Errors
 /// `program_not_known` for one that isn't, but for the network's clock.
@@ -80,7 +80,7 @@ pub fn image_in(
 ) -> LiquidationResult<Option<Image>> {
     let image = image_of(program, images)?;
     if image.is_none()
-        && image_of(liquidation, "")?.is_some()
+        && image_of(liquidation, images)?.is_some()
         && parse_id(program)? != clock_actor().program_account_id
     {
         return Err(LiquidationError("program_not_known"));
@@ -106,6 +106,14 @@ mod tests {
         let list = format!("{other}={own}");
         assert_eq!(image_in(known, &other, &list).unwrap(), image_id(&own));
         assert_eq!(image_in(&own, &other, ""), Ok(None));
+        // One that the host lists is known in the same way.
+        let list = format!("{own}={other}");
+        assert!(image_in(&own, &own, &list).unwrap().is_some());
+        assert_eq!(image_in(&own, &clock, &list), Ok(None));
+        assert_eq!(
+            image_in(&own, &other, &list),
+            Err(LiquidationError("program_not_known"))
+        );
     }
 
     fn hex(bytes: &[u8; 32]) -> String {

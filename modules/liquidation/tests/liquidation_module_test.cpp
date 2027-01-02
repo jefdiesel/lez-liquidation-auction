@@ -632,6 +632,22 @@ LOGOS_TEST(what_the_programs_refuse_is_never_sent) {
     LOGOS_ASSERT(f.wallet().submissions.empty());
 }
 
+LOGOS_TEST(change_to_an_account_of_another_token_is_refused_also_when_none_is_due) {
+    Fixture f;
+    auto request = f.bid();
+    request["changeToId"] = CHANGE;
+    f.wallet().base58_ids[CHANGE] = CHANGE_HEX;
+    f.sequencer.accounts[CHANGE] = f.sequencer.accounts.at(fixture::BIDDER);
+    LOGOS_ASSERT_EQ(f.module.previewBid(request).at("accepted"), json(true));
+    // The programs let it through: nothing comes back now. A bid that lands first changes that.
+    f.sequencer.accounts[CHANGE] = f.sequencer.accounts.at(fixture::REWARD);
+    const auto preview = f.module.previewBid(request);
+    LOGOS_ASSERT_EQ(preview.at("accepted"), json(false));
+    LOGOS_ASSERT_EQ(preview.at("refusals").at(0).at("code"), json("invalid_change_holding"));
+    LOGOS_ASSERT_EQ(f.module.placeBid(request).at("error"), json("refused"));
+    LOGOS_ASSERT(f.wallet().submissions.empty());
+}
+
 LOGOS_TEST(a_payer_that_cannot_cover_the_fee_is_told_before_sending) {
     Fixture f;
     f.wallet().balance = "1999999";
@@ -975,6 +991,10 @@ LOGOS_TEST(a_refusal_at_submission_names_its_reason) {
     auto refused = f.module.placeBid(f.bid());
     LOGOS_ASSERT_EQ(refused.at("error"), json("refused"));
     LOGOS_ASSERT_EQ(refused.at("refusals").at(0).at("code"), json("fee_payer_short"));
+    // The sequencer had it then, and only the sequencer says that it didn't take it.
+    LOGOS_ASSERT_EQ(refused.at("handedOver"), json(true));
+    f.wallet().reply = R"({"success":false,"error":"wallet FFI error 12"})";
+    LOGOS_ASSERT(!f.module.placeBid(f.bid()).contains("handedOver"));
     // The wallet's own last run fails: something changed since the first.
     f.wallet().reply = R"({"success":false,"error":"wallet FFI error 26"})";
     refused = f.module.placeBid(f.bid());
@@ -1173,6 +1193,26 @@ LOGOS_TEST(what_a_private_account_cannot_do_is_refused_before_a_proof) {
     other.sequencer.accounts = f.sequencer.accounts;
     LOGOS_ASSERT_EQ(other.module.placeBid(other.privateBid()).at("error"), json("program_binary_mismatch"));
     LOGOS_ASSERT(f.wallet().submissions.empty() && other.wallet().submissions.empty());
+}
+
+LOGOS_TEST(a_space_around_an_id_does_not_make_a_private_account_a_public_one) {
+    PrivateFixture f;
+    for (const std::string id : {" " + std::string(fixture::BIDDER), std::string(fixture::BIDDER) + "\t\n",
+                                 std::string(fixture::BIDDER_HEX) + " ", "\u00a0" + std::string(fixture::BIDDER),
+                                 std::string(fixture::BIDDER) + "\u2003", std::string(fixture::BIDDER) + "\v"}) {
+        auto request = f.privateBid();
+        request["bidderId"] = id;
+        request["feePayerId"] = id;
+        f.module.previewBid(request);
+        request.erase("feePayerId");
+        f.module.previewBid(request);
+        f.module.tokenHoldings({{"accountIds", {id}}});
+        f.module.accountNonces({{"accountIds", {id}}});
+    }
+    LOGOS_ASSERT(f.sequencer.asked.count(fixture::BIDDER) == 0);
+    auto request = f.privateBid();
+    request["bidderId"] = " " + std::string(fixture::BIDDER) + " ";
+    LOGOS_ASSERT_EQ(f.module.previewBid(request).at("accepted"), json(true));
 }
 
 LOGOS_TEST(a_closed_wallet_does_not_make_a_private_account_a_public_one) {

@@ -59,7 +59,7 @@ A JSON file. Accounts are in base58. Amounts are whole numbers in the token's sm
 | `maximum_source_age_seconds` | 86400 | Don't publish when the price's source hasn't moved for this long. 0: don't look. |
 | `bid` | `false` | |
 | `bidder`, `collateral_to`, `change_to` | the first two required to bid | The public stablecoin account that pays, the one for the collateral, and the one for the change: the bidder if left out. What is bought goes to another account than the other two, or the bot doesn't start. |
-| `minimum_discount_percent` | required for every kind of bid | Such as `"5"`: what it pays is worth that much less than what it gets. |
+| `minimum_discount_percent` | required for every kind of bid | Such as `"5"`, by today's prices: what it pays is worth that much less than what it gets. |
 | `pay_per_transaction`, `pay_per_day`, `pay_in_total` | required to bid with stablecoins | The most stablecoins in one bid, in any 24 hours, and ever, counted in the `--state` folder. Bids for collateral and for debt share them. |
 | `bid_for_debt` | `false` | Pay stablecoins from `bidder` in debt auctions, and get new protocol tokens. |
 | `bid_for_surplus` | `false` | Pay protocol tokens in surplus auctions, and get stablecoins in `bidder`. |
@@ -84,7 +84,9 @@ A JSON file. Accounts are in base58. Amounts are whole numbers in the token's sm
 
 What it took on a local sequencer on 2027-01-01, in the smallest unit of the network's token, with two bots that went for the same loan: publishing the price 2,988,248 and 2,988,512, one each; the liquidation that won 4,486,896; the one that lost 635,824. The public network can charge other amounts.
 
-The limits hold for the bot and its `--state` folder. They know nothing of what you send with other tools, and a new folder starts at zero. What is being sent counts at the most it can cost until its outcome is known, and stays there if that is never known. So the bot can stop early at a limit, not late. The fee limits hold on the chain as well: no transaction is signed for more.
+The limits hold for the bot and its `--state` folder. They know nothing of what you send with other tools, and a new folder starts at zero. What is being sent counts at the most it can cost until its outcome is known, and stays there if that is never known. So the bot can stop early at a limit, not late. A bid that reverted stays in the sums too, and so does one that the node refused after it had it, because both are only the node's word. Raise `pay_in_total` when such bids have used it up.
+
+`fee_per_transaction` holds on the chain as well: no transaction is signed for more. `fee_per_day` takes the node's word for what a fee was. A node that lies about it can make the bot pay more than that in a day.
 
 ## What it never does
 

@@ -533,7 +533,22 @@ class Bot(unittest.TestCase):
         self.send()
         self.assertEqual(self.sends(), [])
 
-    def test_a_reverted_bid_gives_the_stablecoins_back_to_the_limit(self):
+    def test_a_price_that_fell_since_the_opening_can_eat_the_discount(self):
+        # 10 % under the opening price. The feed fell by 9 % since, which leaves about 1 %.
+        self.bidding()
+        rich = ok(stablecoins=[{"id": PURSE, "balance": "50000"}])
+        for percent, sent in ((95, 1), (91, 0)):
+            view = overview(auctions=[auction("lot", 10), auction("better", 5)])
+            view["deployment"]["startingPrice"] = str(ONE * 5 // 4 * 100 // percent)
+            good = {**BID, "paid": "600", "collateral": "1000"}
+            self.answers(view, previewBid=[{**BID, "paid": "7200", "collateral": "10000"}, good], placeBid=SENT,
+                         tokenHoldings=rich)
+            shown = self.send()
+            self.assertEqual(self.calls("placeBid")[0][1]["auctionId"], "lot" if sent else "better", shown)
+            self.forget()
+        self.assertIn("Not worth it: bidding in lot", shown)
+
+    def test_the_word_of_the_node_gives_no_bid_back_to_the_limits(self):
         self.bidding()
         self.answers(overview(auctions=[auction("lot", 9)]), previewBid=BID, placeBid=SENT,
                      tokenHoldings=ok(stablecoins=[{"id": PURSE, "balance": "5000"}]))
@@ -541,7 +556,16 @@ class Bot(unittest.TestCase):
         self.answers(transactionStatus=REVERTED)
         self.send()
         ledger = self.file("bot-ledger.json")
-        self.assertEqual((ledger["paid"], ledger["entries"][0]["pay"], ledger["entries"][0]["fee"]), ("0", "0", "9"))
+        self.assertEqual((ledger["paid"], ledger["entries"][0]["pay"], ledger["entries"][0]["fee"]), ("600", "600", "9"))
+        # Nor does a refusal by the node, after it had the signed transaction. One before that does.
+        for handed, paid in (({"handedOver": True}, "600"), ({}, "0")):
+            self.ledger()
+            self.answers(overview(auctions=[auction("lot", 9)]), previewBid=BID,
+                         placeBid=error("refused", refusals=[{"code": "fee_payer_short", "message": ""}], **handed),
+                         tokenHoldings=ok(stablecoins=[{"id": PURSE, "balance": "5000"}]))
+            self.assertIn("Not sent: bid 600", self.send())
+            self.assertIsNone(self.note())
+            self.assertEqual(self.file("bot-ledger.json")["paid"], paid)
 
     # ── The auctions of debt and surplus ──
 
@@ -604,11 +628,7 @@ class Bot(unittest.TestCase):
                 "minimumCollateral": "999", "agreed": {"maximumFee": "50"}}]], shown)
             ledger = self.file("bot-ledger.json")
             self.assertEqual((ledger["paid"], ledger["paidTokens"]), ("1500", str(int(total) + int(pay))))
-            # A revert gives them back.
-            self.answers(transactionStatus=REVERTED)
-            self.send()
-            ledger = self.file("bot-ledger.json")
-            self.assertEqual((ledger["paid"], ledger["paidTokens"]), ("1500", total))
+            self.forget()
         self.answers(overview(system=books(surplus=sale("s", 161))), tokenHoldings=self.HELD)
         self.send()
         self.assertEqual(self.calls("previewBid"), [])
@@ -634,6 +654,14 @@ class Bot(unittest.TestCase):
             self.assertIn("No bids for debt: the account has no stablecoins", shown)
             self.assertIn("No bids for surplus: the account has no protocol tokens", shown)
             self.assertEqual(self.sends(), [])
+
+    def test_a_rest_that_buys_nothing_stops_neither_the_bot_nor_its_other_bids(self):
+        self.in_system(bid_for_debt=True, bid_for_surplus=True)
+        last_unit = {**sale("d", 9_000), "costOfRest": None}
+        self.answers(overview(system=books(last_unit, sale("s", 1))), placeBid=SENT, tokenHoldings=self.HELD,
+                     previewBid={**BID, "paid": "100", "collateral": "1000"})
+        self.assertIn("What is left of debt auction d buys nothing", self.send())
+        self.assertEqual(self.calls("placeBid")[0][1]["auctionId"], "s")
 
     def test_an_auction_that_is_over_gets_no_bid_and_is_not_closed(self):
         self.in_system(bid_for_debt=True, bid_for_surplus=True, keep_ledger=True)

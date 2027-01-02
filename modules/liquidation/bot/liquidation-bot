@@ -277,14 +277,12 @@ class Ledger:
             self.paid[what] -= entry[what]
             entry[what] = 0
 
-    def correct(self, number_, fee=None, reverted=False, **more):
+    def correct(self, number_, fee=None, **more):
         for entry in self.entries:
             if entry["id"] == number_:
                 entry.update(more)
                 if fee is not None:
                     entry["fee"] = min(entry["fee"], fee)
-                if reverted:
-                    self.give_back(entry)
         self.save()
 
     def drop(self, number_):
@@ -399,7 +397,8 @@ class Bot:
         elif known == "reverted":
             lost = self.was_lost(note)
             self.ledger.reverts += not lost
-            self.ledger.correct(note["id"], fee, reverted=True, lost=lost)
+            # A bid stays in the sums: that it reverted is only the node's word.
+            self.ledger.correct(note["id"], fee, lost=lost)
             self.say(f"Reverted: {name}. Only the fee is gone: {fee}. "
                      + ("It can't be done any more: somebody was quicker." if lost
                         else f"Nothing explains it. That makes {self.ledger.reverts} in a row."))
@@ -536,8 +535,12 @@ class Bot:
             action.request["minimumCollateral"] = preview["suggestedMinimum"]
             # By the feed's price of now, not by the one the auction opened with.
             value = Fraction(int(preview["collateral"]) * ONE, int(view["deployment"]["startingPrice"]))
+            paid = int(preview["paid"])
+            if (value - paid) * 100 < settings.minimum_discount_percent * value:
+                self.say(f"Not worth it: {name}. By today's price the discount is below minimum_discount_percent.")
+                continue
             yield Plan(action, preview, f"bid {pay} in {auction['auctionId']} for {preview['collateral']} collateral",
-                       pay=pay, worth=value - int(preview["paid"]))
+                       pay=pay, worth=value - paid)
 
     def may_pay(self, what, limits, holder, token):
         """What a bid can have at the most, by the limits and by what its account holds."""
@@ -558,6 +561,10 @@ class Bot:
             each = Fraction(int(auction["price"]), ONE) * value
             paid, got = (1, each) if kind == "debt" else (each, 1)
             if (got - paid) * 100 < settings.minimum_discount_percent * got:
+                continue
+            if auction["costOfRest"] is None:
+                # Anybody can leave so little, and then nobody has to buy it.
+                self.say(f"What is left of {kind} auction {auction['auctionId']} buys nothing at this price.")
                 continue
             if kind == "debt":
                 what, limits, pays, buys = "pay", PAY_LIMITS, "stablecoins", "protocol tokens"
@@ -676,7 +683,9 @@ class Bot:
         try:
             known = cli.hand_over(self.module, self.notes, note, plan.action, plan.preview, str(most))
         except cli.Failure as failure:
-            self.ledger.drop(note["id"])
+            # Once the node has the signed transaction, only the node says that it didn't take it.
+            if not failure.reply.get("handedOver"):
+                self.ledger.drop(note["id"])
             self.say(f"Not sent: {plan.text}. {' '.join(cli.reasons(failure))}")
             return False
         self.say(f"Sent: {plan.text} ({note.get('transactionId')})." if known

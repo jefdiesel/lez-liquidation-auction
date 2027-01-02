@@ -5,9 +5,10 @@ use serde_json::{json, Map, Value};
 
 use crate::{LiquidationError, LiquidationResult};
 
-/// 64 hex characters or base58; never the zero id.
+/// 64 hex characters or base58; never the zero id. The module's own reading of an id (`cleanId`)
+/// drops the same characters around it. If it dropped fewer, it would miss a private account.
 pub fn parse_id(value: &str) -> LiquidationResult<AccountId> {
-    let value = value.trim();
+    let value = value.trim_matches(|character: char| character.is_ascii_whitespace());
     let mut bytes = [0_u8; 32];
     let id = if hex::decode_to_slice(value, &mut bytes).is_ok() {
         AccountId::new(bytes)
