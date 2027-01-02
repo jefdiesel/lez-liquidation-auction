@@ -459,6 +459,8 @@ function explain(code, reason, about) {
         return qsTr("The program's code couldn't be read from the network, or isn't the code this app knows it by. The app doesn't run it.")
     case "program_not_known":
         return qsTr("This app doesn't know one of the programs here, so it doesn't use it. Nothing was sent.")
+    case "clock_not_known":
+        return qsTr("The network's clock program is another one than this app knows, so private transactions have to wait. Nothing was sent. Install an update of this app, or name the new clock's image in its settings. Everything from public accounts goes on.")
     case "invalid_program_images":
         return qsTr("The list of program images set on this computer can't be read. Nothing was sent.")
     case "holding_exists": return qsTr("This account already holds a token. An account can hold only one.")

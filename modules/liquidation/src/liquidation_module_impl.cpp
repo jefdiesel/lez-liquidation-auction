@@ -858,8 +858,7 @@ void LiquidationModuleImpl::requireKnown(const LogosMap& plan) {
 }
 
 // The code comes from the chain, and is only used if it makes the program its header names. The
-// header has to name the image the program is known by. Only the network's clock has none: it runs
-// in public, and the network uses its own.
+// header has to name an image the program is known by.
 std::vector<std::uint8_t> LiquidationModuleImpl::programCode(const std::string& program_id) {
     json input = settings(false);
     input["id"] = program_id;

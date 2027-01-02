@@ -47,13 +47,22 @@ pub struct ProgramRequest {
 
 /// The code of a deployed program, for a private transaction to run on this device. Its image ID
 /// must be known, from the host's list or [`crate::pins`]. That is settled before anything is read.
+///
+/// # Errors
+/// `clock_not_known` when the network's clock is another build than the known ones.
 pub fn program(request: ProgramRequest) -> LiquidationResult {
-    let pinned = pins::image_to_run(&request.id, &request.images)?;
+    let images = pins::images_to_run(&request.id, &request.images)?;
+    let clock = pins::is_clock(&request.id)?;
     let account = PublicAccountRequest {
         id: request.id,
         sequencer: request.sequencer,
     };
-    sequencer_reads::read_program(&account, pinned, WALLET_CONFIG).map_err(code)
+    sequencer_reads::read_program_of(&account, &images, WALLET_CONFIG).map_err(
+        |error| match error {
+            ReadError("program_not_the_pinned_one") if clock => LiquidationError("clock_not_known"),
+            error => code(error),
+        },
+    )
 }
 
 const PAUSE: Duration = Duration::from_secs(1);

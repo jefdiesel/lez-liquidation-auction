@@ -1208,6 +1208,11 @@ LOGOS_TEST(what_a_private_account_cannot_do_is_refused_before_a_proof) {
         const auto other = std::string(fixture::PROGRAM) + "=" + std::string(64, '7');
         ScopedEnvironment pinned{"LIQUIDATION_PROGRAM_IMAGES", other.c_str()};
         LOGOS_ASSERT_EQ(f.module.placeBid(f.privateBid()).at("error"), json("program_not_the_pinned_one"));
+        // The clock too, which has a known image on the networks this module knows.
+        const auto no_clock = IMAGES.substr(0, IMAGES.rfind(CLOCK_PROGRAM));
+        ScopedEnvironment unlisted{"LIQUIDATION_PROGRAM_IMAGES", no_clock.c_str()};
+        LOGOS_ASSERT_EQ(f.module.placeBid(f.privateBid()).at("error"), json("clock_not_known"));
+        LOGOS_ASSERT_EQ(f.module.previewBid(f.privateBid()).at("error"), json("clock_not_known"));
         ScopedEnvironment mistyped{"LIQUIDATION_PROGRAM_IMAGES", "nonsense"};
         LOGOS_ASSERT_EQ(f.module.placeBid(f.privateBid()).at("error"), json("invalid_program_images"));
         LOGOS_ASSERT(f.wallet().submissions.empty() && f.wallet().dry_runs.empty());

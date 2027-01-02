@@ -39,6 +39,7 @@ EXPLAIN = {
     "below_minimum": "It would buy less than your minimum.",
     "change_holding_missing": "A private bid needs a public account for its change: --change-to.",
     "collateral_auction_not_closable": "An auction of collateral ends by itself. Its owner can claim what is left.",
+    "clock_not_known": "The network's clock program is another one than this module knows, so private transactions have to wait. Nothing was sent. Install an update, or name its image in LIQUIDATION_PROGRAM_IMAGES.",
     "fee_payer_short": "The fee payer has less than the network holds for the fee.",
     "fee_rose": "The network's fee rose above the most you agreed to.",
     "holding_must_be_public": "The collateral and the change of a bid need public accounts.",

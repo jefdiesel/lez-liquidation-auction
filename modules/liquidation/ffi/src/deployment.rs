@@ -175,6 +175,12 @@ fn decode_house(state: &[u8]) -> LiquidationResult<House> {
         return Err(LiquidationError("not_initialized"));
     }
     match borsh::from_slice(state) {
+        // The clock is a program of every network, and none for tokens.
+        Ok(LiquidationState::House(house))
+            if house.token_program_id == clock_actor().program_account_id =>
+        {
+            Err(crate::pins::NOT_KNOWN)
+        }
         Ok(LiquidationState::House(house)) => Ok(house),
         _ => Err(LiquidationError("invalid_house_data")),
     }
@@ -483,7 +489,34 @@ pub fn deployment(request: DeploymentRequest) -> LiquidationResult {
 mod tests {
     use std::cell::Cell;
 
+    use liquidation_core::auction::DiscountSchedule;
+
     use super::*;
+
+    #[test]
+    fn a_house_whose_tokens_are_the_clocks_is_not_used() {
+        let id = |byte| AccountId::new([byte; 32]);
+        let mut house = House {
+            host_engine_id: id(1),
+            host_program_id: id(2),
+            token_program_id: id(3),
+            collateral_definition_id: id(4),
+            stablecoin_definition_id: id(5),
+            price_feed_id: id(6),
+            price_feed_program_id: id(7),
+            maximum_price_age_milliseconds: 1,
+            discount: DiscountSchedule {
+                initial_discount: 0,
+                discount_per_millisecond: 0,
+                maximum_discount: 0,
+            },
+            reward_ratio: 0,
+        };
+        let state = |house: &House| borsh::to_vec(&LiquidationState::House(house.clone())).unwrap();
+        assert_eq!(decode_house(&state(&house)), Ok(house.clone()));
+        house.token_program_id = clock_actor().program_account_id;
+        assert_eq!(decode_house(&state(&house)), Err(crate::pins::NOT_KNOWN));
+    }
 
     /// Every answer takes `latency`, and a block comes every `block`, both in milliseconds.
     struct Slow {

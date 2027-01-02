@@ -16,10 +16,6 @@ type Image = [u32; 8];
 
 /// By program address. The images are in `programs/liquidation/DECISIONS.md`, section 9. A program
 /// that its administrator replaces needs a new entry, and is refused until then.
-///
-/// The network's clock is not here: it has one address on every network and another image on each,
-/// and the one the testnet runs is no published build of LEZ. It runs in public, so the network
-/// uses its own. Other code for it here could only make a trial run wrong.
 const KNOWN: [(&str, &str); 4] = [
     // Logos's public testnet, the instance of 28 December 2026: token, twap_oracle, stablecoin and
     // liquidation.
@@ -39,6 +35,14 @@ const KNOWN: [(&str, &str); 4] = [
         "58ae9e6052bbb5d5242c90a7b443111059060099aa4ebf5020d8189669f26498",
         "da09dbc93408bf54994ea2af9b6be47be3c96f8fd0682af6ff3ad74857973677",
     ),
+];
+
+/// The network's clock has one address on every network and another build on each.
+const CLOCK: [&str; 2] = [
+    // Logos's public testnet, as of 1 January 2027. No published build of LEZ has this image.
+    "f867a36a4a5fed88fc460ff86981aeaaa6cbcf5a266c0af66f3f58dd00b5e72d",
+    // LEZ v0.4.1, which local chains run.
+    "64c58dde0d0da8e0a9b8d77e83ed52cb6c9b7e09e71e2313abac6c38278104e3",
 ];
 
 /// The image a program must have, if this module or the host knows it. `images` is the host's own
@@ -69,21 +73,26 @@ pub fn image_of(program: &str, images: &str) -> LiquidationResult<Option<Image>>
         .transpose()
 }
 
-const NOT_KNOWN: LiquidationError = LiquidationError("program_not_known");
+pub(crate) const NOT_KNOWN: LiquidationError = LiquidationError("program_not_known");
 
-fn is_clock(program: &str) -> LiquidationResult<bool> {
+/// Whether it is the network's clock.
+///
+/// # Errors
+/// `invalid_account_id`.
+pub fn is_clock(program: &str) -> LiquidationResult<bool> {
     Ok(parse_id(program)? == clock_actor().program_account_id)
 }
 
-/// [`image_of`], for a program whose code this device is to run.
+/// [`image_of`], for a program whose code this device is to run: it must have one of these. The
+/// clock has [several](CLOCK), unless the host names one.
 ///
 /// # Errors
-/// `program_not_known` for one without a known image, whatever the deployment. The network's clock
-/// has none (see [`KNOWN`]), and is the one exception.
-pub fn image_to_run(program: &str, images: &str) -> LiquidationResult<Option<Image>> {
+/// `program_not_known` for one without a known image, whatever the deployment.
+pub fn images_to_run(program: &str, images: &str) -> LiquidationResult<Vec<Image>> {
     match image_of(program, images)? {
-        None if !is_clock(program)? => Err(NOT_KNOWN),
-        image => Ok(image),
+        Some(image) => Ok(vec![image]),
+        None if is_clock(program)? => Ok(CLOCK.into_iter().filter_map(image_id).collect()),
+        None => Err(NOT_KNOWN),
     }
 }
 
@@ -105,7 +114,8 @@ pub struct ProgramsRequest {
 /// is.
 ///
 /// # Errors
-/// `program_not_known` for one that isn't, but for the network's clock.
+/// `program_not_known` for one that isn't. The network's clock is known by its address: in public
+/// only the network runs it.
 pub fn known(request: ProgramsRequest) -> LiquidationResult {
     if image_of(&request.liquidation_program_id, &request.images)?.is_some() {
         let named = match request.price_source_program.as_str() {
@@ -113,8 +123,11 @@ pub fn known(request: ProgramsRequest) -> LiquidationResult {
             source => Some(parse_id(source)?),
         };
         for program in &request.programs {
-            if Some(parse_id(program)?) != named {
-                image_to_run(program, &request.images)?;
+            let fine = Some(parse_id(program)?) == named
+                || is_clock(program)?
+                || image_of(program, &request.images)?.is_some();
+            if !fine {
+                return Err(NOT_KNOWN);
             }
         }
     }
@@ -129,15 +142,20 @@ mod tests {
     fn only_code_with_a_known_image_runs_here() {
         let clock = hex(clock_actor().program_account_id.value());
         let (other, own) = ("22".repeat(32), "11".repeat(32));
-        assert_eq!(image_to_run(&other, ""), Err(NOT_KNOWN));
-        assert_eq!(image_to_run(&clock, ""), Ok(None));
-        assert!(image_to_run(KNOWN[0].0, "").unwrap().is_some());
+        let run = |program: &str, images: &str| images_to_run(program, images);
+        assert_eq!(run(&other, ""), Err(NOT_KNOWN));
+        assert_eq!(
+            run(KNOWN[0].0, "").unwrap(),
+            [image_id(KNOWN[0].1).unwrap()]
+        );
         let list = format!("{other}={own}");
-        assert_eq!(image_to_run(&other, &list).unwrap(), image_id(&own));
-        assert_eq!(image_to_run(&own, &list), Err(NOT_KNOWN));
-        // The clock's image is checked where the host lists one.
+        assert_eq!(run(&other, &list).unwrap(), [image_id(&own).unwrap()]);
+        assert_eq!(run(&own, &list), Err(NOT_KNOWN));
+        // The clock has a build for each network. One that the host lists is the only one then.
+        let known = CLOCK.map(|image| image_id(image).unwrap());
+        assert_eq!(run(&clock, "").unwrap(), known);
         let list = format!("{clock}={own}");
-        assert_eq!(image_to_run(&clock, &list).unwrap(), image_id(&own));
+        assert_eq!(run(&clock, &list).unwrap(), [image_id(&own).unwrap()]);
     }
 
     #[test]
